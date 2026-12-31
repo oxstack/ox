@@ -17,8 +17,9 @@ use ox_host::opencode::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    io,
-    path::Path,
+    fs, io,
+    os::unix::fs::DirBuilderExt as _,
+    path::{Path, PathBuf},
     sync::mpsc::{Receiver, RecvTimeoutError, sync_channel},
     thread,
     time::{Duration, Instant},
@@ -55,6 +56,7 @@ pub(super) fn open(
     }
     let owner = Owner::new(host_id, &scope.project, alias.clone()).map_err(io::Error::other)?;
     let profile = Profile::prepare(state, owner.clone()).map_err(io::Error::other)?;
+    let transcript_cache_dir = profile.state_home().join("ox-transcripts");
     let ox = config.ox.clone();
     let path = config.path.clone();
     let stock_clients = config.stock_clients.clone();
@@ -75,6 +77,7 @@ pub(super) fn open(
             let worker = Worker {
                 runtime,
                 owner,
+                transcript_cache_dir,
                 active: HashSet::new(),
                 cached: HashMap::new(),
                 pending_dirty: HashSet::new(),
@@ -109,6 +112,7 @@ struct Cached {
 struct Worker<'a> {
     runtime: RouteRuntime,
     owner: Owner,
+    transcript_cache_dir: PathBuf,
     active: HashSet<Uuid>,
     cached: HashMap<Uuid, Cached>,
     pending_dirty: HashSet<Uuid>,
@@ -429,10 +433,19 @@ impl Worker<'_> {
             .runtime
             .receipt(&self.owner, id)?
             .map(|receipt| receipt.sequence);
+        let (session_clone, timeline_clone, asks_clone) = {
+            let cached = self.cached.get(&id).expect("cached session");
+            (
+                cached.session.clone(),
+                cached.timeline.clone(),
+                cached.asks.clone(),
+            )
+        };
+        self.persist_transcript_snapshot(id);
         (self.deliver)(Event::Snapshot {
-            session: Box::new(cached.session.clone()),
-            transcript: cached.timeline.clone(),
-            asks: cached.asks.clone(),
+            session: Box::new(session_clone),
+            transcript: timeline_clone,
+            asks: asks_clone,
             sequence,
         });
         Ok(())
@@ -494,6 +507,7 @@ impl Worker<'_> {
                 before,
             },
         );
+        self.persist_transcript_snapshot(id);
         (self.deliver)(Event::Snapshot {
             session: Box::new(snapshot.session),
             transcript: snapshot.transcript,
@@ -501,6 +515,77 @@ impl Worker<'_> {
             sequence: snapshot.receipt.map(|receipt| receipt.sequence),
         });
         Ok(())
+    }
+
+    fn persist_transcript_snapshot(&self, id: Uuid) {
+        const MAX_SNAPSHOT_TEXT_BYTES: usize = 48 * 1024;
+        let Some(cached) = self.cached.get(&id) else {
+            return;
+        };
+        if fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.transcript_cache_dir)
+            .is_err()
+        {
+            return;
+        }
+        let mut text = String::new();
+        for item in &cached.timeline.items {
+            if item.role == "system" {
+                continue;
+            }
+            let raw = if item.role == "user" {
+                item.text
+                    .split("\n\n<ox-context>\n")
+                    .next()
+                    .unwrap_or(&item.text)
+            } else {
+                item.text.as_str()
+            };
+            push_bounded_piece(&mut text, raw, MAX_SNAPSHOT_TEXT_BYTES);
+            for key in ["command", "output", "query"] {
+                if let Some(s) = item.detail[key].as_str() {
+                    push_bounded_piece(&mut text, s, MAX_SNAPSHOT_TEXT_BYTES);
+                }
+            }
+            if text.len() >= MAX_SNAPSHOT_TEXT_BYTES {
+                break;
+            }
+        }
+        let id_str = id.to_string();
+        let payload = serde_json::json!({
+            "version": 1,
+            "id": id_str,
+            "project": self.owner.project(),
+            "alias": self.owner.billing_alias(),
+            "title": cached.session.title,
+            "parent": cached.session.parent,
+            "updated_at": cached.session.updated_at,
+            "text": text,
+        });
+        let path = self.transcript_cache_dir.join(format!("{id_str}.json"));
+        let _ = ox_desk_core::state_file::write_json(&path, &payload);
+    }
+}
+
+fn push_bounded_piece(buf: &mut String, piece: &str, max_bytes: usize) {
+    let trimmed = piece.trim();
+    if trimmed.is_empty() || buf.len() >= max_bytes {
+        return;
+    }
+    if !buf.is_empty() {
+        buf.push('\n');
+    }
+    let remain = max_bytes.saturating_sub(buf.len());
+    if trimmed.len() <= remain {
+        buf.push_str(trimmed);
+    } else {
+        let mut end = remain;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        buf.push_str(&trimmed[..end]);
     }
 }
 

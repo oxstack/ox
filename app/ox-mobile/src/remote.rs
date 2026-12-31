@@ -689,13 +689,78 @@ pub(crate) fn new_scratch(client: PairedClient) -> io::Result<PathBuf> {
     })
 }
 
+pub(crate) enum WorktreeCreateOutcome {
+    Created(PathBuf),
+    ApprovalRequired(Vec<ox_desk_core::host_protocol::HookApprovalPrompt>),
+}
+
+pub(crate) enum WorktreeRemoveOutcome {
+    Removed,
+    ApprovalRequired(Vec<ox_desk_core::host_protocol::HookApprovalPrompt>),
+}
+
+pub(crate) fn new_worktree_operation_id() -> String {
+    match (getrandom::u64(), getrandom::u64()) {
+        (Ok(hi), Ok(lo)) => format!("op-{hi:016x}{lo:016x}"),
+        _ => format!(
+            "op-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ),
+    }
+}
+
+fn is_interrupted_worktree_transport(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    ) || {
+        let lower = err.to_string().to_ascii_lowercase();
+        lower.contains("timed out")
+            || lower.contains("connection reset")
+            || lower.contains("unexpected eof")
+            || lower.contains("broken pipe")
+    }
+}
+
 /// Ask the paired host for a Git worktree of `project`, started from its committed
 /// `HEAD`. The path it returns is an ordinary checkout for the next subscribe.
+#[allow(dead_code)]
 pub(crate) fn new_worktree(
     client: PairedClient,
     project: PathBuf,
     name: Option<String>,
 ) -> io::Result<PathBuf> {
+    let op_id = new_worktree_operation_id();
+    match new_worktree_with_hooks(client, project, name, Vec::new(), false, Some(op_id))? {
+        WorktreeCreateOutcome::Created(path) => Ok(path),
+        WorktreeCreateOutcome::ApprovalRequired(hooks) => {
+            let first = hooks
+                .first()
+                .map_or("setup hook", |h| h.command_display.as_str());
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("Repository worktree setup hook ({first}) requires SHA-256 approval."),
+            ))
+        }
+    }
+}
+
+pub(crate) fn new_worktree_with_hooks(
+    client: PairedClient,
+    project: PathBuf,
+    name: Option<String>,
+    approved_hooks: Vec<String>,
+    skip_hooks: bool,
+    operation_id: Option<String>,
+) -> io::Result<WorktreeCreateOutcome> {
     let mut link = Link::open(&client)?;
     if !link.directory.support.worktrees {
         return Err(io::Error::new(
@@ -710,17 +775,36 @@ pub(crate) fn new_worktree(
             id: id.clone(),
             project,
             name,
+            approved_hooks,
+            skip_hooks,
+            operation_id,
         },
     )?;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        match read_frame_until(&mut link, deadline)? {
-            Server::Worktree { id: got, path, .. } if got == id => return Ok(path),
-            Server::Error { id: got, message } if got.as_deref().is_none_or(|got| got == id) => {
-                return Err(io::Error::other(message));
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let rpc_res = loop {
+        match read_frame_until(&mut link, deadline) {
+            Ok(Server::Worktree { id: got, path, .. }) if got == id => {
+                break Ok(WorktreeCreateOutcome::Created(path));
             }
-            _ => {}
+            Ok(Server::WorktreeHookApprovalRequired { id: got, hooks, .. }) if got == id => {
+                break Ok(WorktreeCreateOutcome::ApprovalRequired(hooks));
+            }
+            Ok(Server::Error { id: got, message })
+                if got.as_deref().is_none_or(|got| got == id) =>
+            {
+                break Err(io::Error::other(message));
+            }
+            Ok(_) => {}
+            Err(err) => break Err(err),
         }
+    };
+    match rpc_res {
+        Ok(outcome) => Ok(outcome),
+        Err(err) if is_interrupted_worktree_transport(&err) => Err(io::Error::new(
+            err.kind(),
+            "Connection interrupted while creating the worktree (setup hooks may still be running on the host). Check the project's Worktrees list before starting another.",
+        )),
+        Err(err) => Err(err),
     }
 }
 
@@ -748,12 +832,38 @@ pub(crate) fn worktrees(
 
 /// Remove one worktree, keeping its branch. `force` discards uncommitted and ignored
 /// files in it.
+#[allow(dead_code)]
 pub(crate) fn remove_worktree(
     client: PairedClient,
     project: PathBuf,
     path: PathBuf,
     force: bool,
 ) -> io::Result<()> {
+    let op_id = new_worktree_operation_id();
+    match remove_worktree_with_hooks(client, project, path, force, Vec::new(), false, Some(op_id))?
+    {
+        WorktreeRemoveOutcome::Removed => Ok(()),
+        WorktreeRemoveOutcome::ApprovalRequired(hooks) => {
+            let first = hooks
+                .first()
+                .map_or("cleanup hook", |h| h.command_display.as_str());
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("Repository worktree cleanup hook ({first}) requires SHA-256 approval."),
+            ))
+        }
+    }
+}
+
+pub(crate) fn remove_worktree_with_hooks(
+    client: PairedClient,
+    project: PathBuf,
+    path: PathBuf,
+    force: bool,
+    approved_hooks: Vec<String>,
+    skip_hooks: bool,
+    operation_id: Option<String>,
+) -> io::Result<WorktreeRemoveOutcome> {
     let mut link = Link::open(&client)?;
     if !link.directory.support.worktrees {
         return Err(io::Error::new(
@@ -762,6 +872,8 @@ pub(crate) fn remove_worktree(
         ));
     }
     let id = request_id("mobile-worktree-remove")?;
+    let reconcile_project = project.clone();
+    let reconcile_path = path.clone();
     write_frame(
         &mut link.socket,
         &Client::RemoveWorktree {
@@ -769,18 +881,149 @@ pub(crate) fn remove_worktree(
             project,
             path,
             force,
+            approved_hooks,
+            skip_hooks,
+            operation_id,
         },
     )?;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        match read_frame_until(&mut link, deadline)? {
-            Server::WorktreeRemoved { id: got, .. } if got == id => return Ok(()),
-            Server::Error { id: got, message } if got.as_deref().is_none_or(|got| got == id) => {
-                return Err(io::Error::other(message));
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let rpc_res = loop {
+        match read_frame_until(&mut link, deadline) {
+            Ok(Server::WorktreeRemoved { id: got, .. }) if got == id => {
+                break Ok(WorktreeRemoveOutcome::Removed);
             }
-            _ => {}
+            Ok(Server::WorktreeHookApprovalRequired { id: got, hooks, .. }) if got == id => {
+                break Ok(WorktreeRemoveOutcome::ApprovalRequired(hooks));
+            }
+            Ok(Server::Error { id: got, message })
+                if got.as_deref().is_none_or(|got| got == id) =>
+            {
+                break Err(io::Error::other(message));
+            }
+            Ok(_) => {}
+            Err(err) => break Err(err),
         }
+    };
+    match rpc_res {
+        Ok(outcome) => Ok(outcome),
+        Err(err) if is_interrupted_worktree_transport(&err) => {
+            if let Ok(list) = worktrees(client, reconcile_project)
+                && !list.iter().any(|w| w.path == reconcile_path)
+            {
+                return Ok(WorktreeRemoveOutcome::Removed);
+            }
+            Err(io::Error::new(
+                err.kind(),
+                "Connection interrupted while removing the worktree — its state on the host is uncertain. Refresh Worktrees before retrying.",
+            ))
+        }
+        Err(err) => Err(err),
     }
+}
+
+fn map_uncertain_project_action_error(action: &str, err: io::Error) -> io::Error {
+    if err.kind() != io::ErrorKind::NotConnected && is_interrupted_worktree_transport(&err) {
+        io::Error::new(
+            err.kind(),
+            format!(
+                "Connection interrupted while running project action '{action}' — its outcome on the host is uncertain. Check the project state before running it again."
+            ),
+        )
+    } else {
+        err
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_project_action_on_pool(
+    pool: &read_link::Pool<Hello>,
+    pairing_id: &str,
+    open: impl Fn() -> io::Result<read_link::ReadLink<Hello>>,
+    project: PathBuf,
+    checkout: Option<PathBuf>,
+    action: String,
+    automatic: bool,
+    approved_sha256: Option<String>,
+    timeout: Duration,
+) -> io::Result<ox_desk_core::host_protocol::ProjectActionOutcome> {
+    let action_label = action.clone();
+    run_project_on_pool(pool, pairing_id, &project, false, open, |link| {
+        if !link
+            .hello
+            .caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::PROJECT_ACTIONS_CAPABILITY)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Update OX on this host to run repository actions.",
+            ));
+        }
+        let id = request_id("mobile-project-action")?;
+        let frame = Client::RunProjectAction {
+            id: id.clone(),
+            project: project.clone(),
+            checkout: checkout.clone(),
+            action: action.clone(),
+            automatic,
+            approved_sha256: approved_sha256.clone(),
+        };
+        link.request_with_timeout(&frame, &id, timeout, |frame| match frame {
+            Server::ProjectActionResult { outcome, .. } => Some(Ok(outcome)),
+            Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+            _ => None,
+        })
+    })
+    .map_err(|err| map_uncertain_project_action_error(&action_label, err))
+}
+
+/// Run a repository action declared in `[actions.<name>]` on the paired host.
+pub(crate) fn run_project_action(
+    client: PairedClient,
+    project: PathBuf,
+    checkout: Option<PathBuf>,
+    action: String,
+    automatic: bool,
+    approved_sha256: Option<String>,
+) -> io::Result<ox_desk_core::host_protocol::ProjectActionOutcome> {
+    run_project_action_on_pool(
+        &READ_LINKS,
+        client.local_pairing_id(),
+        || open_read_link(&client),
+        project,
+        checkout,
+        action,
+        automatic,
+        approved_sha256,
+        Duration::from_secs(300),
+    )
+}
+
+/// Query full-text session transcripts on the paired host.
+pub(crate) fn search_transcripts(
+    client: PairedClient,
+    query: ox_desk_core::transcript_search::TranscriptSearchQuery,
+) -> io::Result<Vec<ox_desk_core::transcript_search::TranscriptSearchHit>> {
+    read(&client, true, |link| {
+        if !link
+            .hello
+            .caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::TRANSCRIPT_SEARCH_CAPABILITY)
+        {
+            return Ok(Vec::new());
+        }
+        let id = request_id("mobile-transcript-search")?;
+        let frame = Client::SearchTranscripts {
+            id: id.clone(),
+            query: query.clone(),
+        };
+        link.request_with_timeout(&frame, &id, Duration::from_secs(15), |frame| match frame {
+            Server::TranscriptSearch { hits, .. } => Some(Ok(hits)),
+            Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+            _ => None,
+        })
+    })
 }
 
 /// Read a bounded preview of a workspace file or directory from the paired host.
@@ -880,12 +1123,33 @@ fn open_read_link(client: &PairedClient) -> io::Result<read_link::ReadLink<Hello
 /// a socket that asks about another. A project the read link's `Hello` does
 /// not list, such as one made since, is read on a socket of its own, whose
 /// `Hello` is current.
+///
+/// Pass `retry = false` for non-idempotent side-effectful commands such as
+/// `Client::RunProjectAction` so a lost reply never re-executes the command.
 fn read_project<T>(
     client: &PairedClient,
     project: &std::path::Path,
     run: impl Fn(&read_link::ReadLink<Hello>) -> io::Result<T>,
 ) -> io::Result<T> {
-    if let Some(result) = read(client, true, |link| {
+    run_project_on_pool(
+        &READ_LINKS,
+        client.local_pairing_id(),
+        project,
+        true,
+        || open_read_link(client),
+        run,
+    )
+}
+
+fn run_project_on_pool<T>(
+    pool: &read_link::Pool<Hello>,
+    pairing_id: &str,
+    project: &std::path::Path,
+    retry: bool,
+    open: impl Fn() -> io::Result<read_link::ReadLink<Hello>>,
+    run: impl Fn(&read_link::ReadLink<Hello>) -> io::Result<T>,
+) -> io::Result<T> {
+    if let Some(result) = pool.with(pairing_id, retry, &open, |link| {
         if link
             .hello
             .directory
@@ -900,7 +1164,7 @@ fn read_project<T>(
     })? {
         return Ok(result);
     }
-    let once = open_read_link(client)?;
+    let once = open()?;
     let now_listed = once
         .hello
         .directory
@@ -912,7 +1176,7 @@ fn read_project<T>(
     if now_listed {
         // The host now lists this project, so retire any cached link whose
         // handshake predates it without aborting active borrowers.
-        READ_LINKS.retire_if(client.local_pairing_id(), |hello| {
+        pool.retire_if(pairing_id, |hello| {
             !hello
                 .directory
                 .projects
@@ -1682,6 +1946,22 @@ fn subscribe_link_after_classified(
             .caps
             .iter()
             .any(|cap| cap == ox_desk_core::host_protocol::GIT_DIFF_SCOPES_CAPABILITY),
+        pr_watch: link
+            .caps
+            .iter()
+            .any(|cap| cap == ox_desk_core::host_protocol::PR_WATCH_CAPABILITY),
+        project_actions: link
+            .caps
+            .iter()
+            .any(|cap| cap == ox_desk_core::host_protocol::PROJECT_ACTIONS_CAPABILITY),
+        transcript_search: link
+            .caps
+            .iter()
+            .any(|cap| cap == ox_desk_core::host_protocol::TRANSCRIPT_SEARCH_CAPABILITY),
+        quota_resume: link
+            .caps
+            .iter()
+            .any(|cap| cap == ox_desk_core::host_protocol::QUOTA_RESUME_CAPABILITY),
         after,
         terminal: false,
     }
@@ -2635,4 +2915,142 @@ pub(crate) fn subscribe_remote_handoff(
         client,
         directory,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead as _, BufReader, Write as _},
+        net::Shutdown,
+        os::unix::net::UnixStream,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        thread,
+    };
+
+    #[test]
+    fn mobile_run_project_action_never_auto_retries_after_dropped_or_timed_out_reply() {
+        let project = PathBuf::from("/work/mobile-repo");
+        for drop_connection in [true, false] {
+            let pool = read_link::Pool::<Hello>::new();
+            let action_executions = Arc::new(AtomicUsize::new(0));
+            let opened = Arc::new(AtomicUsize::new(0));
+            let proj_for_open = project.clone();
+            let exec_for_open = Arc::clone(&action_executions);
+            let opened_for_open = Arc::clone(&opened);
+
+            let open = move || {
+                let conn_num = opened_for_open.fetch_add(1, Ordering::SeqCst) + 1;
+                let exec = Arc::clone(&exec_for_open);
+                let proj = proj_for_open.clone();
+                let (client, host_sock) = UnixStream::pair().unwrap();
+                thread::spawn(move || {
+                    let input = BufReader::new(host_sock.try_clone().unwrap());
+                    let mut out = host_sock;
+                    for line in input.lines() {
+                        let Ok(line) = line else { break };
+                        let Ok(frame) = serde_json::from_str::<Client>(&line) else {
+                            continue;
+                        };
+                        match frame {
+                            Client::Worktrees { id, .. } => {
+                                let mut buf = serde_json::to_vec(&Server::Worktrees {
+                                    id,
+                                    worktrees: Vec::new(),
+                                })
+                                .unwrap();
+                                buf.push(b'\n');
+                                let _ = out.write_all(&buf);
+                            }
+                            Client::RunProjectAction { id, action, .. } => {
+                                exec.fetch_add(1, Ordering::SeqCst);
+                                if conn_num == 1 {
+                                    if drop_connection {
+                                        let _ = out.shutdown(Shutdown::Both);
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                let mut buf = serde_json::to_vec(&Server::ProjectActionResult {
+                                    id,
+                                    project: proj.clone(),
+                                    action,
+                                    outcome:
+                                        ox_desk_core::host_protocol::ProjectActionOutcome::Completed {
+                                            exit_code: Some(0),
+                                            output: None,
+                                            host: None,
+                                            duration_ms: 1,
+                                        },
+                                })
+                                .unwrap();
+                                buf.push(b'\n');
+                                let _ = out.write_all(&buf);
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                let input = BufReader::new(client.try_clone().unwrap());
+                read_link::ReadLink::start(
+                    client,
+                    input,
+                    Hello {
+                        caps: vec![ox_desk_core::host_protocol::PROJECT_ACTIONS_CAPABILITY.into()],
+                        version: ox_desk_core::host_protocol::VERSION,
+                        directory: Directory {
+                            projects: vec![proj_for_open.clone()],
+                            ..Directory::default()
+                        },
+                        overview: ConnectionOverview::default(),
+                        host_id: Some("host-1".into()),
+                    },
+                )
+            };
+
+            // Warm the pooled read link first so `RunProjectAction` runs on a reused link.
+            run_project_on_pool(&pool, "mobile-host", &project, true, &open, |link| {
+                link.request(
+                    &Client::Worktrees {
+                        id: "warm".into(),
+                        project: project.clone(),
+                    },
+                    "warm",
+                    |frame| match frame {
+                        Server::Worktrees { .. } => Some(Ok(())),
+                        _ => None,
+                    },
+                )
+            })
+            .unwrap();
+            assert_eq!(opened.load(Ordering::SeqCst), 1);
+
+            let err = run_project_action_on_pool(
+                &pool,
+                "mobile-host",
+                &open,
+                project.clone(),
+                None,
+                "deploy".into(),
+                false,
+                None,
+                Duration::from_millis(120),
+            )
+            .unwrap_err();
+
+            assert_eq!(
+                action_executions.load(Ordering::SeqCst),
+                1,
+                "mobile RunProjectAction must NEVER auto-retry after lost reply (drop_connection={drop_connection})"
+            );
+            assert_eq!(opened.load(Ordering::SeqCst), 1);
+            assert!(
+                err.to_string().contains("uncertain"),
+                "expected explicit uncertain-outcome error, got: {err}"
+            );
+        }
+    }
 }

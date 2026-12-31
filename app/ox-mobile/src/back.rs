@@ -13,6 +13,7 @@ pub(crate) struct Layers {
     pub(crate) conversation_tools: bool,
     /// Home's expanded More row.
     pub(crate) home_actions: bool,
+    pub(crate) hook_approval: bool,
     pub(crate) project_settings: bool,
     /// Active inline review note / line selection inside Changes & plan.
     pub(crate) review_note: bool,
@@ -35,6 +36,7 @@ pub(crate) enum Step {
     Composer,
     ConversationTools,
     HomeActions,
+    HookApproval,
     ProjectSettings,
     ReviewNote,
     Checkpoint,
@@ -55,6 +57,7 @@ pub(crate) fn next(layers: Layers, leaves_screen: bool, held: bool) -> Option<St
         (layers.conversation_tools, Step::ConversationTools),
         (layers.composer, Step::Composer),
         (layers.home_actions, Step::HomeActions),
+        (layers.hook_approval, Step::HookApproval),
         (layers.project_settings, Step::ProjectSettings),
         (layers.review_note, Step::ReviewNote),
         (layers.checkpoint, Step::Checkpoint),

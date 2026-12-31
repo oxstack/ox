@@ -182,6 +182,21 @@ impl RuntimeConfig {
             .filter(|p| p.is_dir())
             .collect()
     }
+    /// Disposable cache directory for derived indexes (such as `transcript-index-v1.json`).
+    /// Uses `self.home` when set (never ambient `HOME` / XDG vars), falling back to
+    /// `state_dir/cache` in isolated test configs so host tests never touch the developer's home.
+    pub(crate) fn cache_dir(&self, state_dir: &std::path::Path) -> PathBuf {
+        match &self.home {
+            Some(home) => {
+                if cfg!(target_os = "macos") {
+                    home.join("Library/Caches/ox/host")
+                } else {
+                    home.join(".cache/ox/host")
+                }
+            }
+            None => state_dir.join("cache"),
+        }
+    }
     /// `ox codex … app-server` on stdio, as a session of `route` starts it.
     fn codex_app_server(
         &self,

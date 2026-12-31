@@ -80,6 +80,8 @@ impl OnDisk {
                 current.version = current.version.max(VERSION);
                 for stored in &mut current.projects {
                     stored.project.yolo_grant_folders.clear();
+                    stored.project.repo_actions.clear();
+                    stored.project.worktree_hooks = None;
                 }
                 current
             }
@@ -120,6 +122,8 @@ fn legacy(path: PathBuf, resolve: bool) -> Project {
         workers: None,
         new_session: None,
         yolo_grant_folders: Vec::new(),
+        repo_actions: Vec::new(),
+        worktree_hooks: None,
     }
 }
 
@@ -231,14 +235,28 @@ fn load_resolved(dir: &Path) -> io::Result<Snapshot> {
     }
 }
 
-/// Fills each project's `yolo_grant_folders`: the host's `yolo_grant_projects` entries
-/// inside its folders.
-pub(crate) fn annotate(config: &crate::runtime::RuntimeConfig, projects: &mut [Project]) {
+/// Fills each project's `yolo_grant_folders`, `repo_actions`, and `worktree_hooks`.
+pub(crate) fn annotate(
+    config: &crate::runtime::RuntimeConfig,
+    state_dir: &Path,
+    projects: &mut [Project],
+) {
     if projects.is_empty() {
         return;
     }
     let granted = config.yolo_grant_projects().unwrap_or_default();
     annotate_with(&granted, projects);
+    for p in projects.iter_mut() {
+        if let Some(first) = p.folders.first() {
+            let (actions, hooks) =
+                crate::repo_config::project_views(first, state_dir, config.codex_home.as_deref());
+            p.repo_actions = actions;
+            p.worktree_hooks = hooks;
+        } else {
+            p.repo_actions.clear();
+            p.worktree_hooks = None;
+        }
+    }
 }
 
 fn annotate_with(granted: &[PathBuf], projects: &mut [Project]) {
@@ -460,6 +478,8 @@ fn apply(
                     workers: None,
                     new_session: None,
                     yolo_grant_folders: Vec::new(),
+                    repo_actions: Vec::new(),
+                    worktree_hooks: None,
                 },
                 extra: Map::new(),
             });
@@ -606,7 +626,7 @@ pub(crate) fn listing(
     let new_thread_route = snapshot.as_ref().and_then(|s| s.new_thread_route.clone());
     let mut projects = snapshot.map(|s| s.projects).unwrap_or_default();
     let mut directory = build(config, &projects, scopes, None);
-    annotate(config, &mut projects);
+    annotate(config, state_dir, &mut projects);
     directory.projects = projects;
     directory.projects_error = errors.first().cloned();
     directory.projects_revision = revision;

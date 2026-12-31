@@ -373,6 +373,12 @@ pub(in crate::views) enum DeferredRowAction {
 /// The width of Changes & plan until it is dragged.
 const REVIEW_WIDTH: u32 = 360;
 
+#[derive(Clone)]
+pub(super) struct PendingActionApproval {
+    pub action_name: String,
+    pub prompt: ox_desk_core::host_protocol::HookApprovalPrompt,
+}
+
 pub struct Workbench {
     pub(super) workspace: Option<WeakEntity<crate::app::Workspace>>,
     pub(super) handoff_pending: Option<String>,
@@ -485,6 +491,10 @@ pub struct Workbench {
     runner_play: Option<Subscription>,
     pub(super) transcript_views: HashMap<String, super::transcript::TranscriptView>,
     pub(super) transcript_view_order: VecDeque<String>,
+    pub(super) repo_actions: Vec<ox_desk_core::host_protocol::RepoActionView>,
+    action_busy: Option<String>,
+    pending_action_approval: Option<PendingActionApproval>,
+    dismissed_cache_compaction: HashMap<String, i64>,
     _pump: Task<()>,
 }
 
@@ -610,6 +620,23 @@ impl Workbench {
                 .await;
             let _ = view.update(cx, |s, cx| {
                 s.mention_hosts = names;
+                cx.notify();
+            });
+        })
+        .detach();
+        let action_link = link.clone();
+        let action_proj = project.clone();
+        cx.spawn(async move |view, cx| {
+            let actions = cx
+                .background_spawn(async move {
+                    let defined = action_link.defined_projects().ok().flatten()?;
+                    let owner = ox_desk_core::projects::owner(&defined.projects, &action_proj)?;
+                    Some(owner.repo_actions.clone())
+                })
+                .await
+                .unwrap_or_default();
+            let _ = view.update(cx, |s, cx| {
+                s.repo_actions = actions;
                 cx.notify();
             });
         })
@@ -758,8 +785,92 @@ impl Workbench {
             answer_fields: HashMap::new(),
             transcript_views: HashMap::new(),
             transcript_view_order: VecDeque::new(),
+            repo_actions: Vec::new(),
+            action_busy: None,
+            pending_action_approval: None,
+            dismissed_cache_compaction: HashMap::new(),
             _pump: pump,
         }
+    }
+
+    pub(super) fn trigger_project_action(
+        &mut self,
+        action_name: String,
+        approved_sha256: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.action_busy.is_some() {
+            return;
+        }
+        let checkout = self
+            .store
+            .as_ref()
+            .and_then(|store| store.catalog_row(store.selected()?))
+            .map_or_else(|| self.project.clone(), |row| row.cwd.clone());
+        let project = self.project.clone();
+        let link = self.link.clone();
+        let label = self
+            .repo_actions
+            .iter()
+            .find(|a| a.name == action_name)
+            .map_or_else(|| action_name.clone(), |a| a.label.clone());
+        self.action_busy = Some(label.clone());
+        self.pending_action_approval = None;
+        self.launch_error = None;
+        self.launch_notice = None;
+        let run_name = action_name.clone();
+        let task = cx.background_spawn(async move {
+            link.run_project_action(project, Some(checkout), run_name, false, approved_sha256)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.action_busy = None;
+                match result {
+                    Ok(ox_desk_core::host_protocol::ProjectActionOutcome::Completed {
+                        exit_code,
+                        output,
+                        host,
+                        duration_ms,
+                    }) => {
+                        let where_str = host
+                            .as_deref()
+                            .map(|h| format!(" on {h}"))
+                            .unwrap_or_default();
+                        let snippet = output
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                            .map(|t| format!(": {t}"))
+                            .unwrap_or_default();
+                        if exit_code == Some(0) {
+                            s.launch_notice = Some(format!(
+                                "Action {label}{where_str} finished in {duration_ms}ms{snippet}"
+                            ));
+                        } else {
+                            let code = exit_code.map_or("signal".into(), |c| c.to_string());
+                            s.launch_error = Some(format!(
+                                "Action {label}{where_str} exited ({code}){snippet}"
+                            ));
+                        }
+                    }
+                    Ok(ox_desk_core::host_protocol::ProjectActionOutcome::ApprovalRequired {
+                        prompt,
+                    }) => {
+                        s.pending_action_approval = Some(PendingActionApproval {
+                            action_name,
+                            prompt,
+                        });
+                    }
+                    Err(e) => {
+                        s.launch_error = Some(format!("Action {label} failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn connection(
@@ -2426,6 +2537,181 @@ impl Workbench {
                 .into_any_element()
             })
         });
+        let project_actions_button = (!unavailable
+            && self.handoff_pending.is_none()
+            && unsafe_folder.is_none()
+            && !source_reserved
+            && !self.repo_actions.is_empty())
+        .then(|| {
+            let view = cx.entity().downgrade();
+            let actions_snapshot = self.repo_actions.clone();
+            let busy_label = self.action_busy.clone();
+            let btn_label = busy_label
+                .as_ref()
+                .map_or_else(|| "Actions".to_owned(), |l| format!("Running {l}…"));
+            use gpui_component::menu::DropdownMenu as _;
+            crate::kit::toolbar_button(
+                p,
+                "project-actions",
+                btn_label,
+                busy_label.is_none(),
+                |_, _, _| {},
+            )
+            .dropdown_menu(move |mut menu, _, _| {
+                for act in &actions_snapshot {
+                    let target_view = view.clone();
+                    let name = act.name.clone();
+                    let title = match &act.description {
+                        Some(desc) if !desc.trim().is_empty() => {
+                            format!("{} · {}", act.label, desc)
+                        }
+                        _ => act.label.clone(),
+                    };
+                    menu = menu.item(crate::kit::menu_item(title).on_click(move |_, _, cx| {
+                        let _ = target_view.update(cx, |s, cx| {
+                            s.trigger_project_action(name.clone(), None, cx);
+                        });
+                    }));
+                }
+                menu
+            })
+        });
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let pr_status_strip = self
+            .store
+            .as_ref()
+            .and_then(|store| {
+                let thread = store.selected()?.to_owned();
+                let pr = store.pr_watch(&thread)?;
+                Some((thread, pr))
+            })
+            .map(|(thread, pr)| {
+                let dot_color = if pr.checks_failed > 0 || pr.has_conflict() {
+                    p.error
+                } else if !pr.watching || pr.review_decision.as_deref() == Some("CHANGES_REQUESTED")
+                {
+                    p.warning
+                } else if pr.checks_total > 0 && pr.checks_passed == pr.checks_total {
+                    p.success
+                } else {
+                    p.accent
+                };
+                let summary = if pr.title.trim().is_empty() {
+                    pr.summary_line()
+                } else {
+                    format!("{} · {}", pr.summary_line(), pr.title)
+                };
+                let inv_thread = thread.clone();
+                let stop_thread = thread.clone();
+                let resume_thread = thread;
+                let resume_spec = ox_desk_core::pr_watch::PrWatchSpec {
+                    pr: Some(pr.number.to_string()),
+                    repo: (!pr.repo.is_empty()).then(|| pr.repo.clone()),
+                    interval_secs: Some(pr.interval_secs),
+                    max_wakes: Some(pr.max_wakes),
+                    reset_wakes: true,
+                };
+                let url = pr.url.clone();
+                let terminal_state = matches!(pr.state.as_str(), "MERGED" | "CLOSED");
+                row()
+                    .id("pr-status-strip")
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(SPACE_S))
+                    .px(px(SPACE_S))
+                    .py(px(SPACE_XS))
+                    .rounded(px(crate::kit::CONTROL_RADIUS))
+                    .border_1()
+                    .border_color(rgb(p.line))
+                    .bg(rgb(p.panel))
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(SPACE_S))
+                            .child(
+                                div()
+                                    .size(px(6.))
+                                    .flex_shrink_0()
+                                    .rounded(px(1.))
+                                    .bg(rgb(dot_color)),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(p.text(Step::Meta))
+                                    .font_family(crate::appearance::LABEL_FONT)
+                                    .text_color(rgb(p.fg))
+                                    .child(summary),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(SPACE_XS))
+                            .child(crate::kit::button(
+                                p,
+                                "pr-watch-investigate",
+                                "Investigate",
+                                false,
+                                true,
+                                cx.listener(move |s, _, _, cx| {
+                                    s.action(cx, DeskAction::InvestigatePr(inv_thread.clone()));
+                                }),
+                            ))
+                            .when(pr.watching, |actions| {
+                                actions.child(crate::kit::button(
+                                    p,
+                                    "pr-watch-stop",
+                                    "Stop watching",
+                                    false,
+                                    true,
+                                    cx.listener(move |s, _, _, cx| {
+                                        s.action(
+                                            cx,
+                                            DeskAction::StopWatchingPr(stop_thread.clone(), None),
+                                        );
+                                    }),
+                                ))
+                            })
+                            .when(!pr.watching && !terminal_state, |actions| {
+                                actions.child(crate::kit::button(
+                                    p,
+                                    "pr-watch-resume",
+                                    "Resume watching",
+                                    false,
+                                    true,
+                                    cx.listener(move |s, _, _, cx| {
+                                        s.action(
+                                            cx,
+                                            DeskAction::WatchPr(
+                                                resume_thread.clone(),
+                                                resume_spec.clone(),
+                                            ),
+                                        );
+                                    }),
+                                ))
+                            })
+                            .when(!url.is_empty(), |actions| {
+                                actions.child(crate::kit::button(
+                                    p,
+                                    "pr-watch-open-url",
+                                    "Open PR",
+                                    false,
+                                    true,
+                                    move |_, _, cx| cx.open_url(&url),
+                                ))
+                            }),
+                    )
+            });
         let header_bar = col()
             .flex_shrink_0()
             .w_full()
@@ -2466,9 +2752,11 @@ impl Workbench {
                                     .min_h(px(44.))
                                     .gap(px(SPACE_S))
                                     .child(breadcrumb)
+                                    .children(project_actions_button)
                                     .children(terminal)
                                     .children(disclosure),
                             )
+                            .children(pr_status_strip)
                             .when(session_tools_open && has_tools, |header| {
                                 header.child(session_tools).children(memory_tools)
                             })
@@ -2593,6 +2881,79 @@ impl Workbench {
                     .into_any_element(),
                 );
             }
+            if let Some((thread, qr)) = store
+                .selected()
+                .and_then(|id| Some((id.to_owned(), store.quota_resume(id)?)))
+            {
+                let armed = qr.state == ox_desk_core::quota_resume::QuotaResumeState::Armed;
+                let tone = if armed { p.accent } else { p.warning };
+                let arm_thread = thread.clone();
+                let cancel_thread = thread;
+                let resets_at = qr.resets_at;
+                notices.push(
+                    crate::kit::banner_tone(
+                        p,
+                        "workbench-quota-auto-resume",
+                        tone,
+                        qr.banner_text(now_unix),
+                    )
+                    .when(!armed, |b| {
+                        let dismiss_thread = cancel_thread.clone();
+                        b.child(crate::kit::button(
+                            p,
+                            "arm-quota-resume",
+                            "Resume when limit resets",
+                            false,
+                            true,
+                            cx.listener(move |s, _, _, cx| {
+                                s.action(
+                                    cx,
+                                    DeskAction::ArmQuotaResume(arm_thread.clone(), Some(resets_at)),
+                                );
+                            }),
+                        ))
+                        .child(crate::kit::button(
+                            p,
+                            "dismiss-quota-resume",
+                            "Dismiss",
+                            false,
+                            true,
+                            cx.listener(move |s, _, _, cx| {
+                                s.action(cx, DeskAction::CancelQuotaResume(dismiss_thread.clone()));
+                            }),
+                        ))
+                    })
+                    .when(armed, |b| {
+                        b.child(crate::kit::button(
+                            p,
+                            "cancel-quota-resume",
+                            "Cancel auto-resume",
+                            false,
+                            true,
+                            cx.listener(move |s, _, _, cx| {
+                                s.action(cx, DeskAction::CancelQuotaResume(cancel_thread.clone()));
+                            }),
+                        ))
+                    })
+                    .into_any_element(),
+                );
+            }
+        }
+        if let Some(notice) = self.launch_notice.as_deref() {
+            notices.push(
+                crate::kit::banner_tone_dismiss(
+                    p,
+                    "workbench-action-notice",
+                    "workbench-action-notice-dismiss",
+                    p.accent,
+                    notice,
+                    cx.listener(|s, _, _, cx| {
+                        s.launch_notice = None;
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
         }
         let conversation = (!narrow_review && !full_preview).then(|| {
             col()
@@ -2733,6 +3094,155 @@ impl Workbench {
                     },
                 )
                 .map(|view| {
+                    let action_approval_sheet =
+                        self.pending_action_approval.clone().map(|pending| {
+                            let action_name = pending.action_name;
+                            let sha256 = pending.prompt.sha256.clone();
+                            crate::kit::inline_sheet(p, "hook-approval-sheet")
+                                .border_color(rgb(p.warning))
+                                .child(crate::kit::micro_label(p, "REPOSITORY ACTION APPROVAL"))
+                                .child(crate::small(
+                                    p,
+                                    format!(
+                                        "Approve this exact SHA-256 script digest to run {}.",
+                                        pending.prompt.label
+                                    ),
+                                ))
+                                .child(
+                                    div()
+                                        .font_family(crate::appearance::LABEL_FONT)
+                                        .text_size(p.text(Step::Meta))
+                                        .text_color(rgb(p.fg))
+                                        .child(pending.prompt.command_display),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(crate::appearance::LABEL_FONT)
+                                        .text_size(p.text(Step::Meta))
+                                        .text_color(rgb(p.muted))
+                                        .truncate()
+                                        .child(format!("SHA-256: {}", pending.prompt.sha256)),
+                                )
+                                .when_some(pending.prompt.script_excerpt, |s, excerpt| {
+                                    s.child(
+                                        div()
+                                            .p_2()
+                                            .rounded_sm()
+                                            .bg(rgb(p.bg))
+                                            .border_1()
+                                            .border_color(rgb(p.line))
+                                            .font_family(crate::appearance::LABEL_FONT)
+                                            .text_size(p.text(Step::Meta))
+                                            .text_color(rgb(p.muted))
+                                            .child(excerpt),
+                                    )
+                                })
+                                .child(
+                                    row()
+                                        .flex_wrap()
+                                        .gap(px(SPACE_S))
+                                        .pt_1()
+                                        .child(crate::kit::button(
+                                            p,
+                                            "approve-action-sha256",
+                                            "Approve SHA-256 & run",
+                                            false,
+                                            self.action_busy.is_none(),
+                                            cx.listener(move |s, _, _, cx| {
+                                                s.trigger_project_action(
+                                                    action_name.clone(),
+                                                    Some(sha256.clone()),
+                                                    cx,
+                                                );
+                                            }),
+                                        ))
+                                        .child(crate::kit::button(
+                                            p,
+                                            "close-action-approval",
+                                            "Close",
+                                            false,
+                                            true,
+                                            cx.listener(|s, _, _, cx| {
+                                                s.pending_action_approval = None;
+                                                cx.notify();
+                                            }),
+                                        )),
+                                )
+                        });
+                    let suggest_compaction = cx
+                        .global::<crate::preferences::behavior::Active>()
+                        .0
+                        .suggest_cache_ttl_compaction;
+                    let cache_ttl_chip = suggest_compaction
+                        .then(|| {
+                            let store = self.store.as_ref()?;
+                            let thread = store.selected()?.to_owned();
+                            let cc = store.cache_compaction(&thread)?;
+                            let dismissed_at =
+                                self.dismissed_cache_compaction.get(&thread).copied();
+                            cc.should_surface(now_unix, dismissed_at)
+                                .then_some((thread, cc))
+                        })
+                        .flatten()
+                        .map(|(thread, cc)| {
+                            let compact_thread = thread.clone();
+                            let dismiss_thread = thread;
+                            let last_active_at = cc.last_active_at;
+                            row()
+                                .id("cache-ttl-compaction-chip")
+                                .w_full()
+                                .min_w_0()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(SPACE_S))
+                                .px(px(SPACE_S))
+                                .py(px(SPACE_XS))
+                                .rounded(px(crate::kit::CONTROL_RADIUS))
+                                .border_1()
+                                .border_color(rgb(p.line))
+                                .bg(rgb(p.panel))
+                                .child(
+                                    crate::small(p, cc.chip_label(now_unix))
+                                        .min_w_0()
+                                        .truncate(),
+                                )
+                                .child(
+                                    row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(SPACE_XS))
+                                        .child(crate::kit::button(
+                                            p,
+                                            "compact-before-cache-expires",
+                                            "Compact before cache expires",
+                                            false,
+                                            true,
+                                            cx.listener(move |s, _, _, cx| {
+                                                s.dismissed_cache_compaction
+                                                    .insert(compact_thread.clone(), last_active_at);
+                                                s.action(
+                                                    cx,
+                                                    DeskAction::CompactThread(
+                                                        compact_thread.clone(),
+                                                    ),
+                                                );
+                                            }),
+                                        ))
+                                        .child(crate::kit::button(
+                                            p,
+                                            "dismiss-cache-compaction-chip",
+                                            "Dismiss",
+                                            false,
+                                            true,
+                                            cx.listener(move |s, _, _, cx| {
+                                                s.dismissed_cache_compaction
+                                                    .insert(dismiss_thread.clone(), last_active_at);
+                                                cx.notify();
+                                            }),
+                                        )),
+                                )
+                        });
                     let dock = col()
                         .w_full()
                         .gap(px(SPACE_S))
@@ -2750,6 +3260,8 @@ impl Workbench {
                         .children(launch)
                         .children(file_preview)
                         .children(move_panel)
+                        .children(action_approval_sheet)
+                        .children(cache_ttl_chip)
                         .children(asks)
                         .children(composer)
                         .children(picture)

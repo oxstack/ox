@@ -601,6 +601,7 @@ pub(crate) struct Mobile {
     file_preview: crate::file_preview::FilePreviewState<Entity<std::sync::Arc<gpui::RenderImage>>>,
     file_preview_task: Option<Task<()>>,
     preview_access: preview_access::Access,
+    dismissed_cache_compaction: std::collections::HashMap<String, i64>,
     _subscriptions: Vec<Subscription>,
     account: Account,
     terminal: Option<TerminalAccess>,
@@ -1237,6 +1238,7 @@ impl Mobile {
             file_preview: crate::file_preview::FilePreviewState::default(),
             file_preview_task: None,
             preview_access: preview_access::Access::default(),
+            dismissed_cache_compaction: std::collections::HashMap::new(),
             _subscriptions: subscriptions,
             account: Account::default(),
             terminal: None,
@@ -8591,6 +8593,24 @@ impl Render for Mobile {
                         },
                     )
                     .child(body)
+                    .when_some(self.hook_approval_overlay(cx), |root, sheet| {
+                        root.child(
+                            div()
+                                .id("hook-approval-overlay")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .bg(rgb(palette.bg))
+                                .flex()
+                                .flex_col()
+                                .min_h_0()
+                                .pt(padding)
+                                .pr(side.right)
+                                .pb(body_bottom)
+                                .pl(side.left)
+                                .child(scroll("hook-approval-scroll").child(sheet)),
+                        )
+                    })
                     .when_some(self.cabinet.clone(), |root, cabinet| {
                         root.child(
                             div()
@@ -9164,6 +9184,7 @@ impl Mobile {
                     .store()
                     .is_some_and(|s| s.composer_layer_open(self.owner())),
             home_actions: self.screen == Screen::Projects && self.overview.more_open,
+            hook_approval: self.projects_ui.pending_hooks.is_some(),
             project_settings: self.screen == Screen::Project && self.projects_ui.show_settings,
             checkpoint: self.screen == Screen::TurnReview
                 && self.turn_review.as_ref().is_some_and(|s| {
@@ -9222,6 +9243,10 @@ impl Mobile {
                 self.refresh_conversation(window, cx);
             }
             Step::HomeActions => self.overview.more_open = false,
+            Step::HookApproval => {
+                self.projects_ui.pending_hooks = None;
+                self.projects_ui.hook_details_expanded = false;
+            }
             // Back steps out of Project Settings first, the way its Done
             // button does, so one Back never skips the project.
             Step::ProjectSettings => self.projects_ui.show_settings = false,
@@ -12311,6 +12336,7 @@ impl Mobile {
                 .child(worker_links)
                 .child(host_terminal)
                 .child(self.outside_preview_setting(cx))
+                .child(self.worktree_hooks_setting(cx))
                 .child(host_details::service::settings_card(self, cx))
                 .child(arcade::section_rule(palette, "ACCOUNTS & MODELS", cx))
                 .child(chatgpt_row)
@@ -12343,7 +12369,8 @@ impl Mobile {
                 .child(starred_models)
                 .child(web_search)
                 .child(api_keys)
-                .child(key_transfer);
+                .child(key_transfer)
+                .child(host_details::cache_compaction_settings_card(self, cx));
         }
         view = view.child(arcade::section_rule(palette, "WORKSPACE", cx));
         // The same group holds settings the host owns and settings only this
@@ -12481,6 +12508,246 @@ impl Mobile {
                     .text_color(rgb(palette.muted))
                     .child(caption),
             )
+    }
+
+    fn pr_watch_card(
+        &self,
+        owner: Option<&str>,
+        store: Option<&Store>,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        let thread = owner?.to_owned();
+        let pr = store?.pr_watch(&thread)?;
+        let tone = if pr.checks_failed > 0 || pr.has_conflict() {
+            Tone::Error
+        } else if !pr.watching || pr.review_decision.as_deref() == Some("CHANGES_REQUESTED") {
+            Tone::Warning
+        } else if pr.checks_total > 0 && pr.checks_passed == pr.checks_total {
+            Tone::Success
+        } else {
+            Tone::Accent
+        };
+        let summary = if pr.title.trim().is_empty() {
+            pr.summary_line()
+        } else {
+            format!("{} · {}", pr.summary_line(), pr.title)
+        };
+        let inv_thread = thread.clone();
+        let stop_thread = thread.clone();
+        let resume_thread = thread;
+        let resume_spec = ox_desk_core::pr_watch::PrWatchSpec {
+            pr: Some(pr.number.to_string()),
+            repo: (!pr.repo.is_empty()).then(|| pr.repo.clone()),
+            interval_secs: Some(pr.interval_secs),
+            max_wakes: Some(pr.max_wakes),
+            reset_wakes: true,
+        };
+        let terminal_state = matches!(pr.state.as_str(), "MERGED" | "CLOSED");
+        let mut actions = div().flex().flex_wrap().gap_2().child(
+            button("mobile-pr-investigate", "Investigate")
+                .min_h(px(arcade::TOUCH_TARGET))
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    app.action(Action::InvestigatePr(inv_thread.clone()), window, cx);
+                })),
+        );
+        if pr.watching {
+            actions = actions.child(
+                button("mobile-pr-stop-watching", "Stop watching")
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.action(
+                            Action::StopWatchingPr(stop_thread.clone(), None),
+                            window,
+                            cx,
+                        );
+                    })),
+            );
+        } else if !terminal_state {
+            actions = actions.child(
+                button("mobile-pr-resume-watching", "Resume watching")
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.action(
+                            Action::WatchPr(resume_thread.clone(), resume_spec.clone()),
+                            window,
+                            cx,
+                        );
+                    })),
+            );
+        }
+        Some(
+            arcade::card(palette)
+                .flex_shrink_0()
+                .border_color(rgb(tone.color(palette)))
+                .child(arcade::eyebrow(palette, tone, pr.status_badge(), cx))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_color(rgb(palette.fg))
+                        .child(summary),
+                )
+                .child(actions),
+        )
+    }
+
+    fn quota_resume_card(
+        &self,
+        owner: Option<&str>,
+        store: Option<&Store>,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        let thread = owner?.to_owned();
+        let qr = store?.quota_resume(&thread)?;
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let armed = qr.state == ox_desk_core::quota_resume::QuotaResumeState::Armed;
+        let tone = if armed { Tone::Accent } else { Tone::Warning };
+        let resets_at = qr.resets_at;
+        let arm_thread = thread.clone();
+        let cancel_thread = thread;
+        let mut actions = div().flex().flex_wrap().gap_2();
+        if armed {
+            actions = actions.child(
+                button("mobile-cancel-quota-resume", "Cancel auto-resume")
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.action(Action::CancelQuotaResume(cancel_thread.clone()), window, cx);
+                    })),
+            );
+        } else {
+            let dismiss_thread = cancel_thread;
+            actions = actions
+                .child(
+                    button("mobile-arm-quota-resume", "Resume when limit resets")
+                        .min_h(px(arcade::TOUCH_TARGET))
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.action(
+                                Action::ArmQuotaResume(arm_thread.clone(), Some(resets_at)),
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    button("mobile-dismiss-quota-resume", "Dismiss")
+                        .min_h(px(arcade::TOUCH_TARGET))
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.action(
+                                Action::CancelQuotaResume(dismiss_thread.clone()),
+                                window,
+                                cx,
+                            );
+                        })),
+                );
+        }
+        Some(
+            arcade::card(palette)
+                .flex_shrink_0()
+                .border_color(rgb(tone.color(palette)))
+                .child(arcade::eyebrow(
+                    palette,
+                    tone,
+                    if armed {
+                        "AUTO-RESUME ARMED"
+                    } else {
+                        "SUBSCRIPTION LIMIT"
+                    },
+                    cx,
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(rgb(palette.fg))
+                        .child(qr.banner_text(now_unix)),
+                )
+                .child(actions),
+        )
+    }
+
+    fn cache_compaction_card(
+        &self,
+        owner: Option<&str>,
+        store: Option<&Store>,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        if !host_details::suggest_cache_ttl_compaction(self) {
+            return None;
+        }
+        let thread = owner?.to_owned();
+        let cc = store?.cache_compaction(&thread)?;
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let dismissed_at = self.dismissed_cache_compaction.get(&thread).copied();
+        if !cc.should_surface(now_unix, dismissed_at) {
+            return None;
+        }
+        let last_active_at = cc.last_active_at;
+        let compact_thread = thread.clone();
+        let dismiss_thread = thread;
+        Some(
+            arcade::card(palette)
+                .flex_shrink_0()
+                .child(arcade::eyebrow(palette, Tone::Muted, "PROMPT CACHE", cx))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(palette.muted))
+                        .child(cc.chip_label(now_unix)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            button(
+                                "mobile-compact-before-cache-expires",
+                                "Compact before cache expires",
+                            )
+                            .min_h(px(arcade::TOUCH_TARGET))
+                            .on_click(cx.listener(
+                                move |app, _, window, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    app.dismissed_cache_compaction
+                                        .insert(compact_thread.clone(), last_active_at);
+                                    app.action(
+                                        Action::CompactThread(compact_thread.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                        .child(
+                            button("mobile-dismiss-cache-compaction", "Dismiss")
+                                .min_h(px(arcade::TOUCH_TARGET))
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    app.dismissed_cache_compaction
+                                        .insert(dismiss_thread.clone(), last_active_at);
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
     }
 
     fn change_device_protection(
@@ -14486,6 +14753,9 @@ impl Mobile {
             .min_h_0()
             .when(!room.slim && !answering, |view| {
                 view.child(header_card)
+                    .children(self.pr_watch_card(owner, store, palette, cx))
+                    .children(self.quota_resume_card(owner, store, palette, cx))
+                    .children(self.cache_compaction_card(owner, store, palette, cx))
                     .children(self.needs_you_elsewhere(&cx.entity(), window))
             })
             .when_some(self.find_match_bar(cx), |view, bar| view.child(bar))

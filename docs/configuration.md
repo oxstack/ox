@@ -1288,6 +1288,103 @@ administrative records, not checkouts. Resuming a thread whose worktree was
 removed needs the checkout back; recreate it with `git worktree add PATH
 BRANCH`, because the branch holds every commit.
 
+#### Repository actions and worktree hooks
+
+A repository's `codeox.toml` can declare 1-click project actions and automatic
+worktree lifecycle hooks:
+
+```toml
+[actions.test]
+label = "Run quick checks"
+command = ["cargo", "test", "--lib"]
+cwd = "."
+description = "Fast library unit tests"
+timeout_seconds = 180
+
+[actions.lint-gpu]
+label = "GPU lint"
+command = "./scripts/gpu-lint.sh"
+host = "label:gpu"
+
+[worktrees]
+setup = ["./scripts/setup-worktree.sh"]
+cleanup = ["rm -rf .cache/tmp"]
+timeout_seconds = 300
+```
+
+- `[actions.<name>]` supports `command` (shell string or argv array), optional
+  `label`, optional workspace-contained relative `cwd`, optional `host`
+  selector (`"local"`, host name/ID, or `"label:<tag>"`), optional
+  `description`, and optional `timeout_seconds` (`60` by default; `0` disables
+  the deadline while still cancelling cleanly when the host stops). Actions
+  appear in the OX Desktop workspace header (**Actions** menu) and Command
+  Cabinet (`Cmd/Ctrl+K`), and in the OX Mobile Project Hub.
+- `[worktrees]` `setup` and `cleanup` commands run in isolated process groups
+  with `OX_WORKTREE_PATH` and `OX_REPO_ROOT` set in their environment. Set
+  `timeout_seconds` under `[worktrees]` (or `hook_timeout_seconds` under
+  `[host]` in the host's `codeox.toml`, or `OX_HOOK_TIMEOUT_SECONDS` in the
+  host environment; `0` disables the deadline) when hooks run longer builds or
+  dependency steps than the 60-second default.
+- **SHA-256 content approval:** Before running any `[worktrees]` hook or
+  `[actions.<name>]` command, `ox-host` hashes the command and any referenced
+  workspace script file with SHA-256 and requires explicit per-repository,
+  per-kind, per-digest operator approval (stored in `approved-hooks-v1.json`).
+  Editing a script changes its SHA-256 digest and invalidates the prior
+  approval automatically. To trust repository hooks and actions on a machine
+  without per-digest prompts, enable **Settings → HOST & FLEET → Hosts →
+  Repository hooks** (`trust_repo_worktree_hooks = true` under `[host]` in the
+  host's `codeox.toml`, or `OX_TRUST_REPO_WORKTREE_HOOKS=1`).
+
+### Watch a pull request from a session
+
+Hosted sessions can ask `ox-host` to poll a GitHub pull request locally through
+`gh pr view` and `gh api` (working behind NAT without webhook ingress) using
+the `watch_ox_pr`, `unwatch_ox_pr`, and `list_ox_pr_watches` MCP tools:
+
+- Polls every 60–300 seconds (default 90 seconds) in isolated process groups
+  with bounded timeouts and output caps.
+- Wakes the owning session with a concise update when a CI check fails (naming
+  the failed checks and URLs), when a new or completed review or review comment
+  arrives, or when the pull request hits a merge conflict (`CONFLICTING`) or
+  leaves the merge queue without merging.
+- Deduplicates reported events and enforces a bounded wake cap (default 10
+  wakes, resettable from the UI or via `reset_wakes: true`) so repeated checks
+  never spam-wake a session. Watching a pull request never grants push or merge
+  permission.
+- Active watches persist across host restarts in `pr-watches-v1.json` and
+  render a compact status strip/card (`#812 · 12/14 checks · Watching`) with
+  **Investigate** and **Stop watching** controls in OX Desktop and OX Mobile.
+
+### Search session transcripts
+
+On hosts advertising `transcript_search`, `ox-host` maintains a derived
+pure-Rust Trigram + BM25 full-text index in its cache directory
+(`transcript-index-v2.json`). Native `~/.codex`, `~/.claude`, Antigravity, and
+Oxa session files plus hosted OpenCode session snapshots (`ox-transcripts`) and
+live session overlays remain authoritative (standalone OpenCode CLI SQLite
+sessions created outside `ox-host` become searchable once opened on the host):
+deleting, corrupting, or exceeding the cache size cap rebuilds the index
+incrementally using file `mtime` and byte size checks. Queries enforce strict
+workspace, symlink, and known-project containment and surface matching thread
+titles (preserving lead/worker hierarchy), runtime badges, and highlighted
+snippets in OX Desktop's Command Cabinet (`Cmd/Ctrl+K`) and OX Mobile's
+**Activity** search.
+
+### Quota-reset auto-resume and prompt-cache idle compaction
+
+- **Quota-reset auto-resume:** When a turn stops on a subscription rate-limit
+  or quota window with a known reset timestamp, OX Desktop and OX Mobile offer a
+  1-tap **Resume when limit resets** action showing the reset countdown. Armed
+  auto-resumes persist in `quota-resumes-v1.json`, cancel automatically if you
+  send a message manually, end the session, or tap **Cancel auto-resume**, and
+  dispatch a clean continue prompt once the reset window passes.
+- **Prompt-cache TTL compaction:** When an idle thread exceeds 150k prompt
+  tokens and approaches prompt-cache TTL expiry, OX Desktop and OX Mobile show
+  an opt-in **Compact before cache expires** chip that runs native compaction
+  (or a summary handoff). Compaction never runs silently in the background; turn
+  the suggestion chip on or off under **Settings → ACCOUNTS & MODELS →
+  Prompt-cache TTL compaction**.
+
 ### Start a thread without a project
 
 **New thread** on OX Desktop or a paired phone asks the host for a new empty

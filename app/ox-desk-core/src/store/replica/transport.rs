@@ -24,6 +24,10 @@ pub struct ReplicaTransport {
     pub native_commands: bool,
     pub worker_placement: bool,
     pub git_diff_scopes: bool,
+    pub pr_watch: bool,
+    pub project_actions: bool,
+    pub transcript_search: bool,
+    pub quota_resume: bool,
     /// The caller subscribed with this cursor (`Store::resume_point`), to a host that
     /// negotiated `SUBSCRIBE_RESUME_VERSION`. `Store::recover_from` continues the closed replica.
     pub after: Option<Cursor>,
@@ -134,6 +138,12 @@ impl ReplicaTransport {
                 .map_err(|e| io::Error::other(e.to_string()))
         }));
         store.set_git_diff_scopes(self.git_diff_scopes);
+        store.set_wave2_capabilities(
+            self.pr_watch,
+            self.project_actions,
+            self.transcript_search,
+            self.quota_resume,
+        );
         store.set_resume(after, Box::new(resubscribe));
         Ok(store)
     }
@@ -169,6 +179,10 @@ mod tests {
             native_commands: true,
             worker_placement: true,
             git_diff_scopes: true,
+            pr_watch: true,
+            project_actions: true,
+            transcript_search: true,
+            quota_resume: true,
             after: None,
             terminal: false,
         }
