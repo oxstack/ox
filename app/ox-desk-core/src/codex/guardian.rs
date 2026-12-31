@@ -181,6 +181,7 @@ impl Message {
         let id = self.id?;
         let item = match self.kind.as_deref()? {
             "UserMessage" => Item::UserMessage {
+                source: None,
                 content: self
                     .content
                     .into_iter()
@@ -553,7 +554,7 @@ mod tests {
         for turn in &page.data {
             assert_eq!(turn.items.len(), 2);
             assert!(
-                matches!(&turn.items[0].item,Item::UserMessage{content} if content[0].text==Some(format!("Question {}",turn.id)))
+                matches!(&turn.items[0].item,Item::UserMessage{content,..} if content[0].text==Some(format!("Question {}",turn.id)))
             );
         }
         transcript.add_history(page).unwrap();

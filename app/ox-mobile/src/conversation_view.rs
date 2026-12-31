@@ -106,10 +106,11 @@ pub(crate) fn copy_source<'a>(
     part: CopyPart,
 ) -> Option<Cow<'a, str>> {
     let text = match (part, item) {
-        (CopyPart::Message, Item::UserMessage { content }) => {
+        (CopyPart::Message, Item::UserMessage { content, source }) => {
             let text = prompt_text(content);
             Cow::Owned(
-                ox_desk_core::session_message::received(&text).map_or(text, |message| message.text),
+                ox_desk_core::session_message::relay(*source, &text)
+                    .map_or(text, |message| message.excerpt()),
             )
         }
         (CopyPart::Message, Item::AgentMessage { text, .. } | Item::Plan { text }) => {
@@ -283,6 +284,7 @@ mod tests {
     #[test]
     fn copying_a_message_keeps_its_source() {
         let prompt = Item::UserMessage {
+            source: None,
             content: vec![
                 part(Some("# not a heading *here*"), None),
                 part(None, Some("/tmp/a.png")),

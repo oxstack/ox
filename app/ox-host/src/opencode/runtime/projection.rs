@@ -136,7 +136,7 @@ pub(super) fn snapshot(
                     deletions += r;
                 }
             }
-            Item::UserMessage { content } => {
+            Item::UserMessage { content, .. } => {
                 has_screenshots |= content.iter().any(|c| {
                     c.path.as_deref().is_some_and(|p| {
                         let lower = p.trim().to_ascii_lowercase();
@@ -517,13 +517,28 @@ pub fn rebuild_reviews(timeline: &mut Timeline) {
 
 pub(super) fn timeline(page: &HistoryPage) -> Timeline {
     let mut items = Vec::new();
+    // OpenCode 1 embeds the synthetic part. OpenCode 2 places it immediately before the prompt.
+    let mut pending = None;
     for entry in &page.entries {
         let info = &entry.info;
         let role = info["role"].as_str();
         let Some(turn) = info["parentID"].as_str().or_else(|| info["id"].as_str()) else {
             continue;
         };
+        let mut source = pending.take();
         if role == Some("user") {
+            for part in &entry.parts {
+                if part["synthetic"] == true
+                    && let Some(context) = part["text"]
+                        .as_str()
+                        .and_then(|s| s.strip_prefix("<ox-context>\n"))
+                {
+                    source = ox_desk_core::session_message::Source::context(context);
+                    if entry.parts.iter().all(|p| p["synthetic"] == true) {
+                        pending = source;
+                    }
+                }
+            }
             let mut has_text_part = false;
             let mut file_parts: Vec<Content> = Vec::new();
             for part in &entry.parts {
@@ -563,7 +578,7 @@ pub(super) fn timeline(page: &HistoryPage) -> Timeline {
                     } else {
                         text.to_owned()
                     };
-                    let item = Item::UserMessage { content };
+                    let item = Item::UserMessage { content, source };
                     items.push(TimelineItem {
                         turn: turn.into(),
                         id: id.into(),
@@ -587,6 +602,7 @@ pub(super) fn timeline(page: &HistoryPage) -> Timeline {
                     .collect::<Vec<_>>()
                     .join("\n");
                 let item = Item::UserMessage {
+                    source,
                     content: file_parts,
                 };
                 items.push(TimelineItem {
@@ -786,6 +802,33 @@ fn turn_error(page: &HistoryPage, user: &str) -> String {
 mod tests {
     use super::*;
     use crate::opencode::{PermissionRequest, Session};
+
+    #[test]
+    fn both_opencode_generations_keep_the_sender_without_showing_context() {
+        let context = json!({"type":"text","synthetic":true,"text":"<ox-context>\nOX generated this worker status update.\nsecret\n</ox-context>"});
+        let prompt = json!({"id":"visible","type":"text","text":"hello"});
+        let entry = |id: &str, parts| HistoryEntry {
+            info: json!({"role":"user","id":id}),
+            parts,
+        };
+        for mut entries in [
+            vec![entry("first", vec![context.clone(), prompt.clone()])],
+            vec![
+                entry("synthetic", vec![context.clone()]),
+                entry("first", vec![prompt.clone()]),
+            ],
+        ] {
+            entries.push(entry("second", vec![prompt.clone()]));
+            let t = timeline(&HistoryPage {
+                entries,
+                before: None,
+            });
+            assert_eq!(t.items.len(), 2);
+            assert_eq!(t.items[0].text, "hello");
+            assert_eq!(t.items[0].detail["UserMessage"]["source"], "worker");
+            assert!(t.items[1].detail["UserMessage"].get("source").is_none());
+        }
+    }
 
     #[test]
     fn projection_surfaces_reasoning_parts_real_errors_and_allow_always() {

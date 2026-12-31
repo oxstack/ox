@@ -26,7 +26,7 @@ fn item_view(k: &ItemKey, e: &Entry) -> TimelineItem {
             ("assistant", text.clone(), json!({"update":is_update}))
         }
         Item::Plan { text } => ("plan", text.clone(), Value::Null),
-        Item::UserMessage { content } => (
+        Item::UserMessage { content, .. } => (
             "user",
             content
                 .iter()
@@ -2962,6 +2962,7 @@ mod session_change_tests {
             (
                 key("user"),
                 Item::UserMessage {
+                    source: None,
                     content: vec![
                         Content {
                             text: Some(format!("Please look at {n}")),

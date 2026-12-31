@@ -1550,7 +1550,14 @@ impl Store {
         }?;
         let (id, text) = process.first.take().unwrap();
         let images = std::mem::take(&mut process.first_images);
-        process.first_context = None;
+        let source = process
+            .first_context
+            .take()
+            .as_deref()
+            .and_then(crate::session_message::Source::context);
+        if let Some(source) = source {
+            process.events.sources.insert(id.clone(), source);
+        }
         process.events.sent(&id, &text, images.clone());
         let notice = process
             .worker_notice
@@ -1566,7 +1573,13 @@ impl Store {
             .active_turn
             .get_or_insert_with(|| id.clone())
             .clone();
-        transcript.observe_item(turn, id, claude_user_item(text, &images), true, None);
+        transcript.observe_item(
+            turn,
+            id,
+            claude_user_item(text, &images, source),
+            true,
+            None,
+        );
         self.changed.transcript(owner);
         self.changed.mark(Changed::THREADS);
         Ok(())
@@ -1915,7 +1928,11 @@ pub(super) fn claude_content(
     Ok(blocks)
 }
 
-fn claude_user_item(text: String, images: &[crate::mentions::ImageInput]) -> Item {
+fn claude_user_item(
+    text: String,
+    images: &[crate::mentions::ImageInput],
+    source: Option<crate::session_message::Source>,
+) -> Item {
     let mut content = Vec::with_capacity(images.len() + usize::from(!text.is_empty()));
     if !text.is_empty() {
         content.push(Content {
@@ -1930,5 +1947,5 @@ fn claude_user_item(text: String, images: &[crate::mentions::ImageInput]) -> Ite
         };
         content.push(Content { text: None, path });
     }
-    Item::UserMessage { content }
+    Item::UserMessage { content, source }
 }

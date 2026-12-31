@@ -42,9 +42,12 @@ pub(crate) fn snapshot(
             continue;
         };
         let message = match &entry.item {
-            Item::UserMessage { content } => {
+            Item::UserMessage { content, source } => {
                 let mut parts = content.iter().filter_map(|part| part.text.as_deref());
-                match parts.next().and_then(session_message::received) {
+                match parts
+                    .next()
+                    .and_then(|text| session_message::relay(*source, text))
+                {
                     Some(message) => excerpt(&message.from_label(), [message.text.as_str()]),
                     None => {
                         let text = content
@@ -538,6 +541,32 @@ mod tests {
             revision: 1,
             detail,
         }
+    }
+
+    #[test]
+    fn reader_distinguishes_a_legacy_notice_from_a_person_quoting_it() {
+        let text = "OX worker #42: failed (update 9).\nDisconnected";
+        let shown = snapshot_from(vec![
+            item(
+                "notice",
+                "user",
+                text,
+                json!({"UserMessage":{"content":[{"text":text}]}}),
+            ),
+            item(
+                "person",
+                "user",
+                text,
+                json!({"UserMessage":{"source":"person","content":[{"text":text}]}}),
+            ),
+        ]);
+        assert_eq!(
+            shown.messages,
+            [
+                "From Worker #42 · Update 9 · FAILED\nDisconnected".to_owned(),
+                format!("You\n{text}")
+            ]
+        );
     }
 
     #[test]

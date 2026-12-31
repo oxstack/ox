@@ -87,7 +87,7 @@ impl Store {
             for ix in 0..t.len() {
                 if let Some(Row::Message(key)) = t.row(ix)
                     && let Some(entry) = t.entry(key)
-                    && let Item::UserMessage { content } = &entry.item
+                    && let Item::UserMessage { content, .. } = &entry.item
                     && let Some(text) = content
                         .iter()
                         .find_map(|part| part.text.as_deref().filter(|s| !s.trim().is_empty()))

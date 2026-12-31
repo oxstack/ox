@@ -174,17 +174,21 @@ fn searched_text(entry: &Entry) -> Cow<'_, str> {
 }
 
 fn message_text(content: &[Content], picture: Option<&str>) -> String {
-    let text = content
+    content
         .iter()
         .filter_map(|part| part.text.as_deref().or(part.path.as_deref()).or(picture))
         .collect::<Vec<_>>()
-        .join("\n");
-    ox_desk_core::session_message::received(&text).map_or(text, |message| message.text)
+        .join("\n")
 }
 
 fn text_of<'a>(entry: &'a Entry, picture: Option<&str>) -> Cow<'a, str> {
     match &entry.item {
-        Item::UserMessage { content } => message_text(content, picture).into(),
+        Item::UserMessage { content, source } => {
+            let text = message_text(content, picture);
+            ox_desk_core::session_message::relay(*source, &text)
+                .map_or(text, |m| m.excerpt())
+                .into()
+        }
         Item::Reasoning { summary } => summary.join("\n\n").into(),
         Item::Plan { text } | Item::AgentMessage { text, .. } => text.as_str().into(),
         _ => cards::full_text(entry).into(),
@@ -194,7 +198,7 @@ fn text_of<'a>(entry: &'a Entry, picture: Option<&str>) -> Cow<'a, str> {
 /// Cheap change signature: streamed items only grow, so their text lengths identify a revision.
 fn signature(entry: &Entry) -> usize {
     let own = match &entry.item {
-        Item::UserMessage { content } => content
+        Item::UserMessage { content, .. } => content
             .iter()
             .map(|c| c.text.as_deref().or(c.path.as_deref()).map_or(0, str::len))
             .sum(),

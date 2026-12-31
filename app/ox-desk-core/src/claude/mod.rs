@@ -355,7 +355,12 @@ impl Decoder {
             out.push(Event::Item {
                 scope,
                 id: required(row, "uuid")?,
-                item: Item::UserMessage { content: items },
+                item: Item::UserMessage {
+                    source: row["additionalContext"]
+                        .as_str()
+                        .and_then(crate::session_message::Source::context),
+                    content: items,
+                },
                 completed: true,
                 output: None,
             });

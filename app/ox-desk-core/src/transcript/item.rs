@@ -69,6 +69,8 @@ fn patch_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::sync::Arc<s
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Item {
     UserMessage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<crate::session_message::Source>,
         content: Vec<Content>,
     },
     AgentMessage {
@@ -123,7 +125,7 @@ impl Item {
     }
 
     pub(crate) fn user_prompt_line(&self) -> Option<&str> {
-        let Self::UserMessage { content } = self else {
+        let Self::UserMessage { content, .. } = self else {
             return None;
         };
         content

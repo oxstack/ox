@@ -1038,6 +1038,7 @@ impl Store {
             {
                 let request = request.to_owned();
                 update.detail = json!(crate::transcript::item::Item::UserMessage {
+                    source: None,
                     content: vec![crate::transcript::item::Content {
                         text: Some(request.clone()),
                         path: None,
@@ -1382,6 +1383,7 @@ mod tests {
             text: text.into(),
             revision: 0,
             detail: json!(crate::transcript::item::Item::UserMessage {
+                source: None,
                 content: vec![crate::transcript::item::Content {
                     text: Some(text.into()),
                     path: None,

@@ -101,6 +101,61 @@ fn byline(author: Div, actions: impl IntoElement) -> Div {
         .child(actions)
 }
 
+pub(super) fn relay_card(
+    p: Palette,
+    message: &ox_desk_core::session_message::Relay,
+    actions: impl IntoElement,
+) -> Div {
+    use crate::appearance::mix;
+    use ox_desk_core::{cartridge::RELAY_PIXELS, session_message::Signal};
+    let ink = match message.signal {
+        Signal::Message => p.muted,
+        Signal::Success => p.success,
+        Signal::Attention => p.warning,
+        Signal::Failure => p.error,
+    };
+    let header = row()
+        .min_w_0()
+        .max_w_full()
+        .flex_wrap()
+        .gap(px(SPACE_M))
+        .child(
+            row()
+                .gap(px(SPACE_S))
+                .child(crate::activity::pixel_icon(RELAY_PIXELS, ink))
+                .child(
+                    crate::kit::micro_label(p, "A2A")
+                        .font_family(crate::appearance::LABEL_FONT)
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(ink)),
+                ),
+        )
+        .child(
+            small(p, message.sender.clone())
+                .min_w_0()
+                .max_w_full()
+                .text_color(rgb(p.fg))
+                .font_weight(FontWeight::SEMIBOLD),
+        )
+        .child(
+            crate::kit::status_badge(p, ink, message.status)
+                .border_color(rgb(mix(p.panel, ink, 36)))
+                .bg(rgb(mix(p.panel, ink, 10))),
+        );
+    col()
+        .w_full()
+        .min_w_0()
+        .gap(px(SPACE_S))
+        .px(px(SPACE_L))
+        .py(px(SPACE_M))
+        .rounded(px(8.))
+        .border_1()
+        .border_l(px(3.))
+        .border_color(rgb(mix(p.line, ink, 32)))
+        .bg(rgb(mix(p.panel, ink, 4)))
+        .child(byline(header, actions))
+}
+
 fn message_actions(
     store: &ox_desk_core::store::Store,
     p: Palette,
@@ -141,23 +196,23 @@ fn message_actions(
                         && let Some(entry) =
                             store.transcript(&target).and_then(|t| t.entry(&quote_key))
                     {
-                        let role = if matches!(
-                            entry.item,
-                            ox_desk_core::transcript::item::Item::UserMessage { .. }
-                        ) {
-                            "User"
-                        } else {
-                            "Agent"
-                        };
-                        let excerpt = tools::entry_text(entry).into_owned();
+                        let (role, excerpt) =
+                            if let Item::UserMessage { content, source } = &entry.item {
+                                match ox_desk_core::session_message::relay(
+                                    *source,
+                                    &sent::split(content).0,
+                                ) {
+                                    Some(m) => (m.from_label(), m.text),
+                                    None => ("User".into(), tools::entry_text(entry).into_owned()),
+                                }
+                            } else {
+                                ("Agent".into(), tools::entry_text(entry).into_owned())
+                            };
                         if excerpt.trim().is_empty() {
                             return;
                         }
                         store.contexts_mut(Some(&target)).push(
-                            ox_desk_core::mentions::ComposerContext::MessageQuote {
-                                role: role.into(),
-                                excerpt,
-                            },
+                            ox_desk_core::mentions::ComposerContext::MessageQuote { role, excerpt },
                         );
                         s.schedule_draft_save(cx);
                         s.focus_editor_for = Some(Some(target.clone()));
@@ -1001,9 +1056,9 @@ impl Workbench {
                                 )
                             })
                     }
-                    Item::UserMessage { content } => {
+                    Item::UserMessage { content, source } => {
                         let (mut text, attached) = sent::split(content);
-                        let received = ox_desk_core::session_message::received(&text);
+                        let received = ox_desk_core::session_message::relay(*source, &text);
                         // A Claude handoff target's first turn carries the earlier
                         // conversation. Fold it under the handoff marker.
                         let mut carried = None;
@@ -1045,18 +1100,21 @@ impl Workbench {
                                 .into_iter()
                                 .map(|range| (range, tools::find_mark(p)))
                                 .collect::<Vec<_>>();
-                            frame
-                                .py_2()
-                                .child(byline(
-                                    small(p, message.from_label()),
+                            let local = self.link.remote().is_none().then_some(&*links.cwd);
+                            frame.py_2().child(
+                                relay_card(
+                                    p,
+                                    &message,
                                     message_actions(store, p, id, index, key, cx),
-                                ))
+                                )
                                 .child(selectable::text(
                                     ("received-message", index),
                                     message.text,
                                     Surface::Transcript.order(index, 0),
                                     marks,
                                 ))
+                                .children(sent::attachments(p, index, &attached, local, cx)),
+                            )
                         } else {
                             let rendered = (!text.is_empty()).then(|| {
                                 view.message(

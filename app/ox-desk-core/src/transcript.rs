@@ -61,7 +61,7 @@ pub struct SwappedTranscript {
 
 /// Whether `e` is a user message with exactly this text and these attachments.
 fn says(e: &Entry, text: &str, attachments: &[Option<String>]) -> bool {
-    let Item::UserMessage { content } = &e.item else {
+    let Item::UserMessage { content, .. } = &e.item else {
         return false;
     };
     let said: Vec<_> = content.iter().filter_map(|c| c.text.as_deref()).collect();
@@ -85,6 +85,9 @@ pub struct Transcript {
     // A summary-part notification can arrive before any visible text. Keep its
     // place in the summary without creating a transcript row or splitting tools.
     pending_summaries: HashMap<ItemKey, Vec<String>>,
+    /// Codex returns userMessage separately from the submitted additionalContext.
+    /// Match only within this thread, until the turn ends.
+    pub(crate) pending_sources: VecDeque<(String, crate::session_message::Source)>,
     /// A repeated live completion must not reopen a question someone already answered.
     pub(crate) async_question_items: HashSet<ItemKey>,
     front: i64,
@@ -331,7 +334,7 @@ impl Transcript {
                 return false;
             }
             match &entry.item {
-                item::Item::UserMessage { content } => content
+                item::Item::UserMessage { content, .. } => content
                     .iter()
                     .any(|c| c.path.as_deref().is_some_and(has_image_path)),
                 item::Item::McpToolCall { status, tool, .. }
@@ -853,6 +856,7 @@ impl Transcript {
                 }
             }
             Change::TurnCompleted { error, interrupted } => {
+                self.pending_sources.clear();
                 self.pending_summaries
                     .retain(|key, _| key.turn != event.turn);
                 if self.active_turn.as_ref() == Some(&event.turn) {
@@ -866,7 +870,21 @@ impl Transcript {
                     self.error = Some(error);
                 }
             }
-            Change::Item { row, completed } => {
+            Change::Item { mut row, completed } => {
+                if let Item::UserMessage { content, source } = &mut row.item
+                    && !self.entries.contains_key(&ItemKey {
+                        turn: event.turn.clone(),
+                        item: row.id.clone(),
+                    })
+                    && let Some(text) = content.iter().find_map(|part| part.text.as_deref())
+                    && let Some(i) = self
+                        .pending_sources
+                        .iter()
+                        .position(|(sent, _)| sent == text)
+                    && let Some((_, sender)) = self.pending_sources.remove(i)
+                {
+                    source.get_or_insert(sender);
+                }
                 self.observe_item(event.turn, row.id, row.item, completed, None)
             }
             Change::Delta { item, target, text } => {
@@ -933,6 +951,16 @@ impl Transcript {
         self.item_log().touch(&key);
         if completed && let Some(entry) = self.entries.get_mut(&key) {
             self.remeasure.insert(entry.position);
+            if let Item::UserMessage { source, content } = &mut item
+                && source.is_none()
+                && let Item::UserMessage {
+                    source: previous,
+                    content: old,
+                } = &entry.item
+                && old == content
+            {
+                *source = *previous;
+            }
             entry.item = item;
             entry.revision += 1;
             entry.appending_since = entry.revision;
