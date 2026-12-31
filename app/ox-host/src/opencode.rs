@@ -324,7 +324,10 @@ impl Adapter {
     /// follows the operator, project and agent rules alone.
     pub fn create(&self, owner: &Owner, title: &str, access: Option<Access>) -> Result<Session> {
         self.check_owner(owner)?;
-        let rules = access.map(|access| self.rules(access)).transpose()?;
+        let rules = access
+            .or(self.profile.ephemeral.then_some(Access::ReadOnly))
+            .map(|access| self.rules(access))
+            .transpose()?;
         if self.contract == Contract::Api {
             return self.session(self.api_create(title, rules)?);
         }
@@ -389,15 +392,19 @@ impl Adapter {
             ("list", "*", "allow"),
             ("question", "*", "allow"),
         ];
-        let rules: Vec<(&str, &str, &str)> = match access {
-            Access::Default => Vec::new(),
-            Access::ReadOnly => read.into(),
-            Access::Workspace => read.into_iter().chain([("edit", "*", "allow")]).collect(),
-            Access::Yolo => vec![("*", "*", "allow")],
-            _ => {
-                return Err(Error::InvalidInput(
-                    "OpenCode has no such permission preset",
-                ));
+        let rules: Vec<(&str, &str, &str)> = if self.profile.ephemeral {
+            vec![("*", "*", "deny")]
+        } else {
+            match access {
+                Access::Default => Vec::new(),
+                Access::ReadOnly => read.into(),
+                Access::Workspace => read.into_iter().chain([("edit", "*", "allow")]).collect(),
+                Access::Yolo => vec![("*", "*", "allow")],
+                _ => {
+                    return Err(Error::InvalidInput(
+                        "OpenCode has no such permission preset",
+                    ));
+                }
             }
         };
         let api = self.contract == Contract::Api;

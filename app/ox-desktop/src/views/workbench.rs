@@ -646,6 +646,7 @@ impl Workbench {
         let front = active.is_some();
         let first_frame = active.flatten();
         cx.observe_window_activation(window, |s, window, cx| {
+            s.watch_guide(window, cx);
             if window.is_window_active()
                 && let Some(waiter) = s.waiting_frame.take()
             {
@@ -660,6 +661,7 @@ impl Workbench {
         })
         .detach();
         cx.observe_window_visibility(window, |s, _, window, cx| {
+            s.watch_guide(window, cx);
             if s.store.is_some() {
                 let _ = s.wake.try_send(());
             }
@@ -1888,6 +1890,9 @@ impl Workbench {
         if front && !self.front {
             self.refresh_worker_hosts();
         }
+        if !front {
+            self.review.watch = None;
+        }
         self.front = front;
         if let Some(store) = &mut self.store {
             store.set_front(front);
@@ -1977,6 +1982,7 @@ impl Workbench {
             self.visible_inline_terminal = None;
             self.focus_editor_for = None;
             self.clear_browser_preview(Some(window), cx);
+            self.review.watch = None;
         }
         if front && !self.front {
             self.refresh_worker_hosts();
@@ -2006,6 +2012,7 @@ impl Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.watch_guide(window, cx);
         crate::app::guard(cx, |cx| self.draw(window, cx).into_any_element())
     }
 }
@@ -2271,7 +2278,10 @@ impl Workbench {
             .flatten();
         let file_preview = self.file_preview_sheet(window.viewport_size().height * 0.6, cx);
         let usage = self.usage_bar(cx);
-        let review = asks.is_none().then(|| self.review_panel(cx)).flatten();
+        let review = asks
+            .is_none()
+            .then(|| self.side_drawer(cx).or_else(|| self.review_panel(cx)))
+            .flatten();
         let review_width = px(self.review_width as f32 + 5.);
         let narrow_review = review.is_some() && self.pane_width - review_width < px(500.);
         let move_panel = self.live_move_panel(p, cx);
@@ -2752,6 +2762,7 @@ impl Workbench {
                                     .min_h(px(44.))
                                     .gap(px(SPACE_S))
                                     .child(breadcrumb)
+                                    .children(self.side_toggle(cx))
                                     .children(project_actions_button)
                                     .children(terminal)
                                     .children(disclosure),

@@ -1143,6 +1143,10 @@ impl Store {
                 capabilities: Vec::new(),
                 detail: json!({}),
             });
+        session.capabilities.extend([
+            crate::host_protocol::SIDE_CHAT_CAPABILITY.into(),
+            crate::host_protocol::REVIEW_GUIDE_CAPABILITY.into(),
+        ]);
         session.capabilities.push("open".into());
         session
             .capabilities

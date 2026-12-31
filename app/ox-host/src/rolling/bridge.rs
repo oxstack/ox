@@ -636,10 +636,9 @@ impl Connection {
             }
             _ if remote => Ok(()),
             _ => {
-                // Only an opening or the initial hello needs reading here, and both are
-                // small. Snapshots and timelines pass unparsed.
-                if (!self.views.hello_seen(Slot::Primary) || self.pool.tracking())
-                    && bytes.len() <= 64 * 1024
+                // Hello includes the catalog and can fill a whole bounded frame.
+                if (!self.views.hello_seen(Slot::Primary)
+                    || (self.pool.tracking() && bytes.len() <= 64 * 1024))
                     && let Ok(frame) = serde_json::from_slice::<Server>(&bytes)
                 {
                     match frame {
@@ -703,6 +702,15 @@ fn unsupported_action(
     slot: Slot,
     request: &Client,
 ) -> Option<Route> {
+    if let Client::Act { id, action, .. } = request
+        && let Some(cap) = action.review_capability()
+        && (!views.hello_seen(slot) || !views.supports(slot, cap))
+    {
+        return Some(Route::Refuse(Box::new(Server::Error {
+            id: Some(id.clone()),
+            message: format!("The owning host has not advertised {cap}."),
+        })));
+    }
     let needs_hello = matches!(
         request,
         Client::Act {

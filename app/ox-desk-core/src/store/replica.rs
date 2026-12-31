@@ -1,6 +1,8 @@
 //! In-memory presentation state for a subscribed client. Native I/O exists only
 //! on the publishing store. The caller provides one ordered, nonblocking writer.
 mod resume;
+mod review;
+pub use review::ReviewTools;
 #[cfg(unix)]
 mod transport;
 pub(in crate::store) use resume::KeptThread;
@@ -21,6 +23,8 @@ use serde_json::Value;
 type Writer = Box<dyn Fn(Action, Option<String>) -> io::Result<String> + Send + Sync>;
 type OutboxWriter = Box<dyn Fn(String, Action) -> io::Result<()> + Send + Sync>;
 pub struct Remote {
+    review_routes: Vec<Route>,
+    reviews: HashMap<String, ReviewTools>,
     writer: Writer,
     outbox_writer: Option<OutboxWriter>,
     prepared: Option<String>,
@@ -269,10 +273,12 @@ impl Store {
         send: impl Fn(Action, Option<String>) -> io::Result<String> + Send + Sync + 'static,
     ) -> Self {
         let remote = Remote {
+            review_routes: vec![],
             writer: Box::new(send),
             outbox_writer: None,
             prepared: None,
             dedupe: false,
+            reviews: Default::default(),
             checkpoints: Default::default(),
             scope_caps: vec![],
             caps: HashMap::new(),
@@ -1747,6 +1753,18 @@ impl Store {
                     self.changed.mark(Changed::NOTICE);
                 }
             }
+            Server::ReviewResult {
+                id,
+                scope,
+                thread,
+                result,
+            } if scope.project == self.profile.project && scope.route == self.profile.route => {
+                if let Some(t) = self.remote_mut().reviews.get_mut(&thread) {
+                    t.receive(&id, *result);
+                    self.check_guide(&thread);
+                    self.changed.mark(Changed::GIT_DIFF)
+                }
+            }
             Server::GitDiff {
                 id,
                 scope,
@@ -1770,15 +1788,23 @@ impl Store {
                     self.remote_mut().git_diff = Some(GitDiffState {
                         request_id: None,
                         loading: false,
-                        thread,
+                        thread: thread.clone(),
                         request,
                         view: Some(view),
                         changes,
                     });
+                    if let Some(thread) = thread {
+                        self.check_guide(&thread)
+                    }
                     self.changed.mark(Changed::GIT_DIFF);
                 }
             }
             Server::Error { id, message } => {
+                if let Some(id) = &id {
+                    for t in self.remote_mut().reviews.values_mut() {
+                        t.fail(id, &message)
+                    }
+                }
                 if let Some(ref err_id) = id
                     && self
                         .remote()
@@ -1884,6 +1910,10 @@ impl Store {
             self.remote_mut().restore = Some((loaded, None));
         }
         if let Link::Host(remote) = &mut previous.link {
+            for tools in remote.reviews.values_mut() {
+                tools.disconnected();
+            }
+            self.remote_mut().reviews = std::mem::take(&mut remote.reviews);
             self.remote_mut().stopping = lost_stops(std::mem::take(&mut remote.stopping));
         }
         if let Some(drafts) = previous.take_replica_drafts() {
@@ -3376,6 +3406,39 @@ mod local_command_tests {
                 }),
             })
             .collect()
+    }
+    #[test]
+    fn late_side_chat_reply_cannot_reopen_a_cleared_session_or_edit_the_draft() {
+        use crate::side_chat::*;
+        let mut store = Store::remote_client(profile(), |_, _| Ok("q".into()));
+        let mut sessions = page(0, 1);
+        sessions[0]
+            .capabilities
+            .push(crate::host_protocol::SIDE_CHAT_CAPABILITY.into());
+        let scope = scope_state(vec![]).scope;
+        store.apply_host(snapshot(1, sessions)).unwrap();
+        let id = "t00000";
+        store.edit(Some(id), "Keep this draft".into());
+        store.open_side_chat(id, SideChatAnchor::General);
+        assert!(store.ask_side_chat(id, "Why?".into()));
+        assert!(store.review_command(id, Action::CloseSideChat(id.into())));
+        store
+            .apply_host(Server::ReviewResult {
+                id: "q".into(),
+                scope,
+                thread: id.into(),
+                result: Box::new(ReviewResult::Chat(SideChatSession {
+                    id: "late".into(),
+                    anchor: SideChatAnchor::General,
+                    status: SideChatStatus::Ready,
+                    messages: vec![],
+                    error: None,
+                })),
+            })
+            .unwrap();
+        assert!(store.review_tools(id).unwrap().chat.is_none());
+        assert_eq!(store.draft(Some(id)), "Keep this draft");
+        assert!(store.contexts(Some(id)).is_empty());
     }
     fn scope_state(sessions: Vec<SessionView>) -> ScopeState {
         let route = Route::CODEX_SUBSCRIPTION;

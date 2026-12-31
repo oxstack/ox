@@ -47,6 +47,7 @@ pub(crate) enum Message {
     Request(u64, Box<Client>),
     Runtime(Scope, u64),
     Schema(Scope, u64, Box<ox_desk_core::slash::Capabilities>),
+    ReviewDone(Box<review_guide::Completion>),
     Discovered(u64, Box<Server>),
     MentionSearch {
         scope: Scope,
@@ -520,7 +521,13 @@ fn trim_allocator() {
 
 fn action_thread(action: &Action) -> Option<&str> {
     match action {
-        Action::Checkpoint(id, ..)
+        Action::GenerateReviewGuide(id, _)
+        | Action::CancelReviewGuide(id)
+        | Action::AskSideChat(id, _)
+        | Action::CancelSideChat(id)
+        | Action::CloseSideChat(id)
+        | Action::ClearSideChat(id)
+        | Action::Checkpoint(id, ..)
         | Action::QueuePrompt(id, _)
         | Action::EditQueuedPrompt(id, ..)
         | Action::ReorderQueuedPrompt(id, ..)
@@ -593,6 +600,7 @@ pub(crate) struct Engine {
     worker_results: HashMap<u64, linked::ResultState>,
     worker_result_seq: u64,
     receipts: Receipts,
+    reviews: review_guide::Jobs,
     action_journal: crate::action_journal::Journal,
     notice_attempts: HashMap<u64, Instant>,
     notice_history: HashMap<u64, notices::HistoryPage>,
@@ -667,9 +675,11 @@ mod opencode;
 mod oxa;
 pub(crate) mod pr_watch;
 pub(crate) mod quota_resume;
+pub(crate) mod review_guide;
 mod routine_access;
 mod routines;
 mod session_messages;
+mod side_chat;
 mod source_moves;
 mod subscription_usage;
 mod target_moves;
@@ -806,6 +816,7 @@ impl Engine {
             worker_results: Default::default(),
             worker_result_seq: 0,
             receipts: Receipts::default(),
+            reviews: Default::default(),
             action_journal: crate::action_journal::Journal::open(dir)?,
             notice_attempts: HashMap::new(),
             notice_history: HashMap::new(),
@@ -902,6 +913,7 @@ impl Engine {
                 } else {
                     // Rolling retirement also drains without an exec target.
                     running == 0
+                        && self.reviews.is_empty()
                         && !self.running.values().any(Live::has_pending_promotion)
                         && self.subprocs.active_count() == 0
                 };
@@ -1226,6 +1238,7 @@ impl Engine {
                         )?;
                     }
                 }
+                Some(Message::ReviewDone(done)) => self.review_done(*done)?,
                 Some(Message::Discovered(id, mut frame)) => {
                     if let Server::Discovered { scope, rows, .. } = frame.as_mut() {
                         self.index_discovered(scope, rows);
@@ -1420,6 +1433,8 @@ impl Engine {
                     wire::WORKSPACE_FILE_LITERALS,
                     wire::WORKSPACE_FILE_PNG,
                     wire::GIT_DIFF_SCOPES_CAPABILITY,
+                    wire::REVIEW_GUIDE_CAPABILITY,
+                    wire::SIDE_CHAT_CAPABILITY,
                     wire::PR_WATCH_CAPABILITY,
                     wire::PROJECT_ACTIONS_CAPABILITY,
                     wire::TRANSCRIPT_SEARCH_CAPABILITY,
@@ -1788,6 +1803,12 @@ impl Engine {
                         id,
                         fail("Subscribe to the target scope before sending actions".into()),
                     );
+                }
+                if action.review_capability().is_some() && approval.is_none() {
+                    return match self.review_action(id, key.clone(), scope, action) {
+                        Ok(()) => Ok(()),
+                        Err(e) => self.reply(id, fail(e.to_string())),
+                    };
                 }
                 let action = match action {
                     Action::ReadItems(thread, before) if approval.is_none() => {
@@ -4233,6 +4254,7 @@ impl Engine {
                 self.host_id.to_string(),
                 &self.state_dir,
                 &self.config,
+                false,
                 move |event| into.push(event),
             )?
         } else if scope.route.runtime == Runtime::Oxa {
@@ -6081,18 +6103,20 @@ impl Engine {
     /// terminal handoffs (`live.terminal`) awaiting their runtime reply, per
     /// connected scope.
     fn pending_sends(&self) -> usize {
-        self.running
-            .values()
-            .filter(|live| {
-                live.has_pending_promotion()
-                    || (!matches!(
-                        live.store.state(),
-                        Connection::Closed(_) | Connection::SignInRequired
-                    ) && (live.store.has_pending_turn()
-                        || live.opening.is_some()
-                        || live.terminal.is_some()))
-            })
-            .count()
+        self.reviews.len()
+            + self
+                .running
+                .values()
+                .filter(|live| {
+                    live.has_pending_promotion()
+                        || (!matches!(
+                            live.store.state(),
+                            Connection::Closed(_) | Connection::SignInRequired
+                        ) && (live.store.has_pending_turn()
+                            || live.opening.is_some()
+                            || live.terminal.is_some()))
+                })
+                .count()
     }
 
     /// Sends a runtime accepted that have not yet become a running turn, per
@@ -6124,7 +6148,10 @@ impl Engine {
     /// drain as soon as the turn finishes or starts, and an accepted send that
     /// has not become a turn needs the same room to become one.
     fn forced_grace(&self) -> Duration {
-        if self.running_turns() > 0 || self.pending_turns() > 0 || self.subprocs.active_count() > 0
+        if !self.reviews.is_empty()
+            || self.running_turns() > 0
+            || self.pending_turns() > 0
+            || self.subprocs.active_count() > 0
         {
             crate::control::DEFAULT_BOUND
         } else {
@@ -10112,6 +10139,61 @@ mod tests {
             engine.running.get_mut(&scope).unwrap().terminal = None;
             assert_eq!(engine.pending_sends(), 0);
             assert!(engine.settled_for_replacement());
+        }
+        #[test]
+        fn review_work_holds_replacement_and_drain_only_allows_cancellation() {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+            let mut engine = Engine::open(config(&root), &root, tx).unwrap();
+            let (scope, _) = scopes(&root);
+            engine.draining = Some(Instant::now());
+            let guide = Action::GenerateReviewGuide(
+                "lead".into(),
+                Box::new(ox_desk_core::review_guide::ReviewGuideRequest {
+                    recorded_turn: false,
+                    scope: wire::GitDiffScope::Uncommitted,
+                    route: None,
+                    model: None,
+                }),
+            );
+            let chat = Action::AskSideChat(
+                "lead".into(),
+                Box::new(ox_desk_core::side_chat::SideChatRequest {
+                    session_id: None,
+                    anchor: ox_desk_core::side_chat::SideChatAnchor::General,
+                    question: "why".into(),
+                    route: None,
+                    model: None,
+                }),
+            );
+            for (side, start, cancel) in [
+                (false, guide, Action::CancelReviewGuide("lead".into())),
+                (true, chat, Action::CancelSideChat("lead".into())),
+            ] {
+                assert!(crate::handover::starts_work(&start));
+                assert!(!crate::handover::starts_work(&cancel));
+                assert_eq!(
+                    engine
+                        .review_action(7, "request".into(), scope.clone(), start)
+                        .unwrap_err()
+                        .to_string(),
+                    crate::handover::REFUSAL
+                );
+                engine.reviews.insert(
+                    ((scope.clone(), "lead".into(), side), uuid::Uuid::new_v4()),
+                    Default::default(),
+                );
+                assert!(engine.forced_grace() >= crate::control::DEFAULT_BOUND);
+                assert!(engine.work_blockers().is_some());
+                assert!(!engine.settled_for_replacement());
+                engine
+                    .review_action(7, "cancel".into(), scope.clone(), cancel)
+                    .unwrap();
+                assert!(!engine.settled_for_replacement());
+                engine.reviews.clear();
+                assert!(engine.settled_for_replacement());
+            }
         }
         fn view(scope: &Scope, id: &str, status: &str, access: &str) -> wire::SessionView {
             let row = ThreadRow {

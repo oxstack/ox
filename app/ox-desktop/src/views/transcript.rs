@@ -97,6 +97,7 @@ fn byline(author: Div, copy: impl IntoElement) -> Div {
 }
 
 fn copy_message_control(
+    store: &ox_desk_core::store::Store,
     p: Palette,
     owner: &str,
     index: usize,
@@ -107,6 +108,8 @@ fn copy_message_control(
     let (owner, key) = (owner.to_owned(), key.clone());
     let target = owner.clone();
     let quote_key = key.clone();
+    let side_key = key.clone();
+    let side_owner = owner.clone();
     // Its place is kept, so pointing at a message moves nothing.
     row()
         .flex_shrink_0()
@@ -116,6 +119,35 @@ fn copy_message_control(
                 .group_hover(MESSAGE_GROUP, |s| s.opacity(1.))
                 .in_focus(|s| s.opacity(1.))
         })
+        .when(
+            store.has_capability(&owner, ox_desk_core::host_protocol::SIDE_CHAT_CAPABILITY),
+            |v| {
+                v.child(crate::kit::toolbar_button(
+                    p,
+                    ("side-message", index),
+                    "Ask in side chat",
+                    true,
+                    cx.listener(move |s, _, w, cx| {
+                        if let Some(entry) = s
+                            .store
+                            .as_ref()
+                            .and_then(|store| store.transcript(&side_owner))
+                            .and_then(|t| t.entry(&side_key))
+                        {
+                            let excerpt = tools::entry_text(entry).into_owned();
+                            s.ask_beside(
+                                ox_desk_core::side_chat::SideChatAnchor::Message {
+                                    turn_id: side_key.turn.clone(),
+                                    excerpt,
+                                },
+                                w,
+                                cx,
+                            );
+                        }
+                    }),
+                ))
+            },
+        )
         .child(crate::kit::toolbar_button(
             p,
             ("quote", index),
@@ -982,7 +1014,7 @@ impl Workbench {
                                 .py_2()
                                 .child(byline(
                                     small(p, message.from_label()),
-                                    copy_message_control(p, id, index, key, cx),
+                                    copy_message_control(store, p, id, index, key, cx),
                                 ))
                                 .child(selectable::text(
                                     ("received-message", index),
@@ -1011,7 +1043,10 @@ impl Workbench {
                                 .pt(px(SPACE_L))
                                 .pb(px(SPACE_M))
                                 .gap(px(SPACE_S))
-                                .child(byline(you, copy_message_control(p, id, index, key, cx)))
+                                .child(byline(
+                                    you,
+                                    copy_message_control(store, p, id, index, key, cx),
+                                ))
                                 .children(carried)
                                 .children(rendered)
                                 .children(sent::attachments(p, index, &attached, local, cx))
@@ -1037,7 +1072,10 @@ impl Workbench {
                             .pt(px(if *is_update { SPACE_S } else { SPACE_M }))
                             .pb(px(if *is_update { SPACE_S } else { SPACE_L }))
                             .gap(px(SPACE_S))
-                            .child(byline(author, copy_message_control(p, id, index, key, cx)))
+                            .child(byline(
+                                author,
+                                copy_message_control(store, p, id, index, key, cx),
+                            ))
                             .child(view.message(
                                 id,
                                 key,
@@ -1051,7 +1089,7 @@ impl Workbench {
                     Item::Plan { text } => frame
                         .child(byline(
                             small(p, "Plan"),
-                            copy_message_control(p, id, index, key, cx),
+                            copy_message_control(store, p, id, index, key, cx),
                         ))
                         .child(view.message(id, key, entry.revision, 0, text, links, cx)),
                     _ => frame,

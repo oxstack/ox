@@ -80,6 +80,12 @@ actions! {
     ReadItems(String,Option<(String,String)>)=>Target::Host,
     Checkpoint(String,String,crate::host_protocol::CheckpointOperation)=>Target::Host,
     ReadGitDiff(Option<String>,crate::host_protocol::GitDiffScope)=>Target::Host,
+GenerateReviewGuide(String,Box<crate::review_guide::ReviewGuideRequest>)=>Target::Host,
+CancelReviewGuide(String)=>Target::Host,
+AskSideChat(String,Box<crate::side_chat::SideChatRequest>)=>Target::Host,
+CancelSideChat(String)=>Target::Host,
+ClearSideChat(String)=>Target::Host,
+CloseSideChat(String)=>Target::Host,
     WatchPr(String,crate::pr_watch::PrWatchSpec)=>Target::Host,
     StopWatchingPr(String,Option<u64>)=>Target::Host,
     InvestigatePr(String)=>Target::Host,
@@ -222,6 +228,14 @@ impl Store {
                     "Turn checkpoints require the OX session host.",
                 ));
             }
+            Action::GenerateReviewGuide(..)
+            | Action::CancelReviewGuide(_)
+            | Action::AskSideChat(..)
+            | Action::CancelSideChat(_)
+            | Action::ClearSideChat(_)
+            | Action::CloseSideChat(_) => {
+                return Err(io::Error::other("Review tools require a session host."));
+            }
             Action::ReadGitDiff(..) => {
                 return Err(io::Error::other(
                     "Git diff scopes require the OX session host.",
@@ -281,11 +295,131 @@ impl Store {
     }
 }
 
+impl Action {
+    pub fn valid_review_request(
+        &self,
+        listed: impl Fn(&crate::runtime::Route) -> bool,
+        git: bool,
+        checkpoints: bool,
+    ) -> bool {
+        use crate::{
+            host_protocol::GitDiffScope,
+            side_chat::{valid_model, valid_route},
+        };
+        let (route, model) = match self {
+            Self::GenerateReviewGuide(_, r) => {
+                let checkpoint = matches!(r.scope, GitDiffScope::Checkpoint { .. });
+                if !git
+                    || !r.scope.is_valid()
+                    || (checkpoint && !checkpoints)
+                    || (r.recorded_turn && !checkpoint)
+                {
+                    return false;
+                }
+                (&r.route, &r.model)
+            }
+            Self::AskSideChat(_, r) => {
+                if !r.valid() {
+                    return false;
+                }
+                (&r.route, &r.model)
+            }
+            _ => return true,
+        };
+        route.as_ref().is_none_or(|r| valid_route(r, listed(r)))
+            && model.as_deref().is_none_or(valid_model)
+    }
+    pub fn review_capability(&self) -> Option<&'static str> {
+        match self {
+            Self::GenerateReviewGuide(..) | Self::CancelReviewGuide(_) => {
+                Some(crate::host_protocol::REVIEW_GUIDE_CAPABILITY)
+            }
+            Self::AskSideChat(..)
+            | Self::CancelSideChat(_)
+            | Self::ClearSideChat(_)
+            | Self::CloseSideChat(_) => Some(crate::host_protocol::SIDE_CHAT_CAPABILITY),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn review_requests_validate_routes_models_scopes_and_wire_bounds() {
+        use crate::{
+            host_protocol::GitDiffScope, review_guide::ReviewGuideRequest, runtime::Runtime,
+            side_chat::*,
+        };
+        let guide = |scope, route, model| {
+            Action::GenerateReviewGuide(
+                "lead".into(),
+                Box::new(ReviewGuideRequest {
+                    scope,
+                    route,
+                    model,
+                    recorded_turn: false,
+                }),
+            )
+        };
+        let valid = |action: Action| action.valid_review_request(|_| false, true, true);
+        assert!(!valid(guide(
+            GitDiffScope::Uncommitted,
+            Some(Runtime::Codex.route(None)),
+            None
+        )));
+        assert!(!valid(guide(
+            GitDiffScope::Uncommitted,
+            Some(Runtime::Codex.route(Some("-bad".into()))),
+            None
+        )));
+        for model in ["-x", "two words", "abc\u{7f}", &"x".repeat(257)] {
+            assert!(!valid(guide(
+                GitDiffScope::Uncommitted,
+                None,
+                Some(model.into())
+            )));
+        }
+        assert!(!valid(guide(
+            GitDiffScope::Branch {
+                base: Some("--bad".into())
+            },
+            None,
+            None
+        )));
+        let checkpoint = guide(
+            GitDiffScope::Checkpoint {
+                turn: "turn".into(),
+            },
+            None,
+            None,
+        );
+        assert!(!checkpoint.valid_review_request(|_| true, true, false));
+        assert!(!checkpoint.valid_review_request(|_| true, false, true));
+        assert!(valid(checkpoint));
+        let mut chat = SideChatRequest {
+            session_id: None,
+            anchor: SideChatAnchor::General,
+            question: "why".into(),
+            route: None,
+            model: None,
+        };
+        assert!(chat.valid());
+        chat.question = " ".into();
+        assert!(!chat.valid());
+        chat.question = "why".into();
+        chat.session_id = Some("x".repeat(257));
+        assert!(!chat.valid());
+        chat.session_id = None;
+        chat.anchor = SideChatAnchor::Message {
+            turn_id: "turn".into(),
+            excerpt: "x".repeat(16385),
+        };
+        assert!(!chat.valid());
+    }
     #[test]
     fn open_code_answers_preserve_each_group_without_changing_legacy_serialization() {
         let request = RequestId::Text("que_test".into());

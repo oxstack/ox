@@ -251,6 +251,7 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
         Some(opencode_host_protocol::COMMAND) if args.len() == 1 => {
             return opencode::hosted::run(&codex_home).await;
         }
+        Some("--ox-oxa-text-v1") if args.len() == 1 => return workers::oxa_text(&codex_home).await,
         Some(oxa_host::COMMAND) if args.len() == 1 => return oxa_host::run(&codex_home).await,
         Some("doctor") if args.iter().any(|arg| arg == "--live") => {
             return diagnostics::run(&args[1..], &codex_home).await;

@@ -129,6 +129,11 @@ fn merge_checkpoints(state: &Path, other: &Path) -> io::Result<()> {
 pub(crate) fn merge(state: &Path, other: &Path) -> io::Result<()> {
     check(state, other)?;
     merge_checkpoints(state, other)?;
+    // Sidecars can exist before the first ledger or queue write.
+    crate::engine::review_guide::absorb(state, other)?;
+    crate::engine::pr_watch::absorb_sidecar(state, other)?;
+    crate::repo_config::absorb_sidecar(state, other)?;
+    crate::engine::quota_resume::absorb_sidecar(state, other)?;
     if !other.join(crate::durable::LEDGER).exists() && !other.join(crate::durable::QUEUES).exists()
     {
         return Ok(());
@@ -158,9 +163,6 @@ pub(crate) fn merge(state: &Path, other: &Path) -> io::Result<()> {
     if worktrees.len() != before {
         crate::worktrees::save(state, &worktrees)?;
     }
-    crate::engine::pr_watch::absorb_sidecar(state, other)?;
-    crate::repo_config::absorb_sidecar(state, other)?;
-    crate::engine::quota_resume::absorb_sidecar(state, other)?;
     merge_moves(state, other)
 }
 
