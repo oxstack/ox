@@ -20,6 +20,7 @@ use ox_desk_core::{
 };
 use std::{collections::HashMap, path::PathBuf};
 mod patch;
+mod tour;
 use patch::{Excerpt, Selection, SplitCell, SplitKind, SplitRow};
 
 type FileKey = (String, String, String);
@@ -125,6 +126,14 @@ struct FileSelection {
 
 #[derive(Default)]
 pub(super) struct ReviewPane {
+    scroll: ScrollHandle,
+    pub(super) watch: Option<Task<()>>,
+    jump: Option<(
+        String,
+        ox_desk_core::review_guide::ReviewGuideStep,
+        ScrollAnchor,
+    )>,
+    chat_input: HashMap<String, Entity<InputState>>,
     pub(super) open: bool,
     pub(super) scope: ReviewScope,
     pub(super) diff_layout: DiffLayout,
@@ -276,6 +285,7 @@ impl Workbench {
         let effective = if supports { next } else { ReviewScope::Turn };
         self.review.restore_target = None;
         self.review.inspecting = false;
+        self.review.jump = None;
         self.review.scope = effective;
         self.clear_review_note(window, cx);
         if let Some(req) = self.current_git_diff_request() {
@@ -789,6 +799,7 @@ impl Workbench {
 
         let mut pane = col()
             .id(SharedString::from(format!("turn-review-{owner}")))
+            .track_scroll(&self.review.scroll)
             .overflow_y_scroll()
             .flex_1()
             .min_h_0()
@@ -801,6 +812,9 @@ impl Workbench {
             pane = pane.child(scope_bar);
         }
 
+        if let Some(scope) = self.current_git_diff_request() {
+            pane = pane.children(self.tour(p, owner, scope, false, cx));
+        }
         let points = store.checkpoints(owner);
         if !points.is_empty() && active_scope == ReviewScope::Turn {
             pane = pane.child(self.checkpoint_controls(p, owner, points, cx));
@@ -848,6 +862,15 @@ impl Workbench {
             .get(owner)
             .and_then(|pin| turns.find(|(_, id, _)| id == pin))
             .unwrap_or(latest);
+        pane = pane.children(self.tour(
+            p,
+            owner,
+            GitDiffScope::Checkpoint {
+                turn: turn.to_owned(),
+            },
+            true,
+            cx,
+        ));
         let raw_groups = review.file_groups();
         let label = turn_label(
             ordinal,
@@ -1328,7 +1351,16 @@ impl Workbench {
             let path = entry.path;
             let patches = entry.patches;
             let key = (owner.to_owned(), turn_or_scope.to_owned(), path.to_owned());
-            let pages = self.review.expanded.get(&key).copied();
+            let pages = if self
+                .review
+                .jump
+                .as_ref()
+                .is_some_and(|(id, s, _)| id == owner && self.matches_path(path, &s.file))
+            {
+                Some(usize::MAX)
+            } else {
+                self.review.expanded.get(&key).copied()
+            };
             let expanded = pages.is_some();
             let toggle_key = key.clone();
             let path_label = std::path::Path::new(path)
@@ -1395,7 +1427,20 @@ impl Workbench {
                                         false,
                                         true,
                                         cx.listener(move |s, _, _, cx| {
-                                            if s.review.expanded.remove(&toggle_key).is_none() {
+                                            if s.review.jump.as_ref().is_some_and(
+                                                |(owner, step, _)| {
+                                                    owner == &toggle_key.0
+                                                        && s.matches_path(&toggle_key.2, &step.file)
+                                                },
+                                            ) {
+                                                s.review.jump = None;
+                                                s.review.expanded.remove(&toggle_key);
+                                            } else if s
+                                                .review
+                                                .expanded
+                                                .remove(&toggle_key)
+                                                .is_none()
+                                            {
                                                 s.review.expanded.insert(toggle_key.clone(), 1);
                                             } else if s.review.selection.as_ref().is_some_and(
                                                 |selection| selection.key == toggle_key,
@@ -1659,6 +1704,7 @@ impl Workbench {
                             .text_color(rgb(p.muted))
                             .child(lines.line(line.text.clone())),
                     );
+                header_row = self.hunk_actions(header_row, key, page_lines, line_index, cx);
                 if let Some(hunk_range) = hunk_sel {
                     header_row = header_row.child(
                         crate::kit::toolbar_button(
@@ -1841,6 +1887,9 @@ impl Workbench {
                                 .text_color(rgb(p.muted))
                                 .child(lines.line(text)),
                         );
+                    if is_hunk {
+                        hdr = self.hunk_actions(hdr, key, page_lines, line_index, cx);
+                    }
                     if let Some(hunk_range) = hunk_sel {
                         hdr = hdr.child(
                             crate::kit::toolbar_button(

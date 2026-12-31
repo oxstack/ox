@@ -957,7 +957,7 @@ impl HostLink {
         resume: Option<(Scope, ox_desk_core::host_protocol::Cursor)>,
         receive: impl Fn(LinkEvent) + Send + Sync + 'static,
     ) -> io::Result<Store> {
-        let (input, mut socket, caps, version, scope) = match self {
+        let (input, mut socket, caps, version, scope, routes) = match self {
             Self::Local => {
                 // Keep opening an already-known scope whose directory (such as a cleaned-up
                 // worker git worktree) was removed on disk; the session host still rejects
@@ -973,8 +973,9 @@ impl HostLink {
                     project,
                     route: route.clone(),
                 };
-                let (input, socket, caps, version) = self.handshake()?;
-                (input, socket, caps, version, scope)
+                let ((input, socket, caps, version), _, _, routes) =
+                    handshake_stream_full(connect_or_start(&Paths::discover()?)?, None)?;
+                (input, socket, caps, version, scope, routes)
             }
             Self::Remote(host) if project.is_absolute() => {
                 let ((input, socket, caps, version), _, projects, routes) =
@@ -988,7 +989,7 @@ impl HostLink {
                 if !scope_reachable_from_hello(&projects, &routes, &scope) {
                     scope.project = host.choose(&scope.project, &scope.route)?;
                 }
-                (input, socket, caps, version, scope)
+                (input, socket, caps, version, scope, routes)
             }
             Self::Remote(_) => {
                 return Err(io::Error::other(
@@ -1021,7 +1022,7 @@ impl HostLink {
             },
         )?;
         let client = getrandom::u64().map_err(io::Error::other)?;
-        replica::ReplicaTransport {
+        let mut store = replica::ReplicaTransport {
             request_prefix: format!("desktop-{client:016x}"),
             local: matches!(self, Self::Local),
             native_commands: self.remote().is_some(),
@@ -1030,7 +1031,9 @@ impl HostLink {
             after,
             terminal,
         }
-        .attach(scope, input, socket, receive)
+        .attach(scope, input, socket, receive)?;
+        store.set_review_routes(routes);
+        Ok(store)
     }
 }
 /// A historical session and the coordinates the host verified while reading it.

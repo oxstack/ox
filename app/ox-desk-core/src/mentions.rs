@@ -245,6 +245,12 @@ pub fn turn_input(text: String, images: &[ImageInput]) -> std::io::Result<Vec<Tu
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ComposerContext {
+    SideChatAnswer {
+        source: String,
+        excerpt: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
     DiffRange {
         path: String,
         start_line: usize,
@@ -303,6 +309,7 @@ impl ComposerContext {
                     .map_or(String::new(), |c| format!(" · {c}")),
                 exit_code.map_or(String::new(), |n| format!(" (exit {n})"))
             ),
+            Self::SideChatAnswer { source, .. } => format!("Side chat · {source}"),
             Self::MessageQuote { role, .. } => format!("Quote · {role}"),
             Self::WorkerResult { job_id, label, .. } => format!("Worker · {label} ({job_id})"),
         }
@@ -313,13 +320,16 @@ impl ComposerContext {
             Self::DiffRange { excerpt, .. }
             | Self::FileRange { excerpt, .. }
             | Self::TerminalExcerpt { excerpt, .. }
+            | Self::SideChatAnswer { excerpt, .. }
             | Self::MessageQuote { excerpt, .. } => excerpt,
             Self::WorkerResult { summary, .. } => summary,
         }
     }
     pub fn note_mut(&mut self) -> Option<&mut Option<String>> {
         match self {
-            Self::DiffRange { note, .. } | Self::FileRange { note, .. } => Some(note),
+            Self::SideChatAnswer { note, .. }
+            | Self::DiffRange { note, .. }
+            | Self::FileRange { note, .. } => Some(note),
             _ => None,
         }
     }
@@ -354,7 +364,10 @@ pub fn attributed(text: &str, contexts: &[ComposerContext]) -> String {
             out.push('\n');
         }
         out.push_str(&fence);
-        if let ComposerContext::DiffRange {
+        if let ComposerContext::SideChatAnswer {
+            note: Some(note), ..
+        }
+        | ComposerContext::DiffRange {
             note: Some(note), ..
         }
         | ComposerContext::FileRange {
@@ -710,6 +723,7 @@ pub enum ComposerTool {
     Clear,
     Preview(usize),
     Note(usize),
+    EditAnswer(usize),
     Remove(usize),
     Edit(String),
     Save(String),

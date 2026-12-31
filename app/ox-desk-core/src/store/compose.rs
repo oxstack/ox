@@ -1909,6 +1909,17 @@ impl Store {
             if self.preview_context == Some(i) {
                 let mut preview = c.excerpt().to_string();
                 let mut controls = vec![];
+                if matches!(c, ComposerContext::SideChatAnswer { .. }) {
+                    controls.push((
+                        if self.draft(owner).is_empty() {
+                            "Edit answer in draft"
+                        } else {
+                            "Replace answer with draft"
+                        }
+                        .into(),
+                        EditAnswer(i),
+                    ));
+                }
                 if let ComposerContext::FileRange { note, .. }
                 | ComposerContext::DiffRange { note, .. } = c
                 {
@@ -1985,6 +1996,21 @@ impl Store {
                 }
                 self.preview_context = None;
             }
+            EditAnswer(i) => {
+                let draft = self.draft(owner).to_owned();
+                if let Some(ComposerContext::SideChatAnswer { excerpt, .. }) =
+                    self.contexts_mut(owner).get_mut(i)
+                {
+                    if draft.is_empty() {
+                        let text = excerpt.clone();
+                        self.edit(owner, text)
+                    } else {
+                        *excerpt = draft;
+                        self.edit(owner, String::new());
+                        self.preview_context = None
+                    }
+                }
+            }
             Note(i) => {
                 let text = self.draft(owner).to_owned();
                 if let Some(note) = self.contexts_mut(owner).get_mut(i)?.note_mut() {
@@ -2045,6 +2071,29 @@ mod tests {
     use crate::mentions::ImageInput;
     use crate::store::Profile;
 
+    #[test]
+    fn side_answer_is_an_editable_attributed_draft_only() {
+        use crate::mentions::ComposerTool;
+        let mut s = ready();
+        let owner = Some("parent");
+        let answer = crate::side_chat::SideChatMessage {
+            assistant: true,
+            route: crate::runtime::Route::CODEX_SUBSCRIPTION,
+            model: Some("review-model".into()),
+            text: "answer".into(),
+        };
+        s.contexts_mut(owner).push(answer.chip());
+        s.use_tool(owner, ComposerTool::EditAnswer(0));
+        assert_eq!(s.draft(owner), "answer");
+        s.edit(owner, "excerpt".into());
+        s.use_tool(owner, ComposerTool::EditAnswer(0));
+        let text = crate::mentions::attributed(s.draft(owner), s.contexts(owner));
+        assert!(text.contains("review-model") && text.contains("excerpt"));
+        assert!(s.draft(owner).is_empty());
+        assert!(!s.has_pending_turn());
+        s.use_tool(owner, ComposerTool::Remove(0));
+        assert!(s.contexts(owner).is_empty());
+    }
     fn ready() -> Store {
         let directory = std::env::temp_dir();
         let link = Link::spawn(

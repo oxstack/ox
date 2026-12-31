@@ -80,6 +80,12 @@ actions! {
     ReadItems(String,Option<(String,String)>)=>Target::Host,
     Checkpoint(String,String,crate::host_protocol::CheckpointOperation)=>Target::Host,
     ReadGitDiff(Option<String>,crate::host_protocol::GitDiffScope)=>Target::Host,
+GenerateReviewGuide(String,Box<crate::review_guide::ReviewGuideRequest>)=>Target::Host,
+CancelReviewGuide(String)=>Target::Host,
+AskSideChat(String,Box<crate::side_chat::SideChatRequest>)=>Target::Host,
+CancelSideChat(String)=>Target::Host,
+ClearSideChat(String)=>Target::Host,
+CloseSideChat(String)=>Target::Host,
     SearchThreads(String)=>Target::Runtime(Operation::SearchThreads),
     MoreThreads=>Target::Runtime(Operation::MoreThreads),
     ExecuteCommand(Option<String>)=>Target::Runtime(Operation::ExecuteCommand),
@@ -216,6 +222,14 @@ impl Store {
                     "Turn checkpoints require the OX session host.",
                 ));
             }
+            Action::GenerateReviewGuide(..)
+            | Action::CancelReviewGuide(_)
+            | Action::AskSideChat(..)
+            | Action::CancelSideChat(_)
+            | Action::ClearSideChat(_)
+            | Action::CloseSideChat(_) => {
+                return Err(io::Error::other("Review tools require a session host."));
+            }
             Action::ReadGitDiff(..) => {
                 return Err(io::Error::other(
                     "Git diff scopes require the OX session host.",
@@ -260,6 +274,21 @@ impl Store {
             Action::ResumeHere(id) => self.resume_here(&id)?,
         }
         Ok(Effect::Applied)
+    }
+}
+
+impl Action {
+    pub fn review_capability(&self) -> Option<&'static str> {
+        match self {
+            Self::GenerateReviewGuide(..) | Self::CancelReviewGuide(_) => {
+                Some(crate::host_protocol::REVIEW_GUIDE_CAPABILITY)
+            }
+            Self::AskSideChat(..)
+            | Self::CancelSideChat(_)
+            | Self::ClearSideChat(_)
+            | Self::CloseSideChat(_) => Some(crate::host_protocol::SIDE_CHAT_CAPABILITY),
+            _ => None,
+        }
     }
 }
 

@@ -2297,3 +2297,45 @@ fn git_diff_scopes_handles_secondary_disconnect_reconnect_and_client_cursor_resu
     let (resumed_forwarded, _) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(resumed_forwarded["id"], "resumed-new");
 }
+
+#[test]
+fn review_tools_require_the_owning_generation_to_advertise_each_operation() {
+    use super::{
+        bridge::{Route as Destination, route},
+        views::Views,
+    };
+    use ox_desk_core::actions::Action;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let pool = pool(&root, Some(backend(&root.join("s"), Slot::Secondary)));
+    let backend = pool.current().unwrap();
+    let scope = scope(&root);
+    pool.owners
+        .bind(&scope, "native", "t", Slot::Secondary)
+        .unwrap();
+    for action in [
+        Action::CancelReviewGuide("t".into()),
+        Action::ClearSideChat("t".into()),
+    ] {
+        let cap = action.review_capability().unwrap();
+        let mut request = Client::Act {
+            id: "check".into(),
+            scope: scope.clone(),
+            action,
+            approval: None,
+        };
+        let mut views = Views::new();
+        views.set_engine_capabilities(false, &[cap.into()]);
+        for supported in [None, Some(false), Some(true)] {
+            if let Some(on) = supported {
+                views.set_engine_capabilities(true, &if on { vec![cap.into()] } else { vec![] });
+            }
+            let decision = route(&pool, Some(&backend), true, &mut views, &mut request).unwrap();
+            if supported == Some(true) {
+                assert!(matches!(decision, Destination::Remote))
+            } else {
+                assert!(matches!(decision, Destination::Refuse(_)))
+            }
+        }
+    }
+}

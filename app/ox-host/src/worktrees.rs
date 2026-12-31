@@ -231,6 +231,7 @@ fn read_uncommitted_diff(checkout: &Path, policy: &GitDiffPolicy) -> GitDiffView
         }
     };
     let mut view = build_view_from_patch(source_label, bounded, &scoped, policy);
+    view.snapshot_refs.extend(head_oid);
     view.head_label = head_label;
     append_untracked_files(&scoped, policy, &mut view);
     view
@@ -286,6 +287,11 @@ fn read_branch_diff(
         }
     };
     let mut view = build_view_from_patch(source_label, bounded, &scoped, policy);
+    view.snapshot_refs.extend([
+        resolved.base_commit,
+        resolved.merge_base,
+        resolved.head_commit,
+    ]);
     view.resolved_base = Some(resolved.base_label);
     view.head_label = Some(resolved.head_label);
     view.base_candidates = resolved.candidates;
@@ -431,6 +437,7 @@ fn read_worker_result_diff(
                 Ok(bounded) => {
                     let mut view =
                         build_view_from_patch(source_label, bounded, &worker_scoped, policy);
+                    view.snapshot_refs.extend([base.clone(), commit.clone()]);
                     if worker_scoped.canonical_workspace != lead.canonical_workspace
                         && worker_scoped.canonical_workspace.is_dir()
                     {
@@ -518,6 +525,14 @@ fn read_worker_result_diff(
                 Ok(bounded) => {
                     let mut view =
                         build_view_from_patch(source_label, bounded, &worker_scoped, policy);
+                    view.snapshot_refs.extend(base_commit);
+                    view.snapshot_refs.extend(
+                        results::head_commit(&worker_scoped.canonical_repo)
+                            .ok()
+                            .flatten(),
+                    );
+                    view.snapshot_refs
+                        .extend(results::head_commit(&lead.canonical_repo).ok().flatten());
                     view.head_label = branch;
                     if worker_scoped.canonical_workspace.is_dir() {
                         append_untracked_files(&worker_scoped, policy, &mut view);
@@ -591,6 +606,7 @@ fn diff_worker_ref_fallback(
                     &effective_lead,
                     policy,
                 );
+                view.snapshot_refs.extend([lead_head, mb, worker_tip]);
                 view.selected_worker = selected_worker;
                 view.workers = workers;
                 return view;
@@ -806,7 +822,12 @@ fn build_view_from_patch(
         });
     }
 
+    use sha2::Digest;
     GitDiffView {
+        snapshot_refs: vec![format!(
+            "{:x}",
+            sha2::Sha256::digest(bounded.patch.replace("\r\n", "\n"))
+        )],
         source_label,
         files,
         truncated,

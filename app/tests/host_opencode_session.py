@@ -302,6 +302,8 @@ def exercise(root, host, ox, stock, provider, network):
             assert set(row["capabilities"]) == {
                 "open",
                 "prompt_queue",
+                "side_chat",
+                "review_guide",
                 "outbox_dedupe",
                 "access",
                 "queue_access",

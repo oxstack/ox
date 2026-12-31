@@ -36,6 +36,47 @@ Tier numbers are the order from #95: 1 getting started without a desktop,
 2 daily sessions, 3 terminal, 4 host care, 5 multiple hosts, workers, moves and
 memory, 6 advanced configuration.
 
+## Guided review and side chat
+
+Open **Changes & plan**, select a turn, uncommitted changes, branch, worker
+result or checkpoint, then choose **Guide me**. Desktop shows the tour above
+the patch. Mobile opens a sheet. **Prev** and **Next** move between steps.
+**Jump to hunk** opens the file at the relevant patch. When the host reports a
+different snapshot, **Stale** means the explanation describes an earlier
+version. **Refresh** asks the selected model for a new tour.
+
+Choose **Ask in side chat** on a message, hunk or guide step. Desktop also
+offers **Side chat** in the session tools. The thread model is the default.
+Selecting another route sends the anchor, recent parent context and side
+conversation to that account. The parent transcript stays unchanged.
+**Bring answer back** adds a removable source chip to the draft. Review it
+before sending. **Clear** removes the side history and keeps the anchor.
+**Close** discards the side chat. Neither action removes chips already added.
+
+The owning host advertises `review_guide` and `side_chat` independently.
+Both use protocol 13 with the existing minimum of 12. Codex and Claude use
+isolated tool-free turns. Hosted OpenCode and Oxa use read-only sessions in
+a temporary project. Antigravity uses its native Plan mode there. The host
+does not approve tools during these requests. A harness may retain its own
+account activity. OX keeps results in private `review-guides-v1.json` and
+`side-chats-v1.json` files outside the conversation catalog.
+
+The following host environment variables accept `0` for unlimited. Existing
+Git viewer and transport bounds still apply.
+
+| Variable | Default | Purpose |
+| --- | ---: | --- |
+| `OX_REVIEW_GUIDE_DIFF_BYTES` | 131072 | Patch input to the model |
+| `OX_REVIEW_GUIDE_STEPS` | 32 | Steps per tour |
+| `OX_REVIEW_GUIDE_PARSE_ATTEMPTS` | 16 | Candidate JSON starts |
+| `OX_REVIEW_GUIDE_OUTPUT_BYTES` | 524288 | Guide parser input |
+| `OX_REVIEW_OUTPUT_BYTES` | 524288 | Native result size |
+| `OX_SIDE_CHAT_CONTEXT_BYTES` | 16384 | Recent parent excerpt |
+| `OX_SIDE_CHAT_ANCHOR_BYTES` | 16384 | Selected excerpt |
+| `OX_SIDE_CHAT_MESSAGE_BYTES` | 32768 | Bytes per question or reply |
+| `OX_SIDE_CHAT_MESSAGES` | 40 | Messages per conversation |
+| `OX_SIDE_CHAT_SESSIONS` | 64 | Retained chats, with active requests kept until completion |
+
 ## Checkpoints and the mobile outbox
 
 In Desktop or Mobile turn review, open **Checkpoint** to inspect the working

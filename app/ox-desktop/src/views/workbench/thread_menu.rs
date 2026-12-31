@@ -84,6 +84,17 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(store) = self.store.as_mut()
+            && let Some(id) = store.selected().map(str::to_owned)
+            && store.review_tools(&id).is_some_and(|t| t.anchor.is_some())
+        {
+            store.review_command(
+                &id,
+                ox_desk_core::actions::Action::CloseSideChat(id.clone()),
+            );
+            cx.notify();
+            return true;
+        }
         if let Some(picker) = &self.model_picker {
             if !picker.is_tuning() {
                 return false;

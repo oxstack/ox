@@ -119,6 +119,7 @@ pub(crate) struct Access {
     hello: Option<u32>,
     client_capabilities: bool,
     git_diff_scopes: bool,
+    review_caps: Vec<String>,
     checkpoints: bool,
     ready: bool,
     projects: HashSet<PathBuf>,
@@ -162,6 +163,7 @@ impl Access {
                     self.checkpoints = capabilities
                         .iter()
                         .any(|c| c == ox_desk_core::host_protocol::TURN_CHECKPOINTS);
+                    self.review_caps = capabilities.to_vec();
                     self.git_diff_scopes = capabilities
                         .iter()
                         .any(|c| c == ox_desk_core::host_protocol::GIT_DIFF_SCOPES_CAPABILITY);
@@ -355,6 +357,12 @@ impl Access {
             {
                 "That access mode is not available for this route. Choose another and try again."
                     .into()
+            }
+            a if a
+                .review_capability()
+                .is_some_and(|c| !self.review_caps.iter().any(|s| s == c)) =>
+            {
+                "Update this host to use review tools.".into()
             }
             Action::Checkpoint(..)
             | Action::ReadGitDiff(
@@ -589,6 +597,19 @@ impl Access {
                     }
                     Action::DismissError(id) => {
                         approval.is_none() && !id.is_empty() && id.len() <= 512
+                    }
+                    Action::GenerateReviewGuide(id, _)
+                    | Action::CancelReviewGuide(id)
+                    | Action::AskSideChat(id, _)
+                    | Action::CancelSideChat(id)
+                    | Action::CloseSideChat(id)
+                    | Action::ClearSideChat(id) => {
+                        approval.is_none()
+                            && !id.is_empty()
+                            && id.len() <= 256
+                            && action
+                                .review_capability()
+                                .is_some_and(|c| self.review_caps.iter().any(|s| s == c))
                     }
                     Action::Checkpoint(id, turn, _) => {
                         self.checkpoints
@@ -2031,7 +2052,11 @@ mod tests {
             version: VERSION,
             projects: vec!["/approved".into()],
             routes: vec![scope.route.clone()],
-            capabilities: vec![ox_desk_core::host_protocol::GIT_DIFF_SCOPES_CAPABILITY.into()],
+            capabilities: vec![
+                ox_desk_core::host_protocol::GIT_DIFF_SCOPES_CAPABILITY.into(),
+                ox_desk_core::host_protocol::REVIEW_GUIDE_CAPABILITY.into(),
+                ox_desk_core::host_protocol::SIDE_CHAT_CAPABILITY.into(),
+            ],
             host: None,
         };
         capable
@@ -2046,5 +2071,25 @@ mod tests {
             },
         ));
         assert!(capable.permit(&app, &req));
+        for action in [
+            Action::CancelReviewGuide("lead".into()),
+            Action::CloseSideChat("lead".into()),
+        ] {
+            let Client::Act { scope, .. } = &req else {
+                unreachable!()
+            };
+            let request = Client::Act {
+                id: "review".into(),
+                scope: scope.clone(),
+                action,
+                approval: None,
+            };
+            assert!(!legacy.permit(&app, &request));
+            assert_eq!(
+                legacy.invalid(&app, &request).unwrap().0.as_deref(),
+                Some("review")
+            );
+            assert!(capable.permit(&app, &request));
+        }
     }
 }

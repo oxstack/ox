@@ -287,6 +287,98 @@
         {
           "additionalProperties": false,
           "properties": {
+            "generate_review_guide": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "$ref": "#/$defs/ReviewGuideRequest"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "generate_review_guide"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "cancel_review_guide": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cancel_review_guide"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "ask_side_chat": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "$ref": "#/$defs/SideChatRequest"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "ask_side_chat"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "cancel_side_chat": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cancel_side_chat"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "clear_side_chat": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "clear_side_chat"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "close_side_chat": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "close_side_chat"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "search_threads": {
               "type": "string"
             }
@@ -2398,6 +2490,33 @@
       "oneOf": [
         {
           "properties": {
+            "excerpt": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "side_chat_answer",
+              "type": "string"
+            },
+            "note": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "source": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "source",
+            "excerpt"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "end_line": {
               "format": "uint",
               "minimum": 0,
@@ -2872,6 +2991,13 @@
             "string",
             "null"
           ]
+        },
+        "snapshot_refs": {
+          "description": "Immutable revision identities and digest before display pagination.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "source_label": {
           "default": "",
@@ -4726,6 +4852,192 @@
         }
       ]
     },
+    "ReviewGuide": {
+      "properties": {
+        "error": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "request": {
+          "$ref": "#/$defs/ReviewGuideRequest"
+        },
+        "snapshot_fingerprint": {
+          "type": "string"
+        },
+        "stale": {
+          "default": false,
+          "type": "boolean"
+        },
+        "status": {
+          "$ref": "#/$defs/ReviewGuideStatus"
+        },
+        "steps": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ReviewGuideStep"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "request",
+        "snapshot_fingerprint",
+        "status"
+      ],
+      "type": "object"
+    },
+    "ReviewGuideRequest": {
+      "properties": {
+        "model": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recorded_turn": {
+          "default": false,
+          "type": "boolean"
+        },
+        "route": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Route"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "scope": {
+          "$ref": "#/$defs/GitDiffScope"
+        }
+      },
+      "required": [
+        "scope"
+      ],
+      "type": "object"
+    },
+    "ReviewGuideRisk": {
+      "properties": {
+        "level": {
+          "$ref": "#/$defs/RiskLevel"
+        },
+        "note": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "required": [
+        "level"
+      ],
+      "type": "object"
+    },
+    "ReviewGuideStatus": {
+      "enum": [
+        "Generating",
+        "Ready",
+        "Failed",
+        "Cancelled"
+      ],
+      "type": "string"
+    },
+    "ReviewGuideStep": {
+      "properties": {
+        "explanation": {
+          "type": "string"
+        },
+        "file": {
+          "type": "string"
+        },
+        "hunk_header": {
+          "default": "",
+          "type": "string"
+        },
+        "index": {
+          "default": 0,
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "line_end": {
+          "default": 0,
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "line_start": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "risk": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReviewGuideRisk"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "explanation",
+        "file",
+        "line_start"
+      ],
+      "type": "object"
+    },
+    "ReviewResult": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Guide": {
+              "$ref": "#/$defs/ReviewGuide"
+            }
+          },
+          "required": [
+            "Guide"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Chat": {
+              "$ref": "#/$defs/SideChatSession"
+            }
+          },
+          "required": [
+            "Chat"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RiskLevel": {
+      "enum": [
+        "Low",
+        "Medium",
+        "High"
+      ],
+      "type": "string"
+    },
     "Route": {
       "properties": {
         "billing": {
@@ -6244,6 +6556,34 @@
           "type": "object"
         },
         {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "result": {
+              "$ref": "#/$defs/ReviewResult"
+            },
+            "scope": {
+              "$ref": "#/$defs/Scope"
+            },
+            "thread": {
+              "type": "string"
+            },
+            "type": {
+              "const": "review_result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "scope",
+            "thread",
+            "result"
+          ],
+          "type": "object"
+        },
+        {
           "description": "A bounded Git diff computed on the host for the checkout or linked worker\nresults of a subscribed scope. Answers `Action::ReadGitDiff`.",
           "properties": {
             "id": {
@@ -6356,6 +6696,226 @@
         "detail"
       ],
       "type": "object"
+    },
+    "SideChatAnchor": {
+      "oneOf": [
+        {
+          "enum": [
+            "General"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Message": {
+              "properties": {
+                "excerpt": {
+                  "type": "string"
+                },
+                "turn_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "turn_id",
+                "excerpt"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "Message"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "DiffHunk": {
+              "properties": {
+                "excerpt": {
+                  "type": "string"
+                },
+                "file": {
+                  "type": "string"
+                },
+                "hunk_header": {
+                  "type": "string"
+                },
+                "line_end": {
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "line_start": {
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "scope": {
+                  "$ref": "#/$defs/GitDiffScope"
+                }
+              },
+              "required": [
+                "scope",
+                "file",
+                "line_start",
+                "line_end",
+                "hunk_header",
+                "excerpt"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "DiffHunk"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "GuideStep": {
+              "properties": {
+                "excerpt": {
+                  "type": "string"
+                },
+                "guide_id": {
+                  "type": "string"
+                },
+                "step_index": {
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "title": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "guide_id",
+                "step_index",
+                "title",
+                "excerpt"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "GuideStep"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SideChatMessage": {
+      "properties": {
+        "assistant": {
+          "type": "boolean"
+        },
+        "model": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "route": {
+          "$ref": "#/$defs/Route"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "assistant",
+        "route",
+        "text"
+      ],
+      "type": "object"
+    },
+    "SideChatRequest": {
+      "properties": {
+        "anchor": {
+          "$ref": "#/$defs/SideChatAnchor"
+        },
+        "model": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "question": {
+          "type": "string"
+        },
+        "route": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Route"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "session_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "anchor",
+        "question"
+      ],
+      "type": "object"
+    },
+    "SideChatSession": {
+      "properties": {
+        "anchor": {
+          "$ref": "#/$defs/SideChatAnchor"
+        },
+        "error": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "messages": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/SideChatMessage"
+          },
+          "type": "array"
+        },
+        "status": {
+          "$ref": "#/$defs/SideChatStatus"
+        }
+      },
+      "required": [
+        "id",
+        "anchor",
+        "status"
+      ],
+      "type": "object"
+    },
+    "SideChatStatus": {
+      "enum": [
+        "Ready",
+        "Generating",
+        "Failed",
+        "Cancelled"
+      ],
+      "type": "string"
     },
     "SourceHost": {
       "description": "A host-local session or path is meaningful only on its owning machine.",

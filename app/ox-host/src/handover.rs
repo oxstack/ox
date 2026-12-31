@@ -37,7 +37,9 @@ pub(crate) fn version() -> &'static str {
 pub(crate) fn starts_work(action: &Action) -> bool {
     matches!(
         action,
-        Action::Submit(_)
+        Action::GenerateReviewGuide(..)
+            | Action::AskSideChat(..)
+            | Action::Submit(_)
             | Action::SendText(..)
             | Action::QueuePrompt(..)
             | Action::PromoteQueuedPrompt(..)
