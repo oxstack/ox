@@ -20,14 +20,14 @@ use ox_desk_core::transcript::{ItemKey, item::Item};
 const AWAY_FROM_END: f32 = 120.;
 
 /// A card for a message someone sent: a person's own prompt, or one that
-/// arrived from another session. `copy` sits on the eyebrow line and keeps its
-/// full touch target without making the card taller.
+/// arrived from another session. Keep the full action strip in normal flow
+/// below the text so wrapped controls never overlap the eyebrow or border.
 pub(crate) fn prompt_card(
     p: Palette,
     id: &str,
     label: impl Into<SharedString>,
     text: impl Into<SharedString>,
-    copy: Option<AnyElement>,
+    actions: Option<AnyElement>,
     footer: Option<AnyElement>,
     cx: &App,
 ) -> gpui::Div {
@@ -48,21 +48,7 @@ pub(crate) fn prompt_card(
                 .pl(px(9.))
                 .pr(px(12.))
                 .py(px(10.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .child(arcade::eyebrow(p, Tone::Accent, label, cx)),
-                        )
-                        .children(copy.map(|copy| {
-                            div().flex_shrink_0().my(px(-14.)).mr(px(-8.)).child(copy)
-                        })),
-                )
+                .child(arcade::eyebrow(p, Tone::Accent, label, cx))
                 .child(
                     div()
                         .w_full()
@@ -70,8 +56,48 @@ pub(crate) fn prompt_card(
                         .text_color(rgb(p.fg))
                         .child(selectable(format!("prompt-text-{id}"), text)),
                 )
-                .children(footer),
+                .children(footer)
+                .children(actions),
         )
+}
+
+pub(crate) fn message_actions(quote: Button, side: Option<Button>, copy: Button) -> gpui::Div {
+    div()
+        .flex()
+        .w_full()
+        .min_w_0()
+        .flex_wrap()
+        .items_center()
+        .child(quote)
+        .children(side)
+        .child(copy)
+}
+
+pub(crate) fn quote_button(id: impl Into<gpui::ElementId>, p: Palette, quoted: bool) -> Button {
+    code_copy::quiet_action(
+        id,
+        arcade::pixel_icon(
+            ox_desk_core::cartridge::QUOTE_PIXELS,
+            if quoted { p.success } else { p.accent },
+        ),
+        if quoted { "Quoted" } else { "Quote" },
+        if quoted {
+            "Quoted in composer"
+        } else {
+            "Quote in composer"
+        },
+        if quoted { p.success } else { p.muted },
+    )
+}
+
+pub(crate) fn side_button(id: impl Into<gpui::ElementId>, p: Palette) -> Button {
+    code_copy::quiet_action(
+        id,
+        arcade::pixel_icon(ox_desk_core::cartridge::SIDE_CHAT_PIXELS, p.muted),
+        "Side chat",
+        "Ask in side chat",
+        p.muted,
+    )
 }
 
 /// One answer to a question: a mark, the whole label, and what it means.

@@ -17040,35 +17040,48 @@ impl Mobile {
                 .then(|| {
                     let app = entity.downgrade();
                     let turn_id = key.turn.clone();
-                    button(("side-message", index), "Ask in side chat").on_click(move |_, w, cx| {
-                        let _ = app.update(cx, |a, cx| {
-                            a.open_question(
-                                ox_desk_core::side_chat::SideChatAnchor::Message {
-                                    turn_id: turn_id.clone(),
-                                    excerpt: text.clone(),
-                                },
-                                w,
-                                cx,
-                            )
-                        });
-                    })
+                    conversation_rows::side_button(("side-message", index), palette).on_click(
+                        move |_, w, cx| {
+                            let _ = app.update(cx, |a, cx| {
+                                a.open_question(
+                                    ox_desk_core::side_chat::SideChatAnchor::Message {
+                                        turn_id: turn_id.clone(),
+                                        excerpt: text.clone(),
+                                    },
+                                    w,
+                                    cx,
+                                )
+                            });
+                        },
+                    )
                 })
         };
         let quote = |role: String, text: String| {
             let entity = entity.downgrade();
-            button(("quote", index), "Quote in composer")
-                .min_h(px(arcade::TOUCH_TARGET))
-                .on_click(move |_, _, cx| {
+            let feedback =
+                code_copy::quote_key(&self.origin, self.owner().unwrap_or_default(), key);
+            let quoted = code_copy::state(&feedback) == code_copy::CopyState::Copied;
+            conversation_rows::quote_button(("quote", index), palette, quoted).on_click(
+                move |_, _, cx| {
                     let _ = entity.update(cx, |app, cx| {
+                        if app.store().is_none() {
+                            return;
+                        }
                         app.add_context(
                             ox_desk_core::mentions::ComposerContext::MessageQuote {
                                 role: role.clone(),
                                 excerpt: text.clone(),
                             },
                             cx,
-                        )
+                        );
+                        code_copy::record_feedback(
+                            feedback.clone(),
+                            code_copy::CopyState::Copied,
+                            cx,
+                        );
                     });
-                })
+                },
+            )
         };
         let still_arriving =
             index + 1 == transcript.len() && transcript.active_turn() == Some(key.turn.as_str());
@@ -17100,12 +17113,10 @@ impl Mobile {
                             None => ("YOU".to_owned(), text, None),
                         }
                     };
-                    let copy = div()
-                        .flex()
-                        .flex_wrap()
-                        .child(quote(label.clone(), text.clone()))
-                        .children(ask_side(text.clone()))
-                        .child(self.copy_part(
+                    let actions = conversation_rows::message_actions(
+                        quote(label.clone(), text.clone()),
+                        ask_side(text.clone()),
+                        self.copy_part(
                             key,
                             CopyPart::Message,
                             "Copy",
@@ -17113,8 +17124,8 @@ impl Mobile {
                             entity,
                             window,
                             cx,
-                        ))
-                        .into_any_element();
+                        ),
+                    );
                     div()
                         .py(px(6.))
                         .child(conversation_rows::prompt_card(
@@ -17122,7 +17133,7 @@ impl Mobile {
                             &id,
                             label,
                             text,
-                            Some(copy),
+                            Some(actions.into_any_element()),
                             footer,
                             cx,
                         ))
@@ -17140,14 +17151,12 @@ impl Mobile {
                     );
                     // Progress notes come in runs and text still arriving is
                     // not worth copying, so neither gets a button.
-                    let copy =
+                    let actions =
                         (!is_update && !still_arriving && !text.trim().is_empty()).then(|| {
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .child(quote("Agent".into(), text.to_string()))
-                                .children(ask_side(text.to_string()))
-                                .child(self.copy_part(
+                            conversation_rows::message_actions(
+                                quote("Agent".into(), text.to_string()),
+                                ask_side(text.to_string()),
+                                self.copy_part(
                                     key,
                                     CopyPart::Message,
                                     "Copy",
@@ -17155,7 +17164,8 @@ impl Mobile {
                                     entity,
                                     window,
                                     cx,
-                                ))
+                                ),
+                            )
                         });
                     column()
                         .w_full()
@@ -17170,7 +17180,7 @@ impl Mobile {
                             cx,
                         ))
                         .child(md)
-                        .children(copy)
+                        .children(actions)
                         .into_any_element()
                 }
                 Item::Plan { text } => {

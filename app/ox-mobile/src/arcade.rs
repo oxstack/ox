@@ -749,27 +749,7 @@ mod gpui_impl {
         } else {
             mix(mix(color, p.muted, 60), p.nav, 30)
         };
-        canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
-                for (y, line) in pattern.iter().enumerate() {
-                    for x in 0..7 {
-                        if line & (1 << (6 - x)) != 0 {
-                            window.paint_quad(fill(
-                                Bounds::new(
-                                    bounds.origin + point(px((x * 2) as f32), px((y * 2) as f32)),
-                                    size(px(2.), px(2.)),
-                                ),
-                                rgb(ink),
-                            ));
-                        }
-                    }
-                }
-            },
-        )
-        .w(px(14.))
-        .h(px(14.))
-        .flex_shrink_0()
+        pixel_icon(pattern, ink)
     }
 
     /// Crisp 7x7 pixel navigation icon for bottom tabs (14x14pt on 2px grid).
@@ -777,6 +757,10 @@ mod gpui_impl {
     pub(crate) fn tab_icon(p: Palette, kind: TabIcon, active: bool) -> impl IntoElement {
         let pattern = kind.pixels();
         let ink = if active { p.accent } else { p.muted };
+        pixel_icon(pattern, ink)
+    }
+
+    pub(crate) fn pixel_icon(pattern: [u8; 7], ink: u32) -> impl IntoElement {
         canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
@@ -1268,8 +1252,8 @@ pub(crate) use gpui_impl::install_bold_faces;
 pub(crate) use gpui_impl::{
     apply_font_size, apply_theme, banner, banner_dismiss, card, cartridge, choice_mark,
     disabled_keycap, disclosure, error_banner_dismiss, eyebrow, flame, key_glyph, keyboard_glyph,
-    marquee, mono_well, ox, primary_keycap, refresh_motion, section_rule, selectable_card,
-    status_pill, stripe, tab_icon, tappable_card,
+    marquee, mono_well, ox, pixel_icon, primary_keycap, refresh_motion, section_rule,
+    selectable_card, status_pill, stripe, tab_icon, tappable_card,
 };
 
 #[cfg(test)]

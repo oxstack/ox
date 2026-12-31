@@ -236,6 +236,16 @@ mod gpui_gallery {
     }
 
     fn render_conversation(p: Palette, cx: &App) -> impl IntoElement {
+        let actions = |id: &'static str, quoted| {
+            rows::message_actions(
+                rows::quote_button(gpui::SharedString::from(format!("quote-{id}")), p, quoted),
+                Some(rows::side_button(
+                    gpui::SharedString::from(format!("side-{id}")),
+                    p,
+                )),
+                code_copy::quiet_copy(id, p, id, "Copy", "message"),
+            )
+        };
         scroll("gallery-conversation")
             .child(
                 arcade::card(p)
@@ -290,10 +300,7 @@ mod gpui_gallery {
                 "gallery",
                 "YOU",
                 "Run the mobile test suite and verify dark + light contrast.",
-                Some(
-                    code_copy::quiet_copy("gal-copy-prompt", p, "gal-prompt", "Copy", "message")
-                        .into_any_element(),
-                ),
+                Some(actions("gal-copy-prompt", false).into_any_element()),
                 None,
                 cx,
             ))
@@ -305,13 +312,7 @@ mod gpui_gallery {
                             .text_color(rgb(p.fg))
                             .child("All 342 host tests pass. Ready to run the full iOS simulator check on the host."),
                     )
-                    .child(rows::copy_footer(code_copy::quiet_copy(
-                        "gal-copy-reply",
-                        p,
-                        "gal-reply",
-                        "Copy",
-                        "message",
-                    ))),
+                    .child(actions("gal-copy-reply", true)),
             )
             .child(
                 div()
