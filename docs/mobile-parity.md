@@ -69,10 +69,12 @@ Antigravity, OpenCode and Oxa. The handoff starts a new agent turn and can
 consume usage.
 
 Mobile saves submissions and queued follow-ups with their context chips and
-attachments in app-private pairing storage before dispatch. Each pairing can
-hold 32 pending sends and up to 4 MiB of encoded outbox data. When a send
-would exceed either limit, the composer keeps the draft and displays an
-error. Editing a draft leaves queued follow-ups intact. With
+attachments in app-private pairing storage before dispatch. A separate
+versioned outbox references binary files by SHA-256, so a previous release
+can rewrite its eight unconfirmed sends without changing pending messages.
+Attachments can total 24 MiB per message. If storage fails, offline sends
+stay in the composer. Online sends still go through with a warning that
+recovery may be unavailable. Editing a draft leaves queued follow-ups intact. With
 `outbox_dedupe` on the connection and owner, a reconnect in the same host
 epoch can replay a pending send using its original request ID. The host
 checks the action receipt before dispatch. **Cancel retry** stops a pending

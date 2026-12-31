@@ -21,10 +21,8 @@ use std::{
 const VERSION: u32 = 1;
 /// The most sends without an answer kept for one pairing.
 pub const MAX_SENDS: usize = 8;
-/// Include serialized attachments in the mobile outbox.
+/// Room for the most sends even when every byte of their text is escaped.
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_OUTBOX_SENDS: usize = 32;
-const FULL: &str = "Outbox full (32 pending sends or 4 MiB). Reduce attachments or wait for pending sends to finish.";
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
@@ -88,83 +86,24 @@ impl UnconfirmedFile {
         if self.sends.is_empty() {
             return crate::conversation_drafts::remove(path);
         }
-        // Do not replace the last readable outbox with a file the next
-        // launch would reject. Commit the payload before the network write.
-        if self
-            .sends
-            .iter()
-            .filter(|e| e.send.outbox.is_some())
-            .count()
-            > MAX_OUTBOX_SENDS
-        {
-            return Err(io::Error::other(FULL));
-        }
-        let dir = path.parent().unwrap();
-        fs::create_dir_all(dir)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        {
-            use std::io::Write;
-            let mut writer = io::BufWriter::new(&mut tmp);
-            #[derive(Serialize)]
-            struct Contents<'a> {
-                version: u32,
-                identity: &'a str,
-                sends: &'a [Entry],
-            }
-            struct Limited<W>(W, u64);
-            impl<W: Write> Write for Limited<W> {
-                fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                    if bytes.len() as u64 > self.1 {
-                        return Err(io::Error::other(FULL));
-                    }
-                    let n = self.0.write(bytes)?;
-                    self.1 -= n as u64;
-                    Ok(n)
-                }
-                fn flush(&mut self) -> io::Result<()> {
-                    self.0.flush()
-                }
-            }
-            serde_json::to_writer(
-                Limited(&mut writer, MAX_FILE_BYTES),
-                &Contents {
-                    version: VERSION,
-                    identity: &self.identity,
-                    sends: &self.sends,
-                },
-            )?;
-            writer.flush()?;
-        }
-        if tmp.as_file().metadata()?.len() > MAX_FILE_BYTES {
-            return Err(io::Error::other(
-                "The outbox is full. Wait for pending sends to finish.",
-            ));
-        }
-        tmp.as_file().sync_all()?;
-        tmp.persist(path)?;
-        Ok(())
+        crate::state_file::write_json(
+            path,
+            &Saved {
+                version: VERSION,
+                identity: self.identity.clone(),
+                sends: self.sends.clone(),
+            },
+        )
     }
 
     fn bound(&mut self) {
         self.sends.retain(|Entry { send, .. }| {
-            (send.outbox.is_some() || send.text.len() <= MAX_TEXT_BYTES)
+            send.outbox.is_none()
+                && send.text.len() <= MAX_TEXT_BYTES
                 && (!send.text.trim().is_empty() || send.attachments > 0)
         });
-        // Legacy draft copies have a history limit. A pending dispatch must
-        // survive until acknowledgement even when other sessions send work.
-        let mut extra = self
-            .sends
-            .iter()
-            .filter(|e| e.send.outbox.is_none())
-            .count()
-            .saturating_sub(MAX_SENDS);
-        self.sends.retain(|e| {
-            if extra == 0 || e.send.outbox.is_some() {
-                return true;
-            }
-            extra -= 1;
-            false
-        });
+        let extra = self.sends.len().saturating_sub(MAX_SENDS);
+        self.sends.drain(..extra);
     }
 }
 
@@ -187,7 +126,7 @@ fn read(path: &Path) -> io::Result<Option<Saved>> {
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(io::Error::other(FULL));
+        return Ok(None);
     }
     Ok(serde_json::from_slice::<Saved>(&bytes)
         .ok()
@@ -218,26 +157,28 @@ mod tests {
     }
 
     #[test]
-    fn full_outbox_preserves_prior_dispatches() {
+    fn durable_payloads_never_enter_the_legacy_file_or_displace_its_records() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sends");
         let s = scope("/a");
-        let mut file = UnconfirmedFile::load(&path, "a").unwrap();
+        let mut file = UnconfirmedFile::load(&path, "one").unwrap();
         let mut item = send("pending");
         item.outbox = Some(crate::store::replica::Outbox {
             request: "outbox-a".into(),
             prompt: Default::default(),
         });
-        file.replace_scope(&s, vec![item.clone(); MAX_OUTBOX_SENDS]);
+        file.replace_scope(
+            &s,
+            [send("legacy")].into_iter().chain(vec![item; MAX_SENDS]),
+        );
         file.save(&path).unwrap();
-        let saved = file.clone();
-        file.replace_scope(&s, vec![item.clone(); MAX_OUTBOX_SENDS + 1]);
-        assert!(file.save(&path).is_err());
-        item.outbox.as_mut().unwrap().prompt.text = "x".repeat(MAX_FILE_BYTES as usize);
-        file.replace_scope(&s, [item]);
-        assert!(file.save(&path).unwrap_err().to_string().contains(FULL));
-        assert_eq!(UnconfirmedFile::load(&path, "a").unwrap(), saved);
+        assert!(!fs::read_to_string(&path).unwrap().contains("outbox"));
+        assert_eq!(
+            UnconfirmedFile::load(&path, "one").unwrap().for_scope(&s),
+            [send("legacy")]
+        );
     }
+
     #[test]
     fn sends_are_kept_per_scope_and_credential_and_bounded() {
         let dir = tempfile::tempdir().unwrap();

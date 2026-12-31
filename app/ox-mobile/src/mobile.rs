@@ -1808,7 +1808,6 @@ impl Mobile {
             drafts.retain(|(o, _)| o.as_deref() != owner);
         }
         sends.push(entry);
-        storage.flush();
         storage.write_before_send(scope, drafts, store.applied_restores(), sends)
     }
 
@@ -6068,7 +6067,13 @@ impl Mobile {
         };
         match store.attach_pasted_document(owner.as_deref(), text) {
             Ok(false) => return false,
-            Ok(true) => cx.notify(),
+            Ok(true) => {
+                let image = store.draft_images(owner.as_deref()).last().cloned();
+                if let (Some(storage), Some(image)) = (&self.draft_storage, image) {
+                    storage.stage(&image);
+                }
+                cx.notify();
+            }
             Err(error) => self.failure(error, cx),
         }
         true
@@ -6187,14 +6192,12 @@ impl Mobile {
         self.dispatch_submission(action, window, cx);
     }
     fn dispatch_submission(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(error) = self.persist_outbox(&action) {
-            if let Some(store) = self.store_mut() {
-                store.clear_prepared();
-            }
+        let (sent, warning) = crate::drafts::dispatch_online(self.persist_outbox(&action), || {
+            self.action(action, window, cx)
+        });
+        if let Some(error) = warning {
             self.failure(error, cx);
-            return;
         }
-        let sent = self.action(action, window, cx);
         if let Some(store) = self.store_mut() {
             store.clear_prepared();
         }

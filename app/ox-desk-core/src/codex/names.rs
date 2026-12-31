@@ -2,21 +2,22 @@
 use serde::{Deserialize, Serialize};
 
 macro_rules! wire_names {
-    ($name:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
+    ($name:ident { $($variant:ident => $wire:literal),+ $(,)? } $(optional { $($opt:ident => $name_opt:literal),+ })?) => {
         #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
         pub enum $name {
             $(#[serde(rename = $wire)] $variant,)+
+            $($(#[serde(rename = $name_opt)] $opt,)+)?
         }
 
         impl $name {
             pub const ALL: &'static [Self] = &[$(Self::$variant),+];
 
             pub const fn as_str(self) -> &'static str {
-                match self { $(Self::$variant => $wire),+ }
+                match self { $(Self::$variant => $wire,)+ $($(Self::$opt => $name_opt,)+)? }
             }
 
             pub fn parse(name: &str) -> Option<Self> {
-                match name { $($wire => Some(Self::$variant),)+ _ => None }
+                match name { $($wire => Some(Self::$variant),)+ $($($name_opt => Some(Self::$opt),)+)? _ => None }
             }
         }
     }
@@ -28,12 +29,12 @@ wire_names!(Method {
     Config => "config/read", Models => "model/list", FindFile => "fuzzyFileSearch",
     ThreadStart => "thread/start", Resume => "thread/resume", List => "thread/list",
     Unsubscribe => "thread/unsubscribe", Read => "thread/read", Turns => "thread/turns/list", Settings => "thread/settings/update",
-    Rename => "thread/name/set", Archive => "thread/archive", Fork => "thread/fork", Rollback => "thread/rollback",
+    Rename => "thread/name/set", Archive => "thread/archive", Fork => "thread/fork",
     Compact => "thread/compact/start", GetGoal => "thread/goal/get", SetGoal => "thread/goal/set",
     ClearGoal => "thread/goal/clear", TurnStart => "turn/start", Steer => "turn/steer",
     Interrupt => "turn/interrupt", CallTool => "mcpServer/tool/call",
     InjectItems => "thread/inject_items",
-});
+} optional { Rollback => "thread/rollback" });
 wire_names!(Notice {
     ThreadStarted => "thread/started", ThreadStatus => "thread/status/changed",
     ThreadClosed => "thread/closed", ThreadArchived => "thread/archived",
@@ -54,3 +55,10 @@ wire_names!(ServerMethod {
     Permissions => "item/permissions/requestApproval", Question => "item/tool/requestUserInput",
     Elicit => "mcpServer/elicitation/request",
 });
+
+#[test]
+fn rollback_is_recognized_but_optional_in_stock_schemas() {
+    assert_eq!(Method::parse("thread/rollback"), Some(Method::Rollback));
+    assert_eq!(Method::Rollback.as_str(), "thread/rollback");
+    assert!(!Method::ALL.contains(&Method::Rollback));
+}
