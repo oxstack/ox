@@ -19,7 +19,7 @@ use std::{
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
     tungstenite::{
@@ -1400,35 +1400,117 @@ impl PairedClient {
         let (input, output) = tokio::net::UnixStream::from_std(bridge)?.into_split();
         let (mut writer, reader) = socket.split();
         tokio::spawn(async move {
-            let outgoing = async {
-                let mut input = BufReader::new(input);
-                let mut line = Vec::new();
-                loop {
-                    line.clear();
-                    if (&mut input)
-                        .take(LIMIT as u64 + 1)
-                        .read_until(b'\n', &mut line)
-                        .await?
-                        == 0
-                    {
-                        break;
-                    }
-                    if line.len() > LIMIT || line.pop() != Some(b'\n') {
-                        break;
-                    }
-                    let text = std::str::from_utf8(&line).map_err(io::Error::other)?;
-                    writer
-                        .send(Message::text(text))
-                        .await
-                        .map_err(io::Error::other)?;
-                }
-                Ok::<(), io::Error>(())
-            };
+            let outgoing = forward_outgoing_session_frames(input, &mut writer);
             let incoming = receive_session(reader, output);
             tokio::select! { _ = outgoing => (), _ = incoming => () }
         });
         Ok(desktop)
     }
+}
+
+/// Buffered reader whose chunk buffer and consumed slices are volatile-zeroed
+/// immediately and on drop, so `Client::SubmitSecret` plaintext never lingers
+/// in an unzeroized `tokio::io::BufReader` or `Vec<u8>` line buffer.
+struct ZeroizingLineReader<R> {
+    inner: R,
+    buf: ox_desk_core::asks::ZeroizingBytes,
+    pos: usize,
+    filled: usize,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> ZeroizingLineReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            buf: ox_desk_core::asks::ZeroizingBytes(vec![0; 8192]),
+            pos: 0,
+            filled: 0,
+        }
+    }
+
+    fn zeroize_slice(slice: &mut [u8]) {
+        for byte in slice {
+            // SAFETY: `byte` is a valid mutable reference inside our owned buffer.
+            unsafe {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Read the next newline-delimited frame into `out` (excluding `\n`).
+    /// Returns `Ok(true)` for a complete frame within `limit`, or `Ok(false)`
+    /// on clean EOF, truncated EOF, or a frame exceeding `limit`.
+    async fn next_frame(
+        &mut self,
+        out: &mut ox_desk_core::asks::ZeroizingBytes,
+        limit: usize,
+    ) -> io::Result<bool> {
+        out.clear_and_zeroize();
+        loop {
+            if self.pos >= self.filled {
+                Self::zeroize_slice(&mut self.buf.0[..self.filled]);
+                self.pos = 0;
+                self.filled = 0;
+                let n = self.inner.read(&mut self.buf.0).await?;
+                if n == 0 {
+                    out.clear_and_zeroize();
+                    return Ok(false);
+                }
+                self.filled = n;
+            }
+            let remaining_budget = (limit + 1).saturating_sub(out.len());
+            let available = &self.buf.0[self.pos..self.filled];
+            let scan_len = available.len().min(remaining_budget);
+            let window = &available[..scan_len];
+            if let Some(nl_offset) = window.iter().position(|&b| b == b'\n') {
+                out.0.extend_from_slice(&window[..nl_offset]);
+                let end = self.pos + nl_offset + 1;
+                Self::zeroize_slice(&mut self.buf.0[self.pos..end]);
+                self.pos = end;
+                if out.len() > limit {
+                    out.clear_and_zeroize();
+                    return Ok(false);
+                }
+                return Ok(true);
+            }
+            out.0.extend_from_slice(window);
+            let end = self.pos + scan_len;
+            Self::zeroize_slice(&mut self.buf.0[self.pos..end]);
+            self.pos = end;
+            if out.len() > limit {
+                out.clear_and_zeroize();
+                return Ok(false);
+            }
+        }
+    }
+}
+
+impl<R> Drop for ZeroizingLineReader<R> {
+    fn drop(&mut self) {
+        self.buf.clear_and_zeroize();
+    }
+}
+
+async fn forward_outgoing_session_frames(
+    input: impl tokio::io::AsyncRead + Unpin,
+    writer: &mut (impl futures_util::Sink<Message, Error = WebSocketError> + Unpin),
+) -> io::Result<()> {
+    let mut reader = ZeroizingLineReader::new(input);
+    let mut line = ox_desk_core::asks::ZeroizingBytes::default();
+    while reader.next_frame(&mut line, LIMIT).await? {
+        let message = match std::str::from_utf8(&line) {
+            Ok(text) => Message::text(text),
+            Err(err) => {
+                line.clear_and_zeroize();
+                return Err(io::Error::other(err));
+            }
+        };
+        line.clear_and_zeroize();
+        writer.send(message).await.map_err(io::Error::other)?;
+    }
+    line.clear_and_zeroize();
+    Ok(())
 }
 
 fn operator_review(request: &OpenTerminal) -> bool {
@@ -2386,5 +2468,70 @@ mod spare_nonce_tests {
             guard.disarm();
         }
         assert!(spare.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn zeroizing_outgoing_session_reader_forwards_submit_secret_frames_and_scrubs_buffers() {
+        use ox_desk_core::{
+            asks::{SecretString, ZeroizingBytes},
+            host_protocol::{Client, Scope},
+            runtime::{RequestId, Route},
+        };
+
+        let secret_frame = Client::SubmitSecret {
+            id: "req-sec-42".into(),
+            scope: Scope {
+                project: "/work/repo".into(),
+                route: Route::CODEX_SUBSCRIPTION,
+            },
+            request: RequestId::Text("ask-sec-42".into()),
+            approval: "approval-tok".into(),
+            secret: SecretString::new("top-secret-paired-wire-value-12345"),
+        };
+        let hello_frame = Client::Hello { version: 1 };
+
+        let mut raw_stream = ZeroizingBytes::default();
+        raw_stream
+            .0
+            .extend_from_slice(&serde_json::to_vec(&hello_frame).unwrap());
+        raw_stream.0.push(b'\n');
+        raw_stream
+            .0
+            .extend_from_slice(&serde_json::to_vec(&secret_frame).unwrap());
+        raw_stream.0.push(b'\n');
+
+        let mut reader =
+            super::ZeroizingLineReader::new(std::io::Cursor::new(raw_stream.0.clone()));
+        let mut line = ZeroizingBytes::default();
+
+        assert!(reader.next_frame(&mut line, super::LIMIT).await.unwrap());
+        let first: Client = serde_json::from_slice(&line).unwrap();
+        assert!(matches!(first, Client::Hello { version: 1 }));
+
+        assert!(reader.next_frame(&mut line, super::LIMIT).await.unwrap());
+        let second: Client = serde_json::from_slice(&line).unwrap();
+        match second {
+            Client::SubmitSecret { id, secret, .. } => {
+                assert_eq!(id, "req-sec-42");
+                assert_eq!(secret.as_str(), "top-secret-paired-wire-value-12345");
+            }
+            other => panic!("unexpected second frame: {other:?}"),
+        }
+        // Consumed bytes in the reader chunk buffer are already volatile-zeroed!
+        assert!(
+            reader.buf.0[..reader.pos].iter().all(|&b| b == 0),
+            "consumed chunk bytes in ZeroizingLineReader must be zeroed immediately"
+        );
+
+        // Clean EOF scrubs `line` too.
+        assert!(!reader.next_frame(&mut line, super::LIMIT).await.unwrap());
+        assert!(line.is_empty());
+        let line_cap_slice =
+            unsafe { std::slice::from_raw_parts(line.0.as_ptr(), line.0.capacity()) };
+        assert!(
+            line_cap_slice.iter().all(|&b| b == 0),
+            "ZeroizingBytes backing capacity must be completely zeroed"
+        );
+        raw_stream.clear_and_zeroize();
     }
 }

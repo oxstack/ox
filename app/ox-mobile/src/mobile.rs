@@ -5417,18 +5417,19 @@ impl Mobile {
         {
             self.tap.warn(tap::Notice::NoLongerWaiting);
         }
+        match self.session.as_ref().map(|session| &session.store) {
+            Some(store) => crate::ask_arrival::reconcile_dismissed_secret_ask(
+                &mut self.dismissed_secret_ask,
+                store.state() == &Connection::Ready,
+                store.asks(),
+            ),
+            None => self.dismissed_secret_ask = None,
+        }
         let current_secret = self
             .visible_approval()
             .filter(|ask| ask.secret_prompt().is_some())
-            .filter(|ask| self.dismissed_secret_ask.as_ref() != Some(&ask.id))
+            .filter(|ask| !self.is_dismissed_secret_ask(ask))
             .and_then(|ask| self.reviewed_ask(&ask.id));
-        if self.dismissed_secret_ask.as_ref().is_some_and(|dismissed| {
-            current_secret
-                .as_ref()
-                .is_none_or(|review| &review.id != dismissed)
-        }) {
-            self.dismissed_secret_ask = None;
-        }
         if current_secret.as_ref() != self.secret_field.as_ref().map(|f| &f.review) {
             if let Some(mut previous) = self.secret_field.take() {
                 previous.clear(window, cx);
@@ -5577,6 +5578,10 @@ impl Mobile {
             cx,
         );
         false
+    }
+
+    fn is_dismissed_secret_ask(&self, ask: &ox_desk_core::asks::Ask) -> bool {
+        ask.secret_prompt().is_some() && self.dismissed_secret_ask.as_ref() == Some(&ask.id)
     }
 
     fn visible_approval(&self) -> Option<&ox_desk_core::asks::Ask> {
@@ -8188,11 +8193,11 @@ impl Render for Mobile {
                 )
                 .into_any_element(),
             Screen::Sessions => {
-                let approval = self
-                    .visible_approval()
-                    .map(|ask| self.approval(ask, window, cx).into_any_element());
-                // A short screen shows the approval alone, then the list.
-                let list = approval.is_none() || !room.short;
+                let visible = self.visible_approval();
+                let full_approval = visible.is_some_and(|ask| !self.is_dismissed_secret_ask(ask));
+                let approval = visible.map(|ask| self.approval(ask, window, cx).into_any_element());
+                // A short screen shows an active approval sheet alone, then the list.
+                let list = !full_approval || !room.short;
                 column()
                     .size_full()
                     .children(approval)
@@ -9257,7 +9262,7 @@ impl Mobile {
             && self
                 .visible_approval()
                 .filter(|ask| ask.secret_prompt().is_some())
-                .is_some_and(|ask| self.dismissed_secret_ask.as_ref() != Some(&ask.id));
+                .is_some_and(|ask| !self.is_dismissed_secret_ask(ask));
         let layers = back::Layers {
             cabinet: self.cabinet.is_some(),
             secret_request,
@@ -14834,7 +14839,11 @@ impl Mobile {
 
         // With little height, what is being typed or answered comes first: the
         // controls and the transcript return with the keyboard or the answer.
-        let answering = room.short && !inline_review && self.ask().is_some();
+        let answering = room.short
+            && !inline_review
+            && self
+                .ask()
+                .is_some_and(|ask| !self.is_dismissed_secret_ask(ask));
         column()
             .flex_1()
             .min_h_0()
@@ -15692,7 +15701,6 @@ impl Mobile {
     ) -> AnyElement {
         let palette = Palette::get(cx);
         let room = self.room(window);
-        let beside = room.short && room.wide;
         let review = self.reviewed_ask(&ask.id);
         let answering = self
             .store()
@@ -15703,7 +15711,7 @@ impl Mobile {
             "SECRET REQUEST".to_owned()
         };
 
-        if self.dismissed_secret_ask.as_ref() == Some(&ask.id) {
+        if self.is_dismissed_secret_ask(ask) {
             let decline_review = review.clone();
             let compact = div()
                 .id("approval")
@@ -15916,16 +15924,31 @@ impl Mobile {
         let detail_cap = px((height * 0.40).clamp(140., 320.));
         let detail = div()
             .id("approval-detail")
-            .flex_shrink_1()
-            .min_h(px(arcade::TOUCH_TARGET))
+            .min_h_0()
             .overflow_y_scroll()
             .child(pane);
-        let actions =
+        let decision_buttons = if room.short {
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap_2()
+                .child(div().flex_1().min_w(px(136.)).child(decline_btn))
+                .child(div().flex_1().min_w(px(152.)).child(provide_btn))
+                .into_any_element()
+        } else {
             column()
-                .flex_shrink_0()
                 .gap_2()
                 .child(provide_btn)
                 .child(decline_btn)
+                .into_any_element()
+        };
+        let actions =
+            column()
+                .id("approval-answers")
+                .flex_shrink_0()
+                .gap_2()
+                .child(decision_buttons)
                 .when_some(next_thread, |view, thread| {
                     view.child(button("next-waiting", "Next waiting").w_full().on_click(
                         cx.listener(move |app, _, window, cx| {
@@ -15934,32 +15957,19 @@ impl Mobile {
                         }),
                     ))
                 });
-        let sheet = column().id("approval").flex_shrink_1().gap_2();
-        if beside {
+        let sheet = column().id("approval").min_h_0().gap_2();
+        if room.short {
             sheet
                 .flex_1()
-                .flex_row()
-                .child(detail.flex_1().min_w_0().h_full())
-                .child(
-                    actions
-                        .id("approval-answers")
-                        .w(relative(0.4))
-                        .h_full()
-                        .overflow_y_scroll(),
-                )
-                .into_any_element()
-        } else if room.short {
-            sheet
-                .max_h(relative(1.))
-                .overflow_y_scroll()
-                .child(detail)
+                .child(detail.flex_1())
                 .child(actions)
                 .into_any_element()
         } else {
             sheet
+                .flex_shrink_1()
                 .max_h(relative(0.60))
-                .child(detail.max_h(detail_cap))
-                .child(actions.id("approval-answers"))
+                .child(detail.flex_shrink_1().max_h(detail_cap))
+                .child(actions)
                 .into_any_element()
         }
     }

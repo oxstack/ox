@@ -503,6 +503,7 @@ struct InFlightRequest {
     op_generation: u64,
     pending_session_id: Option<String>,
     binds_session_from_result: bool,
+    fork_source_session_id: Option<String>,
     target_session_id: Option<String>,
     prompt_key: Option<(String, u64, u64)>,
 }
@@ -726,6 +727,9 @@ impl SharedAcpProcess {
                                 let resolved_sid = val
                                     .get("sessionId")
                                     .and_then(Value::as_str)
+                                    .filter(|s| {
+                                        !s.trim().is_empty() && !s.chars().any(char::is_control)
+                                    })
                                     .map(str::to_owned)
                                     .or_else(|| req.pending_session_id.clone());
                                 if let Some(ref pending_sid) = req.pending_session_id
@@ -739,52 +743,70 @@ impl SharedAcpProcess {
                                 {
                                     inner.session_owners.remove(pending_sid);
                                 }
-                                if let Some(sid) = resolved_sid {
-                                    if inner.subscribers.contains_key(&req.subscriber_id) {
-                                        match inner.session_owners.get(&sid).copied() {
-                                            None => {
-                                                inner.session_owners.insert(
-                                                    sid,
-                                                    SessionOwnership::Active {
-                                                        subscriber_id: req.subscriber_id,
-                                                        op_generation: req.op_generation,
-                                                    },
-                                                );
-                                            }
-                                            Some(SessionOwnership::Pending {
-                                                subscriber_id,
-                                                wire_id: w,
-                                                ..
-                                            }) if subscriber_id == req.subscriber_id
-                                                && w == wire_id =>
-                                            {
-                                                inner.session_owners.insert(
-                                                    sid,
-                                                    SessionOwnership::Active {
-                                                        subscriber_id: req.subscriber_id,
-                                                        op_generation: req.op_generation,
-                                                    },
-                                                );
-                                            }
-                                            Some(SessionOwnership::Active {
-                                                subscriber_id,
-                                                ..
-                                            }) if subscriber_id == req.subscriber_id => {}
-                                            Some(_) => {
-                                                result = Err(
-                                                    "ACP sessionId is already owned or retiring on another multiplexed session"
-                                                        .into(),
-                                                );
-                                            }
-                                        }
-                                    } else if inner.session_owners.get(&sid)
-                                        == Some(&SessionOwnership::Pending {
-                                            subscriber_id: req.subscriber_id,
-                                            wire_id,
-                                            op_generation: req.op_generation,
-                                        })
+                                match resolved_sid {
+                                    None => {
+                                        result = Err(
+                                            "ACP session response did not include a valid sessionId"
+                                                .into(),
+                                        );
+                                    }
+                                    Some(sid)
+                                        if req.fork_source_session_id.as_deref()
+                                            == Some(sid.as_str()) =>
                                     {
-                                        inner.session_owners.remove(&sid);
+                                        result = Err(
+                                            "ACP session/fork returned the source sessionId instead of a new forked sessionId"
+                                                .into(),
+                                        );
+                                    }
+                                    Some(sid) => {
+                                        if inner.subscribers.contains_key(&req.subscriber_id) {
+                                            match inner.session_owners.get(&sid).copied() {
+                                                None => {
+                                                    inner.session_owners.insert(
+                                                        sid,
+                                                        SessionOwnership::Active {
+                                                            subscriber_id: req.subscriber_id,
+                                                            op_generation: req.op_generation,
+                                                        },
+                                                    );
+                                                }
+                                                Some(SessionOwnership::Pending {
+                                                    subscriber_id,
+                                                    wire_id: w,
+                                                    ..
+                                                }) if subscriber_id == req.subscriber_id
+                                                    && w == wire_id =>
+                                                {
+                                                    inner.session_owners.insert(
+                                                        sid,
+                                                        SessionOwnership::Active {
+                                                            subscriber_id: req.subscriber_id,
+                                                            op_generation: req.op_generation,
+                                                        },
+                                                    );
+                                                }
+                                                Some(SessionOwnership::Active {
+                                                    subscriber_id,
+                                                    ..
+                                                }) if subscriber_id == req.subscriber_id
+                                                    && req.fork_source_session_id.is_none() => {}
+                                                Some(_) => {
+                                                    result = Err(
+                                                        "ACP sessionId is already owned or retiring on another multiplexed session"
+                                                            .into(),
+                                                    );
+                                                }
+                                            }
+                                        } else if inner.session_owners.get(&sid)
+                                            == Some(&SessionOwnership::Pending {
+                                                subscriber_id: req.subscriber_id,
+                                                wire_id,
+                                                op_generation: req.op_generation,
+                                            })
+                                        {
+                                            inner.session_owners.remove(&sid);
+                                        }
                                     }
                                 }
                             }
@@ -1057,6 +1079,7 @@ impl SharedAcpProcess {
                                 op_generation,
                                 pending_session_id: None,
                                 binds_session_from_result: true,
+                                fork_source_session_id: None,
                                 target_session_id: None,
                                 prompt_key: None,
                             },
@@ -1064,19 +1087,27 @@ impl SharedAcpProcess {
                         return Ok(());
                     }
                     "session/fork" => {
-                        if let Some(ref source_sid) = maybe_sid {
-                            match inner.session_owners.get(source_sid).copied() {
-                                Some(SessionOwnership::Active {
-                                    subscriber_id: owner,
-                                    ..
-                                }) if owner == subscriber_id => {}
-                                _ => {
-                                    return Err(io::Error::new(
-                                        io::ErrorKind::PermissionDenied,
-                                        "ACP sessionId belongs to another multiplexed session or is not active",
-                                    ));
-                                }
-                            }
+                        let Some(source_sid) = maybe_sid else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "session/fork requires a sessionId",
+                            ));
+                        };
+                        // Forking spawns a new subscriber for the fork while the original
+                        // subscriber keeps owning `source_sid`. Never touch ownership of
+                        // `source_sid`; bind only the newly returned forked sessionId, and
+                        // refuse only if `source_sid` is mid-open or retiring.
+                        if matches!(
+                            inner.session_owners.get(&source_sid),
+                            Some(
+                                SessionOwnership::Pending { .. }
+                                    | SessionOwnership::Retiring { .. }
+                            )
+                        ) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "ACP source sessionId is still opening or retiring",
+                            ));
                         }
                         let op_generation = inner.next_op_generation;
                         inner.next_op_generation += 1;
@@ -1097,7 +1128,8 @@ impl SharedAcpProcess {
                                 op_generation,
                                 pending_session_id: None,
                                 binds_session_from_result: true,
-                                target_session_id: maybe_sid,
+                                fork_source_session_id: Some(source_sid),
+                                target_session_id: None,
                                 prompt_key: None,
                             },
                         );
@@ -1158,6 +1190,7 @@ impl SharedAcpProcess {
                                 op_generation,
                                 pending_session_id: pending_claim.then(|| sid.clone()),
                                 binds_session_from_result: pending_claim,
+                                fork_source_session_id: None,
                                 target_session_id: Some(sid),
                                 prompt_key: None,
                             },
@@ -1209,6 +1242,7 @@ impl SharedAcpProcess {
                                 op_generation,
                                 pending_session_id: None,
                                 binds_session_from_result: false,
+                                fork_source_session_id: None,
                                 target_session_id: maybe_sid,
                                 prompt_key,
                             },
@@ -2305,5 +2339,204 @@ for raw in sys.stdin:
         assert!(Arc::ptr_eq(&current_in_pool, replacement_proc));
 
         *session_slot.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn shared_acp_session_fork_binds_forked_session_to_new_subscriber_while_preserving_source_owner()
+     {
+        const FORK_MOCK_ACP: &str = r#"
+import json, sys
+
+def send(**msg):
+    print(json.dumps(dict(jsonrpc="2.0", **msg)), flush=True)
+
+for raw in sys.stdin:
+    frame = json.loads(raw)
+    method = frame.get("method")
+    req_id = frame.get("id")
+    params = frame.get("params") or {}
+    if method == "initialize":
+        send(id=req_id, result={"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"fork": {}}}})
+    elif method == "session/new":
+        send(id=req_id, result={"sessionId": "src-1"})
+    elif method == "session/fork":
+        source_sid = params["sessionId"]
+        fork_sid = params.get("requestedForkId") or "fork-2"
+        send(id=req_id, result={"sessionId": fork_sid, "forkedFrom": source_sid})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        text = params["prompt"][0]["text"]
+        send(method="session/update", params={"sessionId": sid, "chunk": f"{sid}:{text}"})
+        send(id=req_id, result={"stopReason": "end_turn"})
+"#;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SharedAcpPool::new();
+        let mut spec = AcpProcessSpec::new("python3");
+        spec.agent_name = "ForkMultiplexMock".into();
+        spec.args = vec!["-u".into(), "-c".into(), FORK_MOCK_ACP.into()];
+        spec.cwd = Some(dir.path().to_path_buf());
+        spec.shared_process = true;
+
+        let (tx_a, rx_a) = mpsc::channel();
+        let (tx_b, rx_b) = mpsc::channel();
+        let sub_a = AcpSession::spawn_in_pool(&pool, &spec, move |ev| {
+            let _ = tx_a.send(ev);
+        })
+        .unwrap();
+        let sub_b = AcpSession::spawn_in_pool(&pool, &spec, move |ev| {
+            let _ = tx_b.send(ev);
+        })
+        .unwrap();
+        assert_eq!(pool.active_process_count(), 1);
+
+        sub_a.initialize(1, json!({"protocolVersion": 1})).unwrap();
+        sub_b.initialize(1, json!({"protocolVersion": 1})).unwrap();
+        let _ = rx_a.recv_timeout(Duration::from_secs(5)).unwrap();
+        let _ = rx_b.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Subscriber A opens and owns `"src-1"`.
+        sub_a.session_new(10, json!({})).unwrap();
+        let Event::Reply {
+            id: 10,
+            result: Ok(opened),
+        } = rx_a.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected session/new reply for sub_a");
+        };
+        assert_eq!(opened["sessionId"], "src-1");
+
+        // Subscriber B forks `"src-1"` into `"fork-2"` on the SAME shared ACP process.
+        sub_b
+            .request(20, "session/fork", json!({"sessionId": "src-1"}))
+            .unwrap();
+        let Event::Reply {
+            id: 20,
+            result: Ok(forked),
+        } = rx_b.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected session/fork reply for sub_b");
+        };
+        assert_eq!(forked["sessionId"], "fork-2");
+
+        // Subscriber A retains full ownership of `"src-1"` (and cannot touch `"fork-2"`).
+        assert_eq!(
+            sub_b
+                .session_prompt(
+                    99,
+                    json!({"sessionId": "src-1", "prompt": [{"type": "text", "text": "hijack-src"}]}),
+                )
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            sub_a
+                .session_prompt(
+                    99,
+                    json!({"sessionId": "fork-2", "prompt": [{"type": "text", "text": "hijack-fork"}]}),
+                )
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        sub_a
+            .session_prompt(
+                11,
+                json!({"sessionId": "src-1", "prompt": [{"type": "text", "text": "from-a"}]}),
+            )
+            .unwrap();
+        sub_b
+            .session_prompt(
+                21,
+                json!({"sessionId": "fork-2", "prompt": [{"type": "text", "text": "from-b"}]}),
+            )
+            .unwrap();
+
+        assert_eq!(
+            rx_a.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Update(json!({"sessionId": "src-1", "chunk": "src-1:from-a"}))
+        );
+        assert_eq!(
+            rx_a.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Reply {
+                id: 11,
+                result: Ok(json!({"stopReason": "end_turn"})),
+            }
+        );
+
+        assert_eq!(
+            rx_b.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Update(json!({"sessionId": "fork-2", "chunk": "fork-2:from-b"}))
+        );
+        assert_eq!(
+            rx_b.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Reply {
+                id: 21,
+                result: Ok(json!({"stopReason": "end_turn"})),
+            }
+        );
+
+        // If a server attempts to return an already-owned sessionId (`"src-1"` or `"fork-2"`),
+        // the conflicting fork reply is rejected without stealing either existing session!
+        let (tx_c, rx_c) = mpsc::channel();
+        let sub_c = AcpSession::spawn_in_pool(&pool, &spec, move |ev| {
+            let _ = tx_c.send(ev);
+        })
+        .unwrap();
+        sub_c.initialize(1, json!({"protocolVersion": 1})).unwrap();
+        let _ = rx_c.recv_timeout(Duration::from_secs(5)).unwrap();
+        for colliding in ["src-1", "fork-2"] {
+            sub_c
+                .request(
+                    30,
+                    "session/fork",
+                    json!({"sessionId": "src-1", "requestedForkId": colliding}),
+                )
+                .unwrap();
+            assert!(matches!(
+                rx_c.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Event::Reply {
+                    id: 30,
+                    result: Err(_)
+                }
+            ));
+        }
+        // Both A and B continue to own `"src-1"` and `"fork-2"` undisturbed.
+        sub_a
+            .session_prompt(
+                12,
+                json!({"sessionId": "src-1", "prompt": [{"type": "text", "text": "still-a"}]}),
+            )
+            .unwrap();
+        sub_b
+            .session_prompt(
+                22,
+                json!({"sessionId": "fork-2", "prompt": [{"type": "text", "text": "still-b"}]}),
+            )
+            .unwrap();
+        assert_eq!(
+            rx_a.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Update(json!({"sessionId": "src-1", "chunk": "src-1:still-a"}))
+        );
+        assert_eq!(
+            rx_a.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Reply {
+                id: 12,
+                result: Ok(json!({"stopReason": "end_turn"})),
+            }
+        );
+        assert_eq!(
+            rx_b.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Update(json!({"sessionId": "fork-2", "chunk": "fork-2:still-b"}))
+        );
+        assert_eq!(
+            rx_b.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Reply {
+                id: 22,
+                result: Ok(json!({"stopReason": "end_turn"})),
+            }
+        );
     }
 }

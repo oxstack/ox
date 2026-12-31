@@ -33,9 +33,11 @@ pub(crate) async fn write<T: Serialize>(
     w: &mut (impl AsyncWrite + Unpin),
     v: &T,
 ) -> io::Result<()> {
-    let mut bytes = serde_json::to_vec(v)?;
-    bytes.push(b'\n');
-    w.write_all(&bytes).await
+    let mut bytes = ox_desk_core::asks::ZeroizingBytes(serde_json::to_vec(v)?);
+    bytes.0.push(b'\n');
+    let result = w.write_all(&bytes).await;
+    bytes.clear_and_zeroize();
+    result
 }
 /// Keep the partial frame in the caller. Cancellation (including inbound WS traffic) loses no bytes.
 pub(crate) async fn line(
@@ -976,7 +978,9 @@ pub(crate) async fn session(app: App, id: String, mut ws: WebSocket, compressed:
                 let Some(Ok(msg))=msg else{break};
                 match msg{
                     Message::Text(s)=>{
-                        let Ok(req)=serde_json::from_str::<Client>(&s) else{break};
+                        let parsed=serde_json::from_str::<Client>(&s);
+                        drop(s);
+                        let Ok(req)=parsed else{break};
                         if !access.permit(&app,&req) {
                             // Answer the refused request with its reason and keep the socket open.
                             let Some((request,message))=access.invalid(&app,&req) else{break};
@@ -2333,5 +2337,32 @@ mod tests {
             },
         ));
         assert!(capable.permit(&app, &req));
+    }
+
+    #[tokio::test]
+    async fn bridge_write_encodes_submit_secret_frames_with_newline_and_round_trips() {
+        let scope = Scope {
+            project: "/approved".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let frame = Client::SubmitSecret {
+            id: "sec-1".into(),
+            scope,
+            request: ox_desk_core::runtime::RequestId::Text("ask-1".into()),
+            approval: "tok-1".into(),
+            secret: ox_desk_core::asks::SecretString::new("super-secret-token"),
+        };
+        let mut wire = ox_desk_core::asks::ZeroizingBytes::default();
+        write(&mut wire.0, &frame).await.unwrap();
+        assert_eq!(wire.last(), Some(&b'\n'));
+        let decoded: Client = serde_json::from_slice(&wire[..wire.len() - 1]).unwrap();
+        match decoded {
+            Client::SubmitSecret { id, secret, .. } => {
+                assert_eq!(id, "sec-1");
+                assert_eq!(secret.as_str(), "super-secret-token");
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+        wire.clear_and_zeroize();
     }
 }

@@ -287,6 +287,20 @@ fn native_id(id: &str) -> Option<&str> {
     id.strip_prefix(PREFIX).filter(|id| !id.is_empty())
 }
 
+impl Project {
+    fn acp_profile_key(&self) -> Option<&str> {
+        self.acp_profile.as_ref().map(|(name, _)| name.as_str())
+    }
+}
+
+/// Validated session index filename for a user-configured `[acp.<name>]` profile.
+/// Stock Antigravity continues to use `antigravity-sessions.json`.
+pub fn acp_session_index_file_name(profile_name: &str) -> io::Result<String> {
+    crate::links::acp::validate_profile_name(profile_name)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    Ok(format!("acp-sessions-{profile_name}.json"))
+}
+
 /// OX only indexes metadata for sessions it creates. History and account data
 /// stay with Antigravity and are accessed via ACP.
 pub fn saved_rows(index: &Path) -> io::Result<Vec<ThreadRow>> {
@@ -300,10 +314,26 @@ pub fn saved_rows(index: &Path) -> io::Result<Vec<ThreadRow>> {
 struct SavedSession {
     #[serde(flatten)]
     row: ThreadRow,
+    /// Validated `[acp.<name>]` profile key when persisted by a generic ACP profile;
+    /// `None` for the stock Antigravity CLI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acp_profile: Option<String>,
     /// Replay can omit a cancelled turn. Reserve its number so the next live
     /// result still has a new identity in the host and clients.
     #[serde(default)]
     turn_floor: u64,
+}
+
+impl SavedSession {
+    fn profile_key(&self) -> Option<&str> {
+        self.acp_profile
+            .as_deref()
+            .or_else(|| self.row.model_provider.strip_prefix("acp:"))
+    }
+
+    fn matches_profile(&self, acp_profile: Option<&str>, provider: &str) -> bool {
+        self.profile_key() == acp_profile && self.row.model_provider == provider
+    }
 }
 
 fn saved_sessions(index: &Path) -> io::Result<Vec<SavedSession>> {
@@ -314,17 +344,21 @@ fn saved_sessions(index: &Path) -> io::Result<Vec<SavedSession>> {
     }
 }
 
-fn save_row(index: &Path, row: &ThreadRow, turn: u64) -> io::Result<()> {
+fn save_row(index: &Path, row: &ThreadRow, acp_profile: Option<&str>, turn: u64) -> io::Result<()> {
+    let profile_owned = acp_profile.map(str::to_owned);
     crate::state_file::update_preference_at(index, Vec::<SavedSession>::new, |mut rows| {
-        if let Some(saved) = rows
-            .iter_mut()
-            .find(|r| r.row.id == row.id && r.row.cwd == row.cwd)
-        {
+        if let Some(saved) = rows.iter_mut().find(|r| {
+            r.row.id == row.id
+                && r.row.cwd == row.cwd
+                && r.matches_profile(acp_profile, &row.model_provider)
+        }) {
             saved.row = row.clone();
+            saved.acp_profile = profile_owned;
             saved.turn_floor = saved.turn_floor.max(turn);
         } else {
             rows.push(SavedSession {
                 row: row.clone(),
+                acp_profile: profile_owned,
                 turn_floor: turn,
             });
         }
@@ -385,6 +419,8 @@ impl Store {
         index: PathBuf,
         deliver: impl Fn(LinkEvent) + Send + Sync + 'static,
     ) -> io::Result<Self> {
+        crate::links::acp::validate_profile_name(&acp_name)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let mut store = Self::with_link(
             profile,
             Link::Antigravity(Box::new(Project {
@@ -506,12 +542,16 @@ impl Store {
     }
 
     pub(super) fn antigravity_catalog(&self) -> io::Result<Vec<ThreadRow>> {
-        let mut rows = saved_rows(&self.agy().index)?;
-        rows.retain(|row| {
-            row.cwd == self.profile.project
-                && row.model_provider == self.profile.provider
-                && native_id(&row.id).is_some()
-        });
+        let profile_key = self.agy().acp_profile_key();
+        let mut rows: Vec<ThreadRow> = saved_sessions(&self.agy().index)?
+            .into_iter()
+            .filter(|saved| {
+                saved.row.cwd == self.profile.project
+                    && saved.matches_profile(profile_key, &self.profile.provider)
+                    && native_id(&saved.row.id).is_some()
+            })
+            .map(|saved| saved.row)
+            .collect();
         rows.sort_by_key(|row| std::cmp::Reverse(row.updated_at));
         Ok(rows)
     }
@@ -562,13 +602,14 @@ impl Store {
     }
 
     fn antigravity_saved(&self, id: &str) -> io::Result<SavedSession> {
+        let profile_key = self.agy().acp_profile_key();
         saved_sessions(&self.agy().index)?
             .into_iter()
             .find(|saved| {
                 let row = &saved.row;
                 row.id == id
                     && row.cwd == self.profile.project
-                    && row.model_provider == self.profile.provider
+                    && saved.matches_profile(profile_key, &self.profile.provider)
                     && native_id(id).is_some()
             })
             .ok_or_else(|| {
@@ -980,9 +1021,11 @@ impl Store {
         transcript.observe_item(turn, user_id, item, true, None);
         if let Some(row) = self.catalog.get_mut(&id) {
             row.updated_at = now_secs();
+            let profile_key = self.agy().acp_profile_key().map(str::to_owned);
             if let Err(e) = save_row(
                 &self.agy().index,
                 self.catalog.get(&id).expect("updated row"),
+                profile_key.as_deref(),
                 number,
             ) {
                 self.post_notice(format!("Could not save Antigravity session metadata: {e}"));
@@ -1972,7 +2015,12 @@ impl Store {
                 "updatedAt":now_secs()
             }))
             .map_err(io::Error::other)?;
-            if let Err(e) = save_row(&self.agy().index, &row, source_turn) {
+            if let Err(e) = save_row(
+                &self.agy().index,
+                &row,
+                self.agy().acp_profile_key(),
+                source_turn,
+            ) {
                 self.post_notice(format!("Could not save Antigravity session metadata: {e}"));
             }
             self.catalog.insert(row);
@@ -2168,7 +2216,8 @@ impl Store {
                 if let Some(row) = self.catalog.get_mut(&id) {
                     row.name = name;
                     let row = row.clone();
-                    if let Err(e) = save_row(&self.agy().index, &row, 0) {
+                    let profile_key = self.agy().acp_profile_key().map(str::to_owned);
+                    if let Err(e) = save_row(&self.agy().index, &row, profile_key.as_deref(), 0) {
                         self.post_notice(format!(
                             "Could not save Antigravity session metadata: {e}"
                         ));
@@ -2509,7 +2558,7 @@ mod image_tests {
             let id = "antigravity:saved";
             let row = serde_json::from_value(json!({"id":id,"cwd":dir,"modelProvider":PROVIDER}))
                 .unwrap();
-            save_row(&dir.join("agy-sessions.json"), &row, 0).unwrap();
+            save_row(&dir.join("agy-sessions.json"), &row, None, 0).unwrap();
             let mut store = open_agy(dir);
             let settings = serde_json::to_string(&Snapshot {
                 version: VERSION,
@@ -2872,5 +2921,90 @@ mod image_tests {
         assert_eq!(transcript.len(), 2);
         stream.flush_user(&mut transcript);
         assert_eq!(transcript.len(), 3);
+    }
+
+    #[test]
+    fn distinct_acp_profiles_never_overwrite_same_session_id_even_in_shared_or_scoped_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            acp_session_index_file_name("alpha").unwrap(),
+            "acp-sessions-alpha.json"
+        );
+        assert_eq!(
+            acp_session_index_file_name("beta").unwrap(),
+            "acp-sessions-beta.json"
+        );
+        assert!(acp_session_index_file_name("../escape").is_err());
+
+        // Even if two profiles target the exact same file path and identical `(id, cwd)`,
+        // row persistence and lookup key on the profile identity so neither clobbers the other.
+        let shared_index = dir.path().join("shared-acp-index.json");
+        let id = "antigravity:sess-shared-1";
+        let alpha_row: ThreadRow = serde_json::from_value(json!({
+            "id": id,
+            "cwd": dir.path(),
+            "modelProvider": "acp:alpha",
+            "preview": "Alpha conversation",
+            "updatedAt": 100
+        }))
+        .unwrap();
+        let beta_row: ThreadRow = serde_json::from_value(json!({
+            "id": id,
+            "cwd": dir.path(),
+            "modelProvider": "acp:beta",
+            "preview": "Beta conversation",
+            "updatedAt": 200
+        }))
+        .unwrap();
+
+        save_row(&shared_index, &alpha_row, Some("alpha"), 3).unwrap();
+        save_row(&shared_index, &beta_row, Some("beta"), 7).unwrap();
+
+        let dummy_profile = crate::links::acp::AcpProfile {
+            command: "dummy-acp".into(),
+            ..Default::default()
+        };
+        let alpha_store = Store::open_acp_profile(
+            Profile {
+                project: dir.path().to_path_buf(),
+                route: crate::runtime::Route::acp_profile("alpha"),
+                provider: "acp:alpha".into(),
+            },
+            "alpha".into(),
+            dummy_profile.clone(),
+            OsString::new(),
+            PathBuf::new(),
+            shared_index.clone(),
+            |_| {},
+        )
+        .unwrap();
+        let beta_store = Store::open_acp_profile(
+            Profile {
+                project: dir.path().to_path_buf(),
+                route: crate::runtime::Route::acp_profile("beta"),
+                provider: "acp:beta".into(),
+            },
+            "beta".into(),
+            dummy_profile,
+            OsString::new(),
+            PathBuf::new(),
+            shared_index,
+            |_| {},
+        )
+        .unwrap();
+
+        let alpha_saved = alpha_store.antigravity_saved(id).unwrap();
+        assert_eq!(alpha_saved.row.title(), "Alpha conversation");
+        assert_eq!(alpha_saved.row.model_provider, "acp:alpha");
+        assert_eq!(alpha_saved.acp_profile.as_deref(), Some("alpha"));
+        assert_eq!(alpha_saved.turn_floor, 3);
+        assert_eq!(alpha_store.antigravity_catalog().unwrap().len(), 1);
+
+        let beta_saved = beta_store.antigravity_saved(id).unwrap();
+        assert_eq!(beta_saved.row.title(), "Beta conversation");
+        assert_eq!(beta_saved.row.model_provider, "acp:beta");
+        assert_eq!(beta_saved.acp_profile.as_deref(), Some("beta"));
+        assert_eq!(beta_saved.turn_floor, 7);
+        assert_eq!(beta_store.antigravity_catalog().unwrap().len(), 1);
     }
 }
