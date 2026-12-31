@@ -938,6 +938,7 @@ fn merge_duplicate_watch(ours: StoredPrWatch, theirs: StoredPrWatch) -> StoredPr
             w.view.last_checked_at.unwrap_or(i64::MIN),
             w.wake_count,
             u8::from(w.pending_wake.is_some()),
+            w.pending_wake.as_ref().map_or(0, |pw| pw.reasons.len()),
         )
     };
     let (mut winner, older) = if rank(&theirs) >= rank(&ours) {
@@ -953,9 +954,7 @@ fn merge_duplicate_watch(ours: StoredPrWatch, theirs: StoredPrWatch) -> StoredPr
             || older.view.repo.is_empty()
             || winner.view.repo.eq_ignore_ascii_case(&older.view.repo))
     {
-        if winner.generation == older.generation
-            && let Some(mut loser_pw) = older.pending_wake
-        {
+        if let Some(mut loser_pw) = older.pending_wake {
             let winner_already_had_pending_events = if !loser_pw.event_keys.is_empty() {
                 loser_pw
                     .event_keys
@@ -968,8 +967,9 @@ fn merge_duplicate_watch(ours: StoredPrWatch, theirs: StoredPrWatch) -> StoredPr
                         .iter()
                         .all(|k| winner.reported_events.contains(k))
             };
-            let completion_proven =
-                winner.wake_count > older.wake_count && winner_already_had_pending_events;
+            let completion_proven = winner.generation == older.generation
+                && winner.wake_count > older.wake_count
+                && winner_already_had_pending_events;
 
             if !completion_proven {
                 match &mut winner.pending_wake {
@@ -1001,7 +1001,7 @@ fn merge_duplicate_watch(ours: StoredPrWatch, theirs: StoredPrWatch) -> StoredPr
                         win_pw.created_at = win_pw.created_at.min(loser_pw.created_at);
                         if win_pw.delivery_id.is_empty() {
                             win_pw.delivery_id = loser_pw.delivery_id;
-                        } else if added_reason && win_pw.delivery_id == loser_pw.delivery_id {
+                        } else if added_reason {
                             win_pw.delivery_id =
                                 format!("{}:m{}", win_pw.delivery_id, win_pw.reasons.len());
                         }
@@ -2898,5 +2898,69 @@ mod tests {
         );
         assert_eq!(pw_unseen.reasons, vec!["Unseen failure"]);
         assert_eq!(pw_unseen.delivery_id, "pr-wake:7:oxstack/ox:42:2");
+
+        // 5. Cross-generation takeover for the SAME `(repo, number)`: newer registration
+        //    (`generation = 8`) must preserve/union older generation's (`generation = 7`)
+        //    undelivered `pending_wake` instead of discarding it while absorbing `reported_events`
+        //    (including when the newer registration seeded `ev:ci-fail` in its initial probe
+        //    baseline and subsequently delivered an unrelated wake!).
+        let older_gen_with_wake = make_watch(
+            1_000,
+            0,
+            &["ev:base", "ev:ci-fail"],
+            Some(("pr-wake:7:oxstack/ox:42:1", &["CI failed"], &["ev:ci-fail"])),
+        );
+        let mut newer_gen_without_wake = make_watch(2_000, 0, &["ev:base"], None);
+        newer_gen_without_wake.generation = 8;
+        for (a, b) in [
+            (older_gen_with_wake.clone(), newer_gen_without_wake.clone()),
+            (newer_gen_without_wake, older_gen_with_wake.clone()),
+        ] {
+            let merged = merge_duplicate_watch(a, b);
+            assert_eq!(merged.generation, 8);
+            let pw = merged
+                .pending_wake
+                .expect("cross-generation takeover must preserve older undelivered pending_wake");
+            assert_eq!(pw.reasons, vec!["CI failed"]);
+            assert_eq!(pw.event_keys, vec!["ev:ci-fail"]);
+            assert!(merged.reported_events.contains(&"ev:ci-fail".to_owned()));
+        }
+
+        let mut newer_gen_seeded_and_woke_other =
+            make_watch(2_100, 1, &["ev:base", "ev:ci-fail", "ev:other"], None);
+        newer_gen_seeded_and_woke_other.generation = 8;
+        let merged_seeded =
+            merge_duplicate_watch(older_gen_with_wake.clone(), newer_gen_seeded_and_woke_other);
+        assert_eq!(merged_seeded.generation, 8);
+        let pw_seeded = merged_seeded.pending_wake.expect(
+            "newer generation baseline seeding + unrelated wake does not prove older wake completed",
+        );
+        assert_eq!(pw_seeded.reasons, vec!["CI failed"]);
+        assert_eq!(pw_seeded.delivery_id, "pr-wake:8:oxstack/ox:42:2");
+
+        let mut newer_gen_with_wake = make_watch(
+            2_200,
+            0,
+            &["ev:review"],
+            Some((
+                "pr-wake:8:oxstack/ox:42:1",
+                &["Review requested changes"],
+                &["ev:review"],
+            )),
+        );
+        newer_gen_with_wake.generation = 8;
+        let merged_cross_union = merge_duplicate_watch(older_gen_with_wake, newer_gen_with_wake);
+        let pw_cross_union = merged_cross_union
+            .pending_wake
+            .expect("cross-generation pending_wakes must union");
+        assert!(
+            pw_cross_union
+                .reasons
+                .contains(&"Review requested changes".to_owned())
+        );
+        assert!(pw_cross_union.reasons.contains(&"CI failed".to_owned()));
+        assert!(pw_cross_union.event_keys.contains(&"ev:review".to_owned()));
+        assert!(pw_cross_union.event_keys.contains(&"ev:ci-fail".to_owned()));
+        assert_eq!(pw_cross_union.delivery_id, "pr-wake:8:oxstack/ox:42:1:m2");
     }
 }
