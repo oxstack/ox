@@ -59,6 +59,13 @@ pub(crate) enum Message {
         gone: Option<PathBuf>,
         id: u64,
         frame: Box<Server>,
+        guard: Option<crate::subproc::SubprocGuard>,
+    },
+    /// A finished repository action and its active subprocess guard.
+    ProjectAction {
+        id: u64,
+        frame: Box<Server>,
+        guard: crate::subproc::SubprocGuard,
     },
     ProjectDirectory(wire::ProjectDirectory, Vec<String>),
     HandoffTarget(u64, String, Result<Value, String>),
@@ -879,7 +886,9 @@ impl Engine {
                     self.settled_for_replacement()
                 } else {
                     // Rolling retirement also drains without an exec target.
-                    running == 0 && !self.running.values().any(Live::has_pending_promotion)
+                    running == 0
+                        && !self.running.values().any(Live::has_pending_promotion)
+                        && self.subprocs.active_count() == 0
                 };
                 if settled || Instant::now() >= at {
                     crate::handover::record(&self.state_dir, "upgrade", running)?;
@@ -1010,7 +1019,7 @@ impl Engine {
                 }
                 Some(Message::PrWatch(async_msg)) => self.finish_pr_watch_async(*async_msg)?,
                 Some(Message::Replace(binary, reservation)) => {
-                    if reservation.is_none() {
+                    if reservation.is_none() || !self.settled_for_replacement() {
                         // A forced or overdue update gives outstanding operations
                         // a short opportunity to finish after closing admission.
                         // A turn that is actually running gets the normal drain
@@ -1218,11 +1227,15 @@ impl Engine {
                         self.process(&scope, vec![], true)?;
                     }
                 }
+                Some(Message::ProjectAction { id, frame, guard }) => {
+                    self.finish_project_action(id, *frame, guard)?;
+                }
                 Some(Message::Worktree {
                     made,
                     gone,
                     id,
                     frame,
+                    guard,
                 }) => {
                     let mut changed = false;
                     if let Some(path) = made {
@@ -1239,6 +1252,7 @@ impl Engine {
                         ox_host_service::errlog::record(&format!("Saving worktrees.json: {error}"));
                     }
                     self.reply(id, *frame)?;
+                    drop(guard);
                 }
             }
             let now_engine_idle = self.idle_blockers_without_terminals().is_none();
@@ -1911,13 +1925,28 @@ impl Engine {
                     }
                     Action::ArmQuotaResume(thread, expected_resets_at) if approval.is_none() => {
                         let now = now_unix();
-                        let fallback = self.running.get(&scope).and_then(|live| {
-                            self.blocking_subscription_window(&scope, &live.store, true, now)
+                        let live_store = self.running.get(&scope).map(|live| &live.store);
+                        let exhausted =
+                            self.blocking_subscription_window(&scope, live_store, false, now);
+                        let fallback = exhausted.clone().or_else(|| {
+                            self.blocking_subscription_window(&scope, live_store, true, now)
                         });
+                        let effective_override = match (expected_resets_at, exhausted.as_ref()) {
+                            (Some(req_ts), Some((exh_ts, _))) if *exh_ts > req_ts => Some(*exh_ts),
+                            (None, Some((exh_ts, _)))
+                                if self
+                                    .quota_resumes
+                                    .view_for(&scope, &thread)
+                                    .is_some_and(|v| *exh_ts > v.resets_at) =>
+                            {
+                                Some(*exh_ts)
+                            }
+                            (other, _) => other,
+                        };
                         match self.quota_resumes.arm(
                             scope.clone(),
                             thread.clone(),
-                            expected_resets_at,
+                            effective_override,
                             fallback,
                             now,
                         ) {
@@ -2287,12 +2316,22 @@ impl Engine {
                 {
                     return Err(io::Error::other("Complete the host handshake first"));
                 }
+                if self.draining.is_some() || self.update_reserved() {
+                    return self.reply(
+                        id,
+                        Server::Error {
+                            id: Some(key),
+                            message: crate::handover::REFUSAL.into(),
+                        },
+                    );
+                }
                 // `git worktree add` checks out a whole tree and can take seconds on a
-                // large repository, so it never runs on the engine loop.
+                // large repository, so it never runs on the engine loop. Register in
+                // `subprocs` before spawning so idle/drain accounting has zero race.
                 let config = self.config.clone();
                 let state_dir = self.state_dir.clone();
                 let scopes = self.scope_projects();
-                let subprocs = self.subprocs.clone();
+                let guard = self.subprocs.register();
                 let worktree_ops = self.worktree_ops.clone();
                 let tx = self.tx.clone();
                 let err_key = key.clone();
@@ -2448,7 +2487,6 @@ impl Engine {
                                                             && let Some(cfg) = &parsed_cfg
                                                             && !cfg.setup_hooks.is_empty()
                                                         {
-                                                            let guard = subprocs.register();
                                                             crate::repo_config::run_worktree_hooks(
                                                                 &cfg.setup_hooks,
                                                                 &cfg.canonical_repo,
@@ -2548,6 +2586,7 @@ impl Engine {
                             gone: None,
                             id,
                             frame: Box::new(frame),
+                            guard: Some(guard),
                         });
                     });
                 if let Err(err) = spawn {
@@ -2594,6 +2633,7 @@ impl Engine {
                             gone: None,
                             id,
                             frame: Box::new(frame),
+                            guard: None,
                         });
                     });
                 if let Err(err) = spawn {
@@ -2631,10 +2671,19 @@ impl Engine {
                 {
                     return Err(io::Error::other("Complete the host handshake first"));
                 }
+                if self.draining.is_some() || self.update_reserved() {
+                    return self.reply(
+                        id,
+                        Server::Error {
+                            id: Some(key),
+                            message: crate::handover::REFUSAL.into(),
+                        },
+                    );
+                }
                 let config = self.config.clone();
                 let state_dir = self.state_dir.clone();
                 let scopes = self.scope_projects();
-                let subprocs = self.subprocs.clone();
+                let guard = self.subprocs.register();
                 let worktree_ops = self.worktree_ops.clone();
                 let tx = self.tx.clone();
                 let err_key = key.clone();
@@ -2765,7 +2814,6 @@ impl Engine {
                                                     && let Some(cfg) = &parsed_cfg
                                                     && !cfg.cleanup_hooks.is_empty()
                                                 {
-                                                    let guard = subprocs.register();
                                                     crate::repo_config::run_worktree_hooks(
                                                         &cfg.cleanup_hooks,
                                                         &cfg.canonical_repo,
@@ -2862,6 +2910,7 @@ impl Engine {
                             gone,
                             id,
                             frame: Box::new(frame),
+                            guard: Some(guard),
                         });
                     });
                 if let Err(err) = spawn {
@@ -2897,10 +2946,19 @@ impl Engine {
                 {
                     return Err(io::Error::other("Complete the host handshake first"));
                 }
+                if self.draining.is_some() || self.update_reserved() {
+                    return self.reply(
+                        id,
+                        Server::Error {
+                            id: Some(key),
+                            message: crate::handover::REFUSAL.into(),
+                        },
+                    );
+                }
                 let config = self.config.clone();
                 let state_dir = self.state_dir.clone();
                 let scopes = self.scope_projects();
-                let subprocs = self.subprocs.clone();
+                let guard = self.subprocs.register();
                 let host_id = self.host_id.to_string();
                 let host_name = self.host_name.clone();
                 let host_labels = self.host_info().labels;
@@ -2924,7 +2982,6 @@ impl Engine {
                                 name: &host_name,
                                 labels: &host_labels,
                             };
-                            let guard = subprocs.register();
                             match crate::repo_config::execute_project_action(
                                 &canon_project,
                                 checkout.as_deref(),
@@ -2950,7 +3007,11 @@ impl Engine {
                                 },
                             }
                         };
-                        let _ = tx.send(Message::Discovered(id, Box::new(frame)));
+                        let _ = tx.send(Message::ProjectAction {
+                            id,
+                            frame: Box::new(frame),
+                            guard,
+                        });
                     });
                 if let Err(err) = spawn {
                     return self.reply(
@@ -3097,10 +3158,12 @@ impl Engine {
                     });
                 }
                 let mut durable_meta = Vec::new();
+                let mut seen_durable = HashSet::new();
                 for saved_scope in &self.ledger.data.scopes {
                     for s in &saved_scope.sessions {
                         let (thread_id, title, parent_thread_id, worker, updated_at) =
                             s.transcript_meta();
+                        seen_durable.insert((saved_scope.scope.route.runtime, thread_id.clone()));
                         durable_meta.push(crate::transcript_index::DurableSessionMeta {
                             scope: saved_scope.scope.clone(),
                             thread_id,
@@ -3108,6 +3171,24 @@ impl Engine {
                             worker,
                             title,
                             updated_at,
+                        });
+                    }
+                }
+                for ((disc_scope, disc_id), row) in &self.discovered {
+                    if matches!(
+                        &disc_scope.route.billing,
+                        ox_desk_core::runtime::Billing::Api(alias) if alias.trim().is_empty()
+                    ) {
+                        continue;
+                    }
+                    if seen_durable.insert((disc_scope.route.runtime, disc_id.clone())) {
+                        durable_meta.push(crate::transcript_index::DurableSessionMeta {
+                            scope: disc_scope.clone(),
+                            thread_id: disc_id.clone(),
+                            parent_thread_id: row.parent_thread_id.clone(),
+                            worker: row.worker,
+                            title: row.title().to_owned(),
+                            updated_at: row.updated_at,
                         });
                     }
                 }
@@ -4045,8 +4126,8 @@ impl Engine {
         let mut state = store.host_snapshot(scope);
         restore(&mut state.sessions, &recovered);
         let init_now = now_unix();
-        let init_win_err = self.blocking_subscription_window(scope, &store, true, init_now);
-        let init_win_exh = self.blocking_subscription_window(scope, &store, false, init_now);
+        let init_win_err = self.blocking_subscription_window(scope, Some(&store), true, init_now);
+        let init_win_exh = self.blocking_subscription_window(scope, Some(&store), false, init_now);
         for row in &mut state.sessions {
             let busy = store.thread_busy(&row.id);
             let tr = store.transcript(&row.id);
@@ -5236,10 +5317,18 @@ impl Engine {
         }
         live.tracker.sync(&processes);
         let now_ts = now_unix();
-        let win_if_err =
-            self.blocking_subscription_window(scope, &self.running[scope].store, true, now_ts);
-        let win_exhausted =
-            self.blocking_subscription_window(scope, &self.running[scope].store, false, now_ts);
+        let win_if_err = self.blocking_subscription_window(
+            scope,
+            Some(&self.running[scope].store),
+            true,
+            now_ts,
+        );
+        let win_exhausted = self.blocking_subscription_window(
+            scope,
+            Some(&self.running[scope].store),
+            false,
+            now_ts,
+        );
         let wave2_meta: HashMap<String, quota_resume::Wave2RowMeta> = {
             let live_ref = &self.running[scope];
             live_ref
@@ -5671,10 +5760,22 @@ impl Engine {
     /// so a staged update stayed unapplied and every agent on the host sat
     /// parked until someone spoke to it by hand, which is the restart this
     /// replaces.
+    fn finish_project_action(
+        &mut self,
+        id: u64,
+        frame: Server,
+        guard: crate::subproc::SubprocGuard,
+    ) -> io::Result<()> {
+        let res = self.reply(id, frame);
+        drop(guard);
+        res
+    }
+
     fn settled_for_replacement(&self) -> bool {
         self.running_turns() == 0
             && self.pending_sends() == 0
             && self.pr_watches.in_flight_registrations() == 0
+            && self.subprocs.active_count() == 0
             && self.terminals.active_count() == 0
     }
 
@@ -5725,7 +5826,8 @@ impl Engine {
     /// drain as soon as the turn finishes or starts, and an accepted send that
     /// has not become a turn needs the same room to become one.
     fn forced_grace(&self) -> Duration {
-        if self.running_turns() > 0 || self.pending_turns() > 0 {
+        if self.running_turns() > 0 || self.pending_turns() > 0 || self.subprocs.active_count() > 0
+        {
             crate::control::DEFAULT_BOUND
         } else {
             Duration::from_secs(30)
@@ -5762,6 +5864,14 @@ impl Engine {
                 pr_registrations,
                 "pending PR watch",
                 "pending PR watches",
+            ));
+        }
+        let project_actions = self.subprocs.active_count();
+        if project_actions > 0 {
+            parts.push(count_label(
+                project_actions,
+                "running project action",
+                "running project actions",
             ));
         }
         if approvals > 0 {
@@ -24400,5 +24510,270 @@ for line in sys.stdin:
 
         mailbox.send(Message::Stop).unwrap();
         host.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn running_project_action_blocks_updates_and_replacement_and_refuses_starts_during_drain_or_reservation()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let project = root.join("project");
+        let state = root.join("state");
+        let codex_home = root.join("codex");
+        let desktop = root.join("desktop");
+        for dir in [&project, &state, &codex_home, &desktop] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let init = std::process::Command::new("git")
+            .args(["-C", project.to_str().unwrap(), "init", "-q", "."])
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+
+        let started_file = root.join("action-started");
+        let release_file = root.join("action-release");
+        std::fs::write(
+            codex_home.join("codeox.toml"),
+            "[host]\ntrust_repo_worktree_hooks = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("codeox.toml"),
+            format!(
+                "[actions.build]\nlabel = \"Build\"\ncommand = '''printf '1' > '{started_tmp}' && mv '{started_tmp}' '{started}' && while [ ! -f '{release}' ]; do sleep 0.01; done && printf 'build-done\\n''''\ntimeout_seconds = 15\n",
+                started_tmp = root.join("action-started.tmp").display(),
+                started = started_file.display(),
+                release = release_file.display(),
+            ),
+        )
+        .unwrap();
+
+        crate::projects::edit(
+            &state,
+            wire::ProjectEdit::Create {
+                name: "Project".into(),
+                repository: None,
+                folders: vec![project.clone()],
+            },
+        )
+        .unwrap();
+
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin:/usr/bin".into(),
+            desktop,
+            home: None,
+            codex_home: Some(codex_home),
+            stock_clients: None,
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(32);
+        let mut engine = Engine::open(config, &state, tx).unwrap();
+        let (peer, frames) = crate::transport::test_peer();
+        engine.clients.insert(
+            1,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: Some(wire::VERSION),
+                prepared: None,
+                subscription: None,
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        let recv_reply = || -> Server {
+            serde_json::from_slice(&frames.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap()
+        };
+
+        assert!(engine.work_blockers().is_none());
+        assert!(engine.settled_for_replacement());
+
+        // (a) Starting a project action registers before spawning: `work_blockers()` is
+        // immediately non-empty and `settled_for_replacement()` is immediately `false`.
+        engine
+            .request(
+                1,
+                Client::RunProjectAction {
+                    id: "act-run".into(),
+                    project: project.clone(),
+                    checkout: None,
+                    action: "build".into(),
+                    automatic: false,
+                    approved_sha256: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            engine.work_blockers().as_deref(),
+            Some("1 running project action")
+        );
+        assert!(!engine.settled_for_replacement());
+        assert!(engine.forced_grace() >= crate::control::DEFAULT_BOUND);
+
+        // Idle update reservation must report busy while the project action is running.
+        engine.request(1, Client::ReserveIdleUpdate).unwrap();
+        match recv_reply() {
+            Server::IdleUpdate {
+                ready: false,
+                busy: Some(reason),
+            } => assert!(
+                reason.contains("running project action"),
+                "expected running project action blocker, got: {reason}"
+            ),
+            other => panic!("expected busy IdleUpdate, got {other:?}"),
+        }
+
+        // Wait until the subprocess script actually starts running, verify still blocked.
+        let wait_start = Instant::now();
+        while !started_file.exists() && wait_start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            started_file.exists(),
+            "project action subprocess did not start"
+        );
+        assert!(engine.work_blockers().is_some());
+        assert!(!engine.settled_for_replacement());
+
+        // Release the subprocess and finish handling its completion message.
+        let release_tmp = root.join("action-release.tmp");
+        std::fs::write(&release_tmp, b"go").unwrap();
+        std::fs::rename(&release_tmp, &release_file).unwrap();
+
+        let msg = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("project action completion message");
+        let Message::ProjectAction { id, frame, guard } = msg else {
+            panic!("expected Message::ProjectAction");
+        };
+        // Still blocked while completion message awaits delivery on the engine loop.
+        assert!(!engine.settled_for_replacement());
+        engine.finish_project_action(id, *frame, guard).unwrap();
+
+        match recv_reply() {
+            Server::ProjectActionResult {
+                id,
+                outcome:
+                    wire::ProjectActionOutcome::Completed {
+                        exit_code: Some(0),
+                        output,
+                        ..
+                    },
+                ..
+            } => {
+                assert_eq!(id, "act-run");
+                assert_eq!(output.as_deref(), Some("build-done"));
+            }
+            other => panic!("expected Completed ProjectActionResult, got {other:?}"),
+        }
+        assert!(engine.work_blockers().is_none());
+        assert!(engine.settled_for_replacement());
+
+        // (b) Both draining and idle-update reservation refuse new project actions
+        // (and worktree mutations) with `crate::handover::REFUSAL`.
+        engine.draining = Some(Instant::now() + Duration::from_secs(60));
+        for (req_id, req) in [
+            (
+                "act-draining",
+                Client::RunProjectAction {
+                    id: "act-draining".into(),
+                    project: project.clone(),
+                    checkout: None,
+                    action: "build".into(),
+                    automatic: false,
+                    approved_sha256: None,
+                },
+            ),
+            (
+                "wt-new-draining",
+                Client::NewWorktree {
+                    id: "wt-new-draining".into(),
+                    project: project.clone(),
+                    name: Some("feat".into()),
+                    approved_hooks: Vec::new(),
+                    skip_hooks: true,
+                    operation_id: None,
+                },
+            ),
+            (
+                "wt-rm-draining",
+                Client::RemoveWorktree {
+                    id: "wt-rm-draining".into(),
+                    project: project.clone(),
+                    path: project.join("wt"),
+                    force: false,
+                    approved_hooks: Vec::new(),
+                    skip_hooks: true,
+                    operation_id: None,
+                },
+            ),
+        ] {
+            engine.request(1, req).unwrap();
+            match recv_reply() {
+                Server::Error { id, message } => {
+                    assert_eq!(id.as_deref(), Some(req_id));
+                    assert_eq!(message, crate::handover::REFUSAL);
+                }
+                other => panic!("expected REFUSAL Server::Error for {req_id}, got {other:?}"),
+            }
+        }
+        assert_eq!(engine.subprocs.active_count(), 0);
+        engine.draining = None;
+
+        engine.request(1, Client::ReserveIdleUpdate).unwrap();
+        assert!(matches!(
+            recv_reply(),
+            Server::IdleUpdate { ready: true, .. }
+        ));
+        assert!(engine.update_reserved());
+
+        for (req_id, req) in [
+            (
+                "act-reserved",
+                Client::RunProjectAction {
+                    id: "act-reserved".into(),
+                    project: project.clone(),
+                    checkout: None,
+                    action: "build".into(),
+                    automatic: false,
+                    approved_sha256: None,
+                },
+            ),
+            (
+                "wt-new-reserved",
+                Client::NewWorktree {
+                    id: "wt-new-reserved".into(),
+                    project: project.clone(),
+                    name: Some("feat".into()),
+                    approved_hooks: Vec::new(),
+                    skip_hooks: true,
+                    operation_id: None,
+                },
+            ),
+            (
+                "wt-rm-reserved",
+                Client::RemoveWorktree {
+                    id: "wt-rm-reserved".into(),
+                    project: project.clone(),
+                    path: project.join("wt"),
+                    force: false,
+                    approved_hooks: Vec::new(),
+                    skip_hooks: true,
+                    operation_id: None,
+                },
+            ),
+        ] {
+            engine.request(1, req).unwrap();
+            match recv_reply() {
+                Server::Error { id, message } => {
+                    assert_eq!(id.as_deref(), Some(req_id));
+                    assert_eq!(message, crate::handover::REFUSAL);
+                }
+                other => panic!("expected REFUSAL Server::Error for {req_id}, got {other:?}"),
+            }
+        }
+        assert_eq!(engine.subprocs.active_count(), 0);
     }
 }

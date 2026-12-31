@@ -100,6 +100,14 @@ impl SubprocRegistry {
         Self::default()
     }
 
+    pub(crate) fn active_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .active
+            .len()
+    }
+
     pub(crate) fn register(&self) -> SubprocGuard {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let control = Arc::new(SubprocControl::new());

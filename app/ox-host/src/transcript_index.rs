@@ -26,7 +26,7 @@ use std::{
 
 const INDEX_FILE: &str = "transcript-index-v2.json";
 const LEGACY_INDEX_FILE: &str = "transcript-index-v1.json";
-const INDEX_VERSION: u32 = 2;
+const INDEX_VERSION: u32 = 3;
 
 const MAX_DISCOVERED_CANDIDATES: usize = 16_384;
 const MAX_INDEXED_DOCS: usize = 2048;
@@ -356,7 +356,9 @@ fn load_and_refresh_docs(
         discovered.truncate(MAX_INDEXED_DOCS);
     }
 
-    let mut next_docs = Vec::with_capacity(discovered.len() + overlays.len());
+    let api_resolver = ApiRouteResolver::new(sources, durable, &durable_by_runtime_id, overlays);
+    let mut next_docs = Vec::with_capacity(discovered.len());
+    let mut ephemeral_docs = Vec::new();
     let agy_meta = load_antigravity_catalog(&sources.desktop_dir);
     let titles_map = load_custom_titles(&sources.desktop_dir);
     let mut running_corpus_bytes = 0usize;
@@ -367,37 +369,59 @@ fn load_and_refresh_docs(
             break;
         }
         let key = candidate.key();
-        let doc_opt = if let Some(existing) = cached_by_key.remove(&key)
+        let is_api_candidate = candidate.kind.is_api_profile();
+        let doc_opt = if let Some(mut existing) = cached_by_key.remove(&key)
             && existing.mtime_sec == candidate.mtime_sec
             && existing.mtime_nsec == candidate.mtime_nsec
             && existing.file_size == candidate.file_size
         {
-            Some(existing)
-        } else if let Some(parsed) = parse_candidate(&candidate, &agy_meta, &durable_by_runtime_id)
+            if is_api_candidate
+                && let Some(auth_route) = api_resolver.resolve_authoritative(
+                    existing.route.runtime,
+                    &existing.project,
+                    &existing.thread_id,
+                    existing.parent_thread_id.as_deref(),
+                )
+                && existing.route != auth_route
+            {
+                existing.route = auth_route;
+                dirty = true;
+            }
+            Some((existing, true))
+        } else if let Some((parsed, cacheable)) =
+            parse_candidate(&candidate, &agy_meta, &durable_by_runtime_id, &api_resolver)
         {
-            dirty = true;
-            Some(parsed)
+            if cacheable {
+                dirty = true;
+            }
+            Some((parsed, cacheable))
         } else {
             None
         };
 
-        if let Some(mut doc) = doc_opt {
+        if let Some((mut doc, cacheable)) = doc_opt {
             if let Some(dmeta) =
                 durable_by_runtime_id.get(&(doc.route.runtime, doc.thread_id.clone()))
             {
                 if dmeta.worker && !doc.worker {
                     doc.worker = true;
-                    dirty = true;
+                    if cacheable {
+                        dirty = true;
+                    }
                 }
                 if doc.parent_thread_id.is_none() && dmeta.parent_thread_id.is_some() {
                     doc.parent_thread_id.clone_from(&dmeta.parent_thread_id);
-                    dirty = true;
+                    if cacheable {
+                        dirty = true;
+                    }
                 }
                 if (doc.title == "Untitled thread" || doc.title.trim().is_empty())
                     && !dmeta.title.trim().is_empty()
                 {
                     doc.title.clone_from(&dmeta.title);
-                    dirty = true;
+                    if cacheable {
+                        dirty = true;
+                    }
                 }
             }
             if let Some(custom) = titles_map.get(&doc.thread_id)
@@ -405,15 +429,25 @@ fn load_and_refresh_docs(
                 && doc.title != *custom
             {
                 doc.title.clone_from(custom);
-                dirty = true;
+                if cacheable {
+                    dirty = true;
+                }
             }
             let doc_bytes = doc.text.len() + doc.title.len();
-            if running_corpus_bytes + doc_bytes > MAX_CORPUS_BYTES && !next_docs.is_empty() {
-                dirty = true;
+            if running_corpus_bytes + doc_bytes > MAX_CORPUS_BYTES
+                && (!next_docs.is_empty() || !ephemeral_docs.is_empty())
+            {
+                if cacheable {
+                    dirty = true;
+                }
                 continue;
             }
             running_corpus_bytes += doc_bytes;
-            next_docs.push(doc);
+            if cacheable {
+                next_docs.push(doc);
+            } else {
+                ephemeral_docs.push(doc);
+            }
         }
     }
 
@@ -433,8 +467,8 @@ fn load_and_refresh_docs(
 
     // Merge live session overlays in memory without writing live unsaved state to cache.
     let mut by_session: HashMap<(PathBuf, Route, String), IndexedDoc> =
-        HashMap::with_capacity(next_docs.len() + overlays.len());
-    for doc in next_docs {
+        HashMap::with_capacity(next_docs.len() + ephemeral_docs.len() + overlays.len());
+    for doc in next_docs.into_iter().chain(ephemeral_docs) {
         by_session.insert(
             (
                 doc.project.clone(),
@@ -553,6 +587,15 @@ enum CandidateKind {
         title: String,
         updated_at: i64,
     },
+}
+
+impl CandidateKind {
+    fn is_api_profile(&self) -> bool {
+        match self {
+            Self::Codex { api_profile } | Self::Claude { api_profile, .. } => *api_profile,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1189,27 +1232,336 @@ fn read_bounded_jsonl_lines(path: &Path, total_size: u64) -> io::Result<Vec<Stri
     Ok(lines)
 }
 
+fn load_claude_api_aliases(sources: &TranscriptSources) -> HashMap<(PathBuf, String), String> {
+    let Some(codex_home) = &sources.codex_home else {
+        return HashMap::new();
+    };
+    let routes_path = sources.desktop_dir.join("claude-routes.json");
+    let Ok(file) = open_nonblocking_regular(&routes_path) else {
+        return HashMap::new();
+    };
+    if !file
+        .metadata()
+        .is_ok_and(|meta| meta.len() <= MAX_META_FILE_BYTES)
+    {
+        return HashMap::new();
+    }
+    drop(file);
+    let relay_profile = codex_home.join("ox-clients/claude");
+    ox_desk_core::claude::catalog::Bindings::new(routes_path)
+        .aliases(&relay_profile)
+        .unwrap_or_default()
+}
+
+#[derive(Default)]
+struct ConfiguredApiAliases {
+    known_aliases: HashSet<String>,
+    vendor_prefixes: HashSet<String>,
+    upstream_to_alias: HashMap<String, Option<String>>,
+}
+
+impl ConfiguredApiAliases {
+    fn load(codex_home: Option<&Path>) -> Self {
+        let Some(dir) = codex_home else {
+            return Self::default();
+        };
+        let Ok(bytes) = read_bounded_regular(&dir.join("codeox.toml"), MAX_META_FILE_BYTES) else {
+            return Self::default();
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            return Self::default();
+        };
+        let Ok(doc) = toml_edit::Document::parse(text) else {
+            return Self::default();
+        };
+        let mut out = Self::default();
+        let Some(providers) = doc
+            .get("providers")
+            .and_then(toml_edit::Item::as_table_like)
+        else {
+            return out;
+        };
+        for (vendor_key, vendor_item) in providers.iter() {
+            if vendor_key.trim().is_empty() {
+                continue;
+            }
+            out.vendor_prefixes.insert(vendor_key.to_owned());
+            let Some(vendor_tbl) = vendor_item.as_table_like() else {
+                continue;
+            };
+            let iter_models: Vec<&dyn toml_edit::TableLike> = match vendor_tbl.get("models") {
+                Some(toml_edit::Item::ArrayOfTables(aot)) => {
+                    aot.iter().map(|t| t as &dyn toml_edit::TableLike).collect()
+                }
+                Some(toml_edit::Item::Value(toml_edit::Value::Array(arr))) => arr
+                    .iter()
+                    .filter_map(|v| {
+                        if let toml_edit::Value::InlineTable(it) = v {
+                            Some(it as &dyn toml_edit::TableLike)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            for model_tbl in iter_models {
+                let Some(id) = model_tbl
+                    .get("id")
+                    .and_then(toml_edit::Item::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let explicit = model_tbl
+                    .get("alias")
+                    .and_then(toml_edit::Item::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let alias = explicit
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{vendor_key}/{id}"));
+                out.known_aliases.insert(alias.clone());
+                match out.upstream_to_alias.entry(id.to_owned()) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(Some(alias));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut e) => {
+                        if e.get().as_deref() != Some(alias.as_str()) {
+                            e.insert(None);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn resolve(&self, model: &str) -> Option<String> {
+        let trimmed = model.trim();
+        if trimmed.is_empty() || trimmed == "<synthetic>" {
+            return None;
+        }
+        if self.known_aliases.contains(trimmed) {
+            return Some(trimmed.to_owned());
+        }
+        if let Some((prefix, rest)) = trimmed.split_once('/')
+            && !rest.is_empty()
+            && self.vendor_prefixes.contains(prefix)
+        {
+            return Some(trimmed.to_owned());
+        }
+        self.upstream_to_alias.get(trimmed).and_then(Clone::clone)
+    }
+}
+
+fn non_empty_api_route(route: &Route, expected_runtime: Runtime) -> Option<Route> {
+    if route.runtime != expected_runtime {
+        return None;
+    }
+    match &route.billing {
+        Billing::Api(alias) if !alias.trim().is_empty() => Some(route.clone()),
+        _ => None,
+    }
+}
+
+struct ApiRouteResolver<'a> {
+    claude_bindings: HashMap<(PathBuf, String), String>,
+    configured: ConfiguredApiAliases,
+    durable_by_scope_id: HashMap<(PathBuf, Runtime, String), Route>,
+    durable_by_runtime_id: &'a HashMap<(Runtime, String), &'a DurableSessionMeta>,
+    overlay_by_scope_id: HashMap<(PathBuf, Runtime, String), Route>,
+    overlay_by_runtime_id: HashMap<(Runtime, String), (PathBuf, Route)>,
+}
+
+impl<'a> ApiRouteResolver<'a> {
+    fn new(
+        sources: &TranscriptSources,
+        durable: &'a [DurableSessionMeta],
+        durable_by_runtime_id: &'a HashMap<(Runtime, String), &'a DurableSessionMeta>,
+        overlays: &[LiveSessionOverlay],
+    ) -> Self {
+        let mut durable_by_scope_id = HashMap::new();
+        for meta in durable {
+            if let Some(route) = non_empty_api_route(&meta.scope.route, meta.scope.route.runtime) {
+                let canon = meta
+                    .scope
+                    .project
+                    .canonicalize()
+                    .unwrap_or_else(|_| meta.scope.project.clone());
+                durable_by_scope_id
+                    .entry((canon, route.runtime, meta.thread_id.clone()))
+                    .or_insert(route);
+            }
+        }
+        let mut overlay_by_scope_id = HashMap::new();
+        let mut overlay_by_runtime_id = HashMap::new();
+        for ov in overlays {
+            if let Some(route) = non_empty_api_route(&ov.scope.route, ov.scope.route.runtime) {
+                let canon = ov
+                    .scope
+                    .project
+                    .canonicalize()
+                    .unwrap_or_else(|_| ov.scope.project.clone());
+                overlay_by_scope_id
+                    .entry((canon.clone(), route.runtime, ov.thread_id.clone()))
+                    .or_insert_with(|| route.clone());
+                overlay_by_runtime_id
+                    .entry((route.runtime, ov.thread_id.clone()))
+                    .or_insert((canon, route));
+            }
+        }
+        Self {
+            claude_bindings: load_claude_api_aliases(sources),
+            configured: ConfiguredApiAliases::load(sources.codex_home.as_deref()),
+            durable_by_scope_id,
+            durable_by_runtime_id,
+            overlay_by_scope_id,
+            overlay_by_runtime_id,
+        }
+    }
+
+    fn durable_api_route(&self, runtime: Runtime, project: &Path, id: &str) -> Option<Route> {
+        if let Some(r) =
+            self.durable_by_scope_id
+                .get(&(project.to_path_buf(), runtime, id.to_owned()))
+        {
+            return Some(r.clone());
+        }
+        let dmeta = self.durable_by_runtime_id.get(&(runtime, id.to_owned()))?;
+        let canon = dmeta
+            .scope
+            .project
+            .canonicalize()
+            .unwrap_or_else(|_| dmeta.scope.project.clone());
+        if ox_desk_core::projects::contains(&canon, project)
+            || ox_desk_core::projects::contains(project, &canon)
+        {
+            return non_empty_api_route(&dmeta.scope.route, runtime);
+        }
+        None
+    }
+
+    fn overlay_api_route(&self, runtime: Runtime, project: &Path, id: &str) -> Option<Route> {
+        if let Some(r) =
+            self.overlay_by_scope_id
+                .get(&(project.to_path_buf(), runtime, id.to_owned()))
+        {
+            return Some(r.clone());
+        }
+        let (canon, route) = self.overlay_by_runtime_id.get(&(runtime, id.to_owned()))?;
+        if ox_desk_core::projects::contains(canon, project)
+            || ox_desk_core::projects::contains(project, canon)
+        {
+            return Some(route.clone());
+        }
+        None
+    }
+
+    fn resolve_authoritative(
+        &self,
+        runtime: Runtime,
+        project: &Path,
+        thread_id: &str,
+        parent_thread_id: Option<&str>,
+    ) -> Option<Route> {
+        if runtime == Runtime::Claude {
+            fn strip_claude_prefix(id: &str) -> &str {
+                id.strip_prefix("claude:api:")
+                    .or_else(|| id.strip_prefix("claude:subscription:"))
+                    .unwrap_or(id)
+            }
+            let raw_id = strip_claude_prefix(thread_id);
+            if let Some(alias) = self
+                .claude_bindings
+                .get(&(project.to_path_buf(), raw_id.to_owned()))
+                .filter(|a| !a.trim().is_empty())
+            {
+                return Some(Runtime::Claude.route(Some(alias.clone())));
+            }
+            if let Some(parent) = parent_thread_id
+                && let Some(alias) = self
+                    .claude_bindings
+                    .get(&(
+                        project.to_path_buf(),
+                        strip_claude_prefix(parent).to_owned(),
+                    ))
+                    .filter(|a| !a.trim().is_empty())
+            {
+                return Some(Runtime::Claude.route(Some(alias.clone())));
+            }
+        }
+        if let Some(route) = self.durable_api_route(runtime, project, thread_id) {
+            return Some(route);
+        }
+        if let Some(parent) = parent_thread_id
+            && let Some(route) = self.durable_api_route(runtime, project, parent)
+        {
+            return Some(route);
+        }
+        None
+    }
+
+    /// Resolve `(Route, cacheable)` for an API transcript without ever treating an
+    /// unbound native model string or literal `"api"` as a billing route alias.
+    fn resolve_for_candidate(
+        &self,
+        runtime: Runtime,
+        project: &Path,
+        thread_id: &str,
+        parent_thread_id: Option<&str>,
+        model_hints: &[Option<&str>],
+    ) -> Option<(Route, bool)> {
+        if let Some(route) =
+            self.resolve_authoritative(runtime, project, thread_id, parent_thread_id)
+        {
+            return Some((route, true));
+        }
+        for hint in model_hints.iter().flatten() {
+            if let Some(alias) = self.configured.resolve(hint) {
+                return Some((runtime.route(Some(alias)), true));
+            }
+        }
+        if let Some(route) = self.overlay_api_route(runtime, project, thread_id) {
+            return Some((route, false));
+        }
+        if let Some(parent) = parent_thread_id
+            && let Some(route) = self.overlay_api_route(runtime, project, parent)
+        {
+            return Some((route, false));
+        }
+        None
+    }
+}
+
 fn parse_candidate(
     candidate: &CandidateFile,
     agy_catalog: &HashMap<String, AgyCatalogMeta>,
     durable: &HashMap<(Runtime, String), &DurableSessionMeta>,
-) -> Option<IndexedDoc> {
+    api_resolver: &ApiRouteResolver<'_>,
+) -> Option<(IndexedDoc, bool)> {
     match &candidate.kind {
-        CandidateKind::Codex { api_profile } => parse_codex_jsonl(candidate, *api_profile),
+        CandidateKind::Codex { api_profile } => {
+            parse_codex_jsonl(candidate, *api_profile, api_resolver)
+        }
         CandidateKind::Claude {
             api_profile,
             parent_id,
-        } => parse_claude_jsonl(candidate, *api_profile, parent_id.clone()),
+        } => parse_claude_jsonl(candidate, *api_profile, parent_id.clone(), api_resolver),
         CandidateKind::Antigravity { session_id } => {
             parse_antigravity_jsonl(candidate, session_id, agy_catalog.get(session_id))
+                .map(|d| (d, true))
         }
-        CandidateKind::OxaJsonl { route_dir } => parse_oxa_jsonl(candidate, route_dir, durable),
+        CandidateKind::OxaJsonl { route_dir } => {
+            parse_oxa_jsonl(candidate, route_dir, durable).map(|d| (d, true))
+        }
         CandidateKind::OxaSavedJson {
             route_dir,
             session_id,
-        } => parse_oxa_saved_json(candidate, route_dir, session_id, durable),
+        } => parse_oxa_saved_json(candidate, route_dir, session_id, durable).map(|d| (d, true)),
         CandidateKind::OpenCodeSnapshot { profile_root } => {
-            parse_opencode_snapshot(candidate, profile_root, durable)
+            parse_opencode_snapshot(candidate, profile_root, durable).map(|d| (d, true))
         }
         CandidateKind::OpenCodeLedgerEntry {
             profile_root,
@@ -1225,7 +1577,8 @@ fn parse_candidate(
             title,
             *updated_at,
             durable,
-        ),
+        )
+        .map(|d| (d, true)),
     }
 }
 
@@ -1284,11 +1637,16 @@ fn strip_ox_context(text: &str) -> &str {
     text.split("\n\n<ox-context>\n").next().unwrap_or(text)
 }
 
-fn parse_codex_jsonl(candidate: &CandidateFile, api_profile: bool) -> Option<IndexedDoc> {
+fn parse_codex_jsonl(
+    candidate: &CandidateFile,
+    api_profile: bool,
+    api_resolver: &ApiRouteResolver<'_>,
+) -> Option<(IndexedDoc, bool)> {
     let lines = read_bounded_jsonl_lines(&candidate.path, candidate.file_size).ok()?;
     let mut thread_id: Option<String> = None;
     let mut cwd: Option<PathBuf> = None;
-    let mut model: Option<String> = None;
+    let mut meta_model: Option<String> = None;
+    let mut turn_model: Option<String> = None;
     let mut parent_id: Option<String> = None;
     let mut title: Option<String> = None;
     let mut text = String::new();
@@ -1309,8 +1667,10 @@ fn parse_codex_jsonl(candidate: &CandidateFile, api_profile: bool) -> Option<Ind
             {
                 cwd = Some(dir);
             }
-            if let Some(m) = payload["model"].as_str().filter(|s| !s.is_empty()) {
-                model = Some(m.to_owned());
+            if meta_model.is_none()
+                && let Some(m) = payload["model"].as_str().filter(|s| !s.is_empty())
+            {
+                meta_model = Some(m.to_owned());
             }
             if let Some(p) = payload["parent_thread_id"]
                 .as_str()
@@ -1321,6 +1681,18 @@ fn parse_codex_jsonl(candidate: &CandidateFile, api_profile: bool) -> Option<Ind
             }
             if let Some(name) = payload["name"].as_str().filter(|s| !s.trim().is_empty()) {
                 title = Some(name.trim().to_owned());
+            }
+        } else if row["type"] == "turn_context" && turn_model.is_none() {
+            if cwd.is_none()
+                && let Some(dir) = payload["cwd"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+            {
+                cwd = Some(dir);
+            }
+            if let Some(m) = payload["model"].as_str().filter(|s| !s.is_empty()) {
+                turn_model = Some(m.to_owned());
             }
         }
         if title.is_none() && (payload["role"] == "user" || row["type"] == "user_message") {
@@ -1342,42 +1714,51 @@ fn parse_codex_jsonl(candidate: &CandidateFile, api_profile: bool) -> Option<Ind
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
     })?;
-    let route = if api_profile {
-        Route {
-            runtime: Runtime::Codex,
-            billing: Billing::Api(model.unwrap_or_else(|| "api".into())),
-        }
+    let (route, cacheable) = if api_profile {
+        api_resolver.resolve_for_candidate(
+            Runtime::Codex,
+            &project,
+            &id,
+            parent_id.as_deref(),
+            &[turn_model.as_deref(), meta_model.as_deref()],
+        )?
     } else {
-        Route::CODEX_SUBSCRIPTION
+        (Route::CODEX_SUBSCRIPTION, true)
     };
     let worker = parent_id.is_some();
-    Some(IndexedDoc {
-        source_key: candidate.key(),
-        source_path: Some(candidate.path.clone()),
-        mtime_sec: candidate.mtime_sec,
-        mtime_nsec: candidate.mtime_nsec,
-        file_size: candidate.file_size,
-        project,
-        route,
-        thread_id: id,
-        parent_thread_id: parent_id,
-        worker,
-        title: title.unwrap_or_else(|| "Untitled thread".into()),
-        updated_at: candidate.mtime_sec,
-        text,
-    })
+    Some((
+        IndexedDoc {
+            source_key: candidate.key(),
+            source_path: Some(candidate.path.clone()),
+            mtime_sec: candidate.mtime_sec,
+            mtime_nsec: candidate.mtime_nsec,
+            file_size: candidate.file_size,
+            project,
+            route,
+            thread_id: id,
+            parent_thread_id: parent_id,
+            worker,
+            title: title.unwrap_or_else(|| "Untitled thread".into()),
+            updated_at: candidate.mtime_sec,
+            text,
+        },
+        cacheable,
+    ))
 }
 
 fn parse_claude_jsonl(
     candidate: &CandidateFile,
     api_profile: bool,
     subagent_parent: Option<String>,
-) -> Option<IndexedDoc> {
+    api_resolver: &ApiRouteResolver<'_>,
+) -> Option<(IndexedDoc, bool)> {
     let lines = read_bounded_jsonl_lines(&candidate.path, candidate.file_size).ok()?;
     let stem = candidate.path.file_stem()?.to_string_lossy().into_owned();
     let mut session_id = stem;
     let mut cwd: Option<PathBuf> = None;
-    let mut model: Option<String> = None;
+    let mut requested_model: Option<String> = None;
+    let mut native_model: Option<String> = None;
+    let mut saw_assistant = false;
     let mut title: Option<String> = None;
     let mut first_user: Option<String> = None;
     let mut text = String::new();
@@ -1407,12 +1788,16 @@ fn parse_claude_jsonl(
         {
             title = Some(custom.trim().chars().take(120).collect());
         }
-        if model.is_none()
-            && let Some(m) = row["message"]["model"].as_str().filter(|s| !s.is_empty())
-        {
-            model = Some(m.to_owned());
-        }
         let rtype = row["type"].as_str().unwrap_or_default();
+        if rtype == "assistant" && row["message"]["model"] != "<synthetic>" && !saw_assistant {
+            saw_assistant = true;
+            if let Some(req) = row["requestedModel"].as_str().filter(|s| !s.is_empty()) {
+                requested_model = Some(req.to_owned());
+            }
+            if let Some(m) = row["message"]["model"].as_str().filter(|s| !s.is_empty()) {
+                native_model = Some(m.to_owned());
+            }
+        }
         if matches!(rtype, "user" | "assistant") {
             let content = &row["message"]["content"];
             let mut msg_buf = String::new();
@@ -1435,14 +1820,6 @@ fn parse_claude_jsonl(
 
     let raw_cwd = cwd?;
     let project = raw_cwd.canonicalize().unwrap_or(raw_cwd);
-    let route = if api_profile {
-        Route {
-            runtime: Runtime::Claude,
-            billing: Billing::Api(model.unwrap_or_else(|| "api".into())),
-        }
-    } else {
-        Runtime::Claude.route(None)
-    };
     let scope_tag = if api_profile { "api" } else { "subscription" };
     let thread_id = if session_id.starts_with("claude:") {
         session_id
@@ -1457,23 +1834,37 @@ fn parse_claude_jsonl(
             format!("claude:{scope_tag}:{p}")
         }
     });
-    Some(IndexedDoc {
-        source_key: candidate.key(),
-        source_path: Some(candidate.path.clone()),
-        mtime_sec: candidate.mtime_sec,
-        mtime_nsec: candidate.mtime_nsec,
-        file_size: candidate.file_size,
-        project,
-        route,
-        thread_id,
-        parent_thread_id,
-        worker,
-        title: title
-            .or(first_user)
-            .unwrap_or_else(|| "Untitled thread".into()),
-        updated_at: candidate.mtime_sec,
-        text,
-    })
+    let (route, cacheable) = if api_profile {
+        api_resolver.resolve_for_candidate(
+            Runtime::Claude,
+            &project,
+            &thread_id,
+            parent_thread_id.as_deref(),
+            &[requested_model.as_deref(), native_model.as_deref()],
+        )?
+    } else {
+        (Runtime::Claude.route(None), true)
+    };
+    Some((
+        IndexedDoc {
+            source_key: candidate.key(),
+            source_path: Some(candidate.path.clone()),
+            mtime_sec: candidate.mtime_sec,
+            mtime_nsec: candidate.mtime_nsec,
+            file_size: candidate.file_size,
+            project,
+            route,
+            thread_id,
+            parent_thread_id,
+            worker,
+            title: title
+                .or(first_user)
+                .unwrap_or_else(|| "Untitled thread".into()),
+            updated_at: candidate.mtime_sec,
+            text,
+        },
+        cacheable,
+    ))
 }
 
 fn parse_antigravity_jsonl(
@@ -2891,5 +3282,337 @@ mod tests {
             std::slice::from_ref(&proj),
         );
         assert_eq!(newest.len(), 1);
+    }
+
+    #[test]
+    fn saved_claude_and_codex_api_transcripts_resolve_configured_billing_aliases_and_deduplicate_live_overlays()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let cache_dir = root.join("cache");
+        let state_dir = root.join("state");
+        let desktop_dir = root.join("desktop");
+        let home = root.join("home");
+        let codex_home = home.join(".codex");
+        let proj = root.join("proj");
+        for dir in [
+            &cache_dir,
+            &state_dir,
+            &desktop_dir,
+            &home,
+            &codex_home,
+            &proj,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        // 1. Saved Claude API session whose configured alias ("fast-api") differs from
+        //    the provider-echoed native model name ("claude-sonnet-4-6") in `message.model`.
+        let claude_uuid = "22222222-3333-4444-5555-666666666666";
+        let claude_api_projects = codex_home.join("ox-clients/claude/projects/-proj");
+        fs::create_dir_all(&claude_api_projects).unwrap();
+        fs::write(
+            claude_api_projects.join(format!("{claude_uuid}.jsonl")),
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "sessionId": claude_uuid,
+                    "cwd": proj,
+                    "type": "user",
+                    "message": {"content": "Investigate claude_api_saved_marker and shared_dedup_token"}
+                }),
+                json!({
+                    "sessionId": claude_uuid,
+                    "cwd": proj,
+                    "type": "assistant",
+                    "message": {
+                        "model": "claude-sonnet-4-6",
+                        "content": "Resolved route mismatch in Claude API session."
+                    }
+                }),
+            ),
+        )
+        .unwrap();
+        ox_desk_core::claude::catalog::Bindings::new(desktop_dir.join("claude-routes.json"))
+            .bind(
+                &proj,
+                &codex_home.join("ox-clients/claude"),
+                claude_uuid,
+                "fast-api",
+            )
+            .unwrap();
+
+        // 2. Saved Codex API session whose configured alias ("fast-api") differs from
+        //    the native model name ("gpt-5.4") recorded in the rollout JSONL.
+        let codex_api_sessions = codex_home.join("ox-clients/codex/sessions/2026/12/31");
+        fs::create_dir_all(&codex_api_sessions).unwrap();
+        fs::write(
+            codex_api_sessions.join("rollout-codex-api.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "type": "session_meta",
+                    "payload": {
+                        "id": "codex-api-1",
+                        "cwd": proj,
+                        "model": "gpt-5.4",
+                        "name": "Codex API Fast Lead"
+                    }
+                }),
+                json!({
+                    "type": "message",
+                    "payload": {
+                        "role": "assistant",
+                        "text": "Investigate codex_api_saved_marker and shared_dedup_token"
+                    }
+                }),
+            ),
+        )
+        .unwrap();
+
+        // Also seed an unbound Codex API rollout with an unknown native model ("gpt-5.4-raw")
+        // and no durable/codeox.toml route so it never synthesizes a wrong route.
+        fs::write(
+            codex_api_sessions.join("rollout-unbound.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "type": "session_meta",
+                    "payload": {
+                        "id": "codex-unbound-1",
+                        "cwd": proj,
+                        "model": "gpt-5.4-raw",
+                        "text": "unbound_wrong_route_sentinel"
+                    }
+                }),
+            ),
+        )
+        .unwrap();
+
+        let claude_fast_route = Runtime::Claude.route(Some("fast-api".into()));
+        let codex_fast_route = Route::codex_api("fast-api".into());
+        let durable = vec![DurableSessionMeta {
+            scope: Scope {
+                project: proj.clone(),
+                route: codex_fast_route.clone(),
+            },
+            thread_id: "codex-api-1".into(),
+            parent_thread_id: None,
+            worker: false,
+            title: "Codex API Fast Lead".into(),
+            updated_at: 1_700_001_000,
+        }];
+
+        let sources = TranscriptSources {
+            cache_dir,
+            state_dir,
+            desktop_dir,
+            home: Some(home),
+            codex_home: Some(codex_home.clone()),
+        };
+
+        // A. Route-scoped search for Claude `Billing::Api("fast-api")` finds the saved session!
+        let claude_hits = search_with_durable(
+            &sources,
+            &[],
+            &durable,
+            &TranscriptSearchQuery {
+                query: "claude_api_saved_marker".into(),
+                scope: Some(Scope {
+                    project: proj.clone(),
+                    route: claude_fast_route.clone(),
+                }),
+                limit: Some(10),
+                ..Default::default()
+            },
+            Some(std::slice::from_ref(&proj)),
+            std::slice::from_ref(&proj),
+        );
+        assert_eq!(claude_hits.len(), 1);
+        assert_eq!(
+            claude_hits[0].thread_id,
+            format!("claude:api:{claude_uuid}")
+        );
+        assert_eq!(claude_hits[0].scope.route, claude_fast_route);
+
+        // B. Route-scoped search for Codex `Billing::Api("fast-api")` finds the saved session!
+        let codex_hits = search_with_durable(
+            &sources,
+            &[],
+            &durable,
+            &TranscriptSearchQuery {
+                query: "codex_api_saved_marker".into(),
+                scope: Some(Scope {
+                    project: proj.clone(),
+                    route: codex_fast_route.clone(),
+                }),
+                limit: Some(10),
+                ..Default::default()
+            },
+            Some(std::slice::from_ref(&proj)),
+            std::slice::from_ref(&proj),
+        );
+        assert_eq!(codex_hits.len(), 1);
+        assert_eq!(codex_hits[0].thread_id, "codex-api-1");
+        assert_eq!(codex_hits[0].scope.route, codex_fast_route);
+
+        // C. Native model names ("claude-sonnet-4-6", "gpt-5.4", "gpt-5.4-raw") and literal "api"
+        //    must NEVER be synthesized as `Billing::Api(...)` routes!
+        for bogus_route in [
+            Runtime::Claude.route(Some("claude-sonnet-4-6".into())),
+            Runtime::Claude.route(Some("api".into())),
+            Route::codex_api("gpt-5.4".into()),
+            Route::codex_api("api".into()),
+        ] {
+            let bogus = search_with_durable(
+                &sources,
+                &[],
+                &durable,
+                &TranscriptSearchQuery {
+                    query: "shared_dedup_token".into(),
+                    scope: Some(Scope {
+                        project: proj.clone(),
+                        route: bogus_route.clone(),
+                    }),
+                    limit: Some(10),
+                    ..Default::default()
+                },
+                Some(std::slice::from_ref(&proj)),
+                std::slice::from_ref(&proj),
+            );
+            assert!(
+                bogus.is_empty(),
+                "must not index saved API sessions under native/literal route {bogus_route:?}"
+            );
+        }
+        assert!(
+            search_with_durable(
+                &sources,
+                &[],
+                &durable,
+                &TranscriptSearchQuery {
+                    query: "unbound_wrong_route_sentinel".into(),
+                    include_all_projects: true,
+                    ..Default::default()
+                },
+                None,
+                std::slice::from_ref(&proj),
+            )
+            .is_empty(),
+            "unbound API transcript without binding/durable/codeox alias must not synthesize wrong route"
+        );
+
+        // D. Live session overlays under configured alias `"fast-api"` deduplicate cleanly
+        //    with the saved transcripts on disk (1 hit per session, combining disk + live text!).
+        let overlays = vec![
+            LiveSessionOverlay {
+                scope: Scope {
+                    project: proj.clone(),
+                    route: claude_fast_route.clone(),
+                },
+                thread_id: format!("claude:api:{claude_uuid}"),
+                parent_thread_id: None,
+                worker: false,
+                title: "Claude API Live Title".into(),
+                updated_at: 1_700_002_000,
+                text: "shared_dedup_token claude_live_overlay_only_marker".into(),
+            },
+            LiveSessionOverlay {
+                scope: Scope {
+                    project: proj.clone(),
+                    route: codex_fast_route.clone(),
+                },
+                thread_id: "codex-api-1".into(),
+                parent_thread_id: None,
+                worker: false,
+                title: "Codex API Live Title".into(),
+                updated_at: 1_700_002_100,
+                text: "shared_dedup_token codex_live_overlay_only_marker".into(),
+            },
+        ];
+        let dedup_hits = search_with_durable(
+            &sources,
+            &overlays,
+            &durable,
+            &TranscriptSearchQuery {
+                query: "shared_dedup_token".into(),
+                project: Some(proj.clone()),
+                limit: Some(10),
+                ..Default::default()
+            },
+            Some(std::slice::from_ref(&proj)),
+            std::slice::from_ref(&proj),
+        );
+        assert_eq!(
+            dedup_hits.len(),
+            2,
+            "live overlays must deduplicate against saved API transcripts: {dedup_hits:?}"
+        );
+        assert!(
+            dedup_hits
+                .iter()
+                .all(|h| matches!(&h.scope.route.billing, Billing::Api(a) if a == "fast-api"))
+        );
+
+        // Both saved disk content and live overlay content remain searchable on the merged doc:
+        for (route, saved_q, live_q) in [
+            (
+                &claude_fast_route,
+                "claude_api_saved_marker",
+                "claude_live_overlay_only_marker",
+            ),
+            (
+                &codex_fast_route,
+                "codex_api_saved_marker",
+                "codex_live_overlay_only_marker",
+            ),
+        ] {
+            for q in [saved_q, live_q] {
+                let hits = search_with_durable(
+                    &sources,
+                    &overlays,
+                    &durable,
+                    &TranscriptSearchQuery {
+                        query: q.into(),
+                        scope: Some(Scope {
+                            project: proj.clone(),
+                            route: route.clone(),
+                        }),
+                        limit: Some(10),
+                        ..Default::default()
+                    },
+                    Some(std::slice::from_ref(&proj)),
+                    std::slice::from_ref(&proj),
+                );
+                assert_eq!(hits.len(), 1, "expected 1 merged hit for {q} on {route:?}");
+            }
+        }
+
+        // E. Configured `codeox.toml` alias mapping (`id = "gpt-5.4-raw"`, `alias = "cli-fast"`)
+        //    also resolves terminal-created Codex API sessions not yet in `durable`.
+        fs::write(
+            codex_home.join("codeox.toml"),
+            "[providers.vendor]\nname = \"Vendor\"\nbase_url = \"https://api.example.test/v1\"\nwire_api = \"responses\"\nenv_key = \"VENDOR_KEY\"\ndiscovery = false\n[[providers.vendor.models]]\nid = \"gpt-5.4-raw\"\nalias = \"cli-fast\"\n",
+        )
+        .unwrap();
+        let cli_hits = search_with_durable(
+            &sources,
+            &[],
+            &[],
+            &TranscriptSearchQuery {
+                query: "unbound_wrong_route_sentinel".into(),
+                scope: Some(Scope {
+                    project: proj.clone(),
+                    route: Route::codex_api("cli-fast".into()),
+                }),
+                limit: Some(10),
+                ..Default::default()
+            },
+            Some(std::slice::from_ref(&proj)),
+            std::slice::from_ref(&proj),
+        );
+        assert_eq!(cli_hits.len(), 1);
+        assert_eq!(cli_hits[0].thread_id, "codex-unbound-1");
+        assert_eq!(cli_hits[0].scope.route, Route::codex_api("cli-fast".into()));
     }
 }

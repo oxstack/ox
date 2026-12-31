@@ -69,7 +69,7 @@ impl Bindings {
         }
     }
 
-    pub(crate) fn aliases(
+    pub fn aliases(
         &self,
         relay_profile: &Path,
     ) -> io::Result<std::collections::HashMap<(PathBuf, String), String>> {

@@ -218,12 +218,19 @@ impl QuotaResumeStore {
         let existing_avail = self.available.get(&key).cloned();
         let (resets_at, window_label) =
             if let Some(ts) = override_resets_at.filter(|&t| t > now_unix) {
-                (
-                    ts,
-                    existing_avail
-                        .and_then(|v| v.window_label)
-                        .or_else(|| fallback_window.and_then(|(_, l)| l)),
-                )
+                let matching_label = existing_avail
+                    .as_ref()
+                    .filter(|v| v.resets_at == ts)
+                    .and_then(|v| v.window_label.clone())
+                    .or_else(|| {
+                        fallback_window
+                            .as_ref()
+                            .filter(|(ft, _)| *ft == ts)
+                            .and_then(|(_, l)| l.clone())
+                    })
+                    .or_else(|| existing_avail.and_then(|v| v.window_label))
+                    .or_else(|| fallback_window.and_then(|(_, l)| l));
+                (ts, matching_label)
             } else if let Some(avail) = existing_avail.filter(|v| v.resets_at > now_unix) {
                 (avail.resets_at, avail.window_label)
             } else if let Some((ts, label)) = fallback_window.filter(|(t, _)| *t > now_unix) {
@@ -309,14 +316,8 @@ impl QuotaResumeStore {
             .min()
     }
 
-    /// Transition all currently due armed entries into durable `pending_delivery` state
-    /// with stable `delivery_id`s BEFORE any wake prompt is dispatched.
-    pub(crate) fn prepare_due(
-        &mut self,
-        now_unix: i64,
-        now_instant: Instant,
-    ) -> io::Result<Vec<StoredQuotaResume>> {
-        let mut due_keys: Vec<(Scope, String)> = self
+    pub(crate) fn due_keys(&self, now_unix: i64, now_instant: Instant) -> Vec<(Scope, String)> {
+        let mut keys: Vec<(Scope, String)> = self
             .armed
             .iter()
             .filter(|(k, e)| {
@@ -328,15 +329,56 @@ impl QuotaResumeStore {
             })
             .map(|(k, _)| k.clone())
             .collect();
-        if due_keys.is_empty() {
-            return Ok(Vec::new());
-        }
-        due_keys.sort_by(|a, b| {
+        keys.sort_by(|a, b| {
             a.0.project
                 .cmp(&b.0.project)
                 .then_with(|| a.0.route.label().cmp(&b.0.route.label()))
                 .then_with(|| a.1.cmp(&b.1))
         });
+        keys
+    }
+
+    /// Defer a due armed entry to a later still-exhausted blocking window (`later_resets_at`),
+    /// clearing any `pending_delivery` and persisting to disk BEFORE mutating in-memory state.
+    pub(crate) fn reschedule_blocking(
+        &mut self,
+        scope: &Scope,
+        thread: &str,
+        later_resets_at: i64,
+        later_label: Option<String>,
+    ) -> io::Result<bool> {
+        let key = (scope.clone(), thread.to_owned());
+        let Some(existing) = self.armed.get(&key) else {
+            return Ok(false);
+        };
+        if existing.resets_at == later_resets_at && existing.pending_delivery.is_none() {
+            return Ok(false);
+        }
+        let mut candidate = self.armed.clone();
+        if let Some(entry) = candidate.get_mut(&key) {
+            entry.resets_at = later_resets_at;
+            if later_label.is_some() {
+                entry.window_label = later_label;
+            }
+            entry.pending_delivery = None;
+        }
+        self.write_armed_to_disk(&candidate)?;
+        self.armed = candidate;
+        self.retry_not_before.remove(&key);
+        Ok(true)
+    }
+
+    /// Transition all currently due armed entries into durable `pending_delivery` state
+    /// with stable `delivery_id`s BEFORE any wake prompt is dispatched.
+    pub(crate) fn prepare_due(
+        &mut self,
+        now_unix: i64,
+        now_instant: Instant,
+    ) -> io::Result<Vec<StoredQuotaResume>> {
+        let due_keys = self.due_keys(now_unix, now_instant);
+        if due_keys.is_empty() {
+            return Ok(Vec::new());
+        }
 
         let mut candidate = self.armed.clone();
         let mut dirty = false;
@@ -562,7 +604,7 @@ impl super::Engine {
     pub(super) fn blocking_subscription_window(
         &self,
         scope: &Scope,
-        store: &ox_desk_core::store::Store,
+        store: Option<&ox_desk_core::store::Store>,
         has_quota_error: bool,
         now_unix: i64,
     ) -> Option<(i64, Option<String>)> {
@@ -573,14 +615,26 @@ impl super::Engine {
         let mut candidates: Vec<(bool, bool, i64, Option<String>)> = Vec::new();
 
         // 1. Live scope `store.usage.limits`
-        for limits in store.usage.limits.values() {
-            let name = limits.limit_name.clone();
-            for win in limits.windows() {
-                if let Some(resets_at) = win.resets_at.filter(|&at| at > now_unix) {
-                    let exhausted = win.used_percent >= 100;
-                    let near_exhausted = win.used_percent >= 80;
-                    if exhausted || has_quota_error {
-                        candidates.push((exhausted, near_exhausted, resets_at, name.clone()));
+        if let Some(store) = store {
+            for (id, limits) in &store.usage.limits {
+                let base_name = limits.limit_name.as_deref().unwrap_or(id);
+                for win in limits.windows() {
+                    if let Some(resets_at) = win.resets_at.filter(|&at| at > now_unix) {
+                        let exhausted = win.used_percent >= 100;
+                        let near_exhausted = win.used_percent >= 80;
+                        if exhausted || has_quota_error {
+                            let label = match win.window_duration_mins {
+                                Some(m) if m > 0 && m % 1440 == 0 => {
+                                    Some(format!("{base_name} {}d", m / 1440))
+                                }
+                                Some(m) if m > 0 && m % 60 == 0 => {
+                                    Some(format!("{base_name} {}h", m / 60))
+                                }
+                                Some(m) if m > 0 => Some(format!("{base_name} {m}m")),
+                                _ => limits.limit_name.clone(),
+                            };
+                            candidates.push((exhausted, near_exhausted, resets_at, label));
+                        }
                     }
                 }
             }
@@ -610,11 +664,13 @@ impl super::Engine {
             }
         }
 
-        // Prefer explicitly exhausted (100% / rejected) windows first, then >=80% windows, then earliest reset.
+        // Prefer explicitly exhausted (100% / rejected) windows first, then >=80% windows.
+        // Every explicitly exhausted window blocks requests until it resets, so when multiple
+        // windows are exhausted (e.g. both 5-hour and weekly), wait for the latest reset.
         candidates.sort_by(|a, b| {
             b.0.cmp(&a.0)
                 .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| if a.0 { b.2.cmp(&a.2) } else { a.2.cmp(&b.2) })
         });
         candidates
             .into_iter()
@@ -623,15 +679,40 @@ impl super::Engine {
     }
 
     pub(super) fn tick_quota_resumes(&mut self) -> io::Result<()> {
+        self.tick_quota_resumes_at(super::now_unix(), Instant::now())
+    }
+
+    pub(super) fn tick_quota_resumes_at(
+        &mut self,
+        now: i64,
+        now_instant: Instant,
+    ) -> io::Result<()> {
         if self.draining.is_some() || self.update_reserved() {
             return Ok(());
         }
-        let now = super::now_unix();
-        let due = self.quota_resumes.prepare_due(now, Instant::now())?;
-        if due.is_empty() {
+        let due_keys = self.quota_resumes.due_keys(now, now_instant);
+        if due_keys.is_empty() {
             return Ok(());
         }
         self.read_subscription_usage_if_due(false);
+        for (scope, thread) in due_keys {
+            let live_store = self.running.get(&scope).map(|live| &live.store);
+            if let Some((later_reset, later_label)) =
+                self.blocking_subscription_window(&scope, live_store, false, now)
+                && self.quota_resumes.reschedule_blocking(
+                    &scope,
+                    &thread,
+                    later_reset,
+                    later_label,
+                )?
+            {
+                self.refresh_session_quota_mark(&scope, &thread)?;
+            }
+        }
+        let due = self.quota_resumes.prepare_due(now, now_instant)?;
+        if due.is_empty() {
+            return Ok(());
+        }
         for entry in due {
             let delivery_id = entry
                 .pending_delivery
@@ -668,7 +749,7 @@ impl super::Engine {
                     self.quota_resumes.defer_retry(
                         &entry.scope,
                         &entry.thread,
-                        Instant::now() + DELIVERY_RETRY_BACKOFF,
+                        now_instant + DELIVERY_RETRY_BACKOFF,
                     );
                 }
             }
@@ -1103,5 +1184,314 @@ mod tests {
             reasoning_output_tokens: 0,
         };
         assert_eq!(prompt_tokens_of(&agy_counts), 155_000);
+    }
+
+    #[test]
+    fn multi_window_exhaustion_arms_latest_weekly_reset_and_tick_defers_delivery_until_all_blocking_windows_clear()
+     {
+        use crate::{
+            engine::{Engine, Live, Tracker},
+            runtime::RuntimeConfig,
+        };
+        use ox_desk_core::{
+            host_protocol::{Cursor, ScopeState, Server, SessionView},
+            inbox::Inbox,
+            links::LinkEvent,
+            runtime::Runtime,
+            store::{Profile, Store},
+            usage::{LimitWindow, Limits, probe::Outcome, reported::ReportedWindow},
+        };
+        use std::collections::BTreeMap;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let state = root.join("state");
+        let desktop = root.join("desktop");
+        let proj = root.join("proj");
+        for dir in [&state, &desktop, &proj] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop,
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let (tx, _rx) = std::sync::mpsc::sync_channel(32);
+        let mut engine = Engine::open(config, &state, tx).unwrap();
+
+        // (a) When BOTH 5-hour (`resets_at = 2_000`) and Weekly (`resets_at = 50_000`) windows
+        //     are exhausted (`used_percent = 100`), `blocking_subscription_window` and arming
+        //     MUST pick the later Weekly reset (`50_000`)!
+        let codex_scope = Scope {
+            project: proj.clone(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let mut store = Store::remote_client(
+            Profile {
+                project: proj.clone(),
+                route: Route::CODEX_SUBSCRIPTION,
+                provider: "openai".into(),
+            },
+            |_action, _approval| Ok("sent".into()),
+        );
+        let session_view = SessionView {
+            id: "t-codex".into(),
+            title: "Codex Session".into(),
+            parent: None,
+            status: "idle".into(),
+            updated_at: 1_500,
+            capabilities: vec!["open".into()],
+            detail: json!({"last_result": {"completed_at": 1_500}}),
+        };
+        store.apply(LinkEvent::Host(Box::new(Server::Snapshot {
+            cursor: Cursor {
+                epoch: "e".into(),
+                seq: 1,
+            },
+            scopes: vec![ScopeState {
+                scope: codex_scope.clone(),
+                connection: "ready".into(),
+                capabilities: vec!["start".into()],
+                sessions: vec![session_view],
+                asks: vec![],
+                transcripts: Default::default(),
+                detail: json!({}),
+                synced: Default::default(),
+            }],
+        })));
+        let _ = store.drain(vec![], Instant::now());
+        store.usage.limits.insert(
+            "codex".into(),
+            Limits {
+                primary: Some(LimitWindow {
+                    used_percent: 100,
+                    resets_at: Some(2_000),
+                    window_duration_mins: Some(300),
+                }),
+                secondary: Some(LimitWindow {
+                    used_percent: 100,
+                    resets_at: Some(50_000),
+                    window_duration_mins: Some(10_080),
+                }),
+                limit_name: Some("Codex".into()),
+                limit_id: Some("codex".into()),
+                plan_type: None,
+            },
+        );
+
+        let win_both_exhausted =
+            engine.blocking_subscription_window(&codex_scope, Some(&store), true, 1_500);
+        assert_eq!(
+            win_both_exhausted,
+            Some((50_000, Some("Codex 7d".into()))),
+            "must select the latest exhausted blocking window (weekly) over 5h"
+        );
+
+        // If 5h is 100% exhausted (`2_000`) while Weekly is NOT exhausted (`85%`, `50_000`),
+        // 5h remains the sole exhausted blocker (`2_000`).
+        store
+            .usage
+            .limits
+            .get_mut("codex")
+            .unwrap()
+            .secondary
+            .as_mut()
+            .unwrap()
+            .used_percent = 85;
+        assert_eq!(
+            engine.blocking_subscription_window(&codex_scope, Some(&store), true, 1_500),
+            Some((2_000, Some("Codex 5h".into()))),
+        );
+
+        // Restore Weekly to 100% exhausted and insert live scope into `engine.running`.
+        store
+            .usage
+            .limits
+            .get_mut("codex")
+            .unwrap()
+            .secondary
+            .as_mut()
+            .unwrap()
+            .used_percent = 100;
+        engine.running.insert(
+            codex_scope.clone(),
+            Live {
+                state: store.host_snapshot(&codex_scope),
+                store,
+                launching: None,
+                fork_origin: None,
+                confirming: None,
+                opening: None,
+                awaiting_input: Default::default(),
+                terminal: None,
+                schema_started: true,
+                recovered: vec![],
+                inbox: Inbox::new(|| {}),
+                generation: 1,
+                tokens: HashMap::new(),
+                tracker: Tracker::new(),
+                held_handoff: None,
+            },
+        );
+
+        let armed_codex = engine
+            .quota_resumes
+            .arm(
+                codex_scope.clone(),
+                "t-codex".into(),
+                None,
+                win_both_exhausted,
+                1_500,
+            )
+            .unwrap();
+        assert_eq!(armed_codex.resets_at, 50_000);
+        assert_eq!(armed_codex.window_label.as_deref(), Some("Codex 7d"));
+
+        // (b) Now verify `tick_quota_resumes_at` re-evaluates blocking windows before dispatch!
+        //     Suppose an Antigravity session was armed earlier for the short-term 5h reset (`2_000`),
+        //     and at `t = 2_005` the host's `subscription_limits` reports the Weekly window
+        //     (`resets_at = 60_000`) is STILL exhausted (`used_percent = 100`).
+        let agy_scope = Scope {
+            project: proj.clone(),
+            route: Runtime::Antigravity.route(None),
+        };
+        let mut agy_store = Store::remote_client(
+            Profile {
+                project: proj.clone(),
+                route: Runtime::Antigravity.route(None),
+                provider: "antigravity".into(),
+            },
+            |_action, _approval| Ok("sent".into()),
+        );
+        agy_store.apply(LinkEvent::Host(Box::new(Server::Snapshot {
+            cursor: Cursor {
+                epoch: "e".into(),
+                seq: 1,
+            },
+            scopes: vec![ScopeState {
+                scope: agy_scope.clone(),
+                connection: "ready".into(),
+                capabilities: vec!["start".into()],
+                sessions: vec![SessionView {
+                    id: "t-agy".into(),
+                    title: "Antigravity Session".into(),
+                    parent: None,
+                    status: "idle".into(),
+                    updated_at: 1_500,
+                    capabilities: vec!["open".into()],
+                    detail: json!({"last_result": {"completed_at": 1_500}}),
+                }],
+                asks: vec![],
+                transcripts: Default::default(),
+                detail: json!({}),
+                synced: Default::default(),
+            }],
+        })));
+        let _ = agy_store.drain(vec![], Instant::now());
+        engine.running.insert(
+            agy_scope.clone(),
+            Live {
+                state: agy_store.host_snapshot(&agy_scope),
+                store: agy_store,
+                launching: None,
+                fork_origin: None,
+                confirming: None,
+                opening: None,
+                awaiting_input: Default::default(),
+                terminal: None,
+                schema_started: true,
+                recovered: vec![],
+                inbox: Inbox::new(|| {}),
+                generation: 1,
+                tokens: HashMap::new(),
+                tracker: Tracker::new(),
+                held_handoff: None,
+            },
+        );
+
+        engine
+            .quota_resumes
+            .arm(
+                agy_scope.clone(),
+                "t-agy".into(),
+                Some(2_000),
+                Some((2_000, Some("5h".into()))),
+                1_500,
+            )
+            .unwrap();
+
+        let mut agy_buckets = BTreeMap::new();
+        agy_buckets.insert(
+            "general".into(),
+            vec![
+                ReportedWindow {
+                    label: "5h".into(),
+                    used_percent: Some(100),
+                    status: None,
+                    resets_at: Some(2_000),
+                    observed_at: 1_900,
+                    window_mins: Some(300),
+                    scope: None,
+                },
+                ReportedWindow {
+                    label: "Weekly".into(),
+                    used_percent: Some(100),
+                    status: None,
+                    resets_at: Some(60_000),
+                    observed_at: 1_900,
+                    window_mins: Some(10_080),
+                    scope: None,
+                },
+            ],
+        );
+        engine
+            .subscription_limits
+            .apply(Outcome::Antigravity(Ok(agy_buckets)));
+
+        // Tick at `t = 2_005` (after 5h reset `2_000`, while Weekly `60_000` is still 100% exhausted):
+        // Delivery MUST NOT fire; entry MUST reschedule to `60_000` ("Weekly") in memory and on disk!
+        engine.tick_quota_resumes_at(2_005, Instant::now()).unwrap();
+        assert!(
+            engine.ledger.data.worker_notices.pending.is_empty(),
+            "must NOT dispatch continuation while weekly window is still exhausted"
+        );
+        let deferred_view = engine
+            .quota_resumes
+            .view_for(&agy_scope, "t-agy")
+            .expect("entry must remain armed");
+        assert!(deferred_view.is_armed());
+        assert_eq!(deferred_view.resets_at, 60_000);
+        assert_eq!(deferred_view.window_label.as_deref(), Some("Weekly"));
+
+        let reloaded = QuotaResumeStore::open(&state);
+        let disk_view = reloaded
+            .view_for(&agy_scope, "t-agy")
+            .expect("deferred entry persisted on disk");
+        assert_eq!(disk_view.resets_at, 60_000);
+        assert_eq!(disk_view.window_label.as_deref(), Some("Weekly"));
+
+        // Tick at `t = 60_005` (after Weekly reset `60_000` has cleared!):
+        // Now `t-agy` dispatches its continuation and completes delivery!
+        engine
+            .tick_quota_resumes_at(60_005, Instant::now())
+            .unwrap();
+        assert!(
+            engine.quota_resumes.view_for(&agy_scope, "t-agy").is_none(),
+            "entry must complete and clear once all blocking windows have reset"
+        );
+        assert!(
+            engine
+                .ledger
+                .data
+                .worker_notices
+                .pending
+                .iter()
+                .any(|n| n.scope == agy_scope && n.session == "t-agy"),
+            "continuation notice must be committed once weekly window resets"
+        );
     }
 }
