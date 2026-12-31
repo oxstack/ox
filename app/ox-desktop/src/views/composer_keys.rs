@@ -189,7 +189,8 @@ fn prompts(store: &Store, thread: &str) -> Vec<String> {
         let Some(Row::Message(key)) = transcript.row(index) else {
             continue;
         };
-        let Some(Item::UserMessage { content }) = transcript.entry(key).map(|entry| &entry.item)
+        let Some(Item::UserMessage { content, source }) =
+            transcript.entry(key).map(|entry| &entry.item)
         else {
             continue;
         };
@@ -198,7 +199,7 @@ fn prompts(store: &Store, thread: &str) -> Vec<String> {
             .filter_map(|part| part.text.as_deref())
             .collect::<Vec<_>>()
             .join("\n");
-        if ox_desk_core::session_message::received(&text).is_some() {
+        if ox_desk_core::session_message::relay(*source, &text).is_some() {
             continue;
         }
         let text = ox_desk_core::handoff::fold(store.origin(thread), transcript, key, &text)

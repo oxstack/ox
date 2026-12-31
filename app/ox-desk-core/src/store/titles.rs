@@ -3,8 +3,12 @@ use crate::{
     changed::Changed,
     links::LinkEvent,
     runtime::Billing,
+    session_message::{self, Source},
     titles::{self, Index, Key, Launcher, Title},
-    transcript::{Row, item::Item},
+    transcript::{
+        Row, Transcript,
+        item::{Item, joined_text},
+    },
 };
 use std::{
     collections::HashMap,
@@ -79,27 +83,16 @@ impl Store {
             && row.model_provider == self.profile.provider)
             .then_some(row)
     }
-    fn first_text(&self, id: &str) -> Option<&str> {
+    fn first_text(&self, id: &str) -> Option<String> {
         let row = self.catalog.get(id)?;
-        if let Some(t) = self.transcripts.get(id)
-            && !t.has_older()
-        {
-            for ix in 0..t.len() {
-                if let Some(Row::Message(key)) = t.row(ix)
-                    && let Some(entry) = t.entry(key)
-                    && let Item::UserMessage { content } = &entry.item
-                    && let Some(text) = content
-                        .iter()
-                        .find_map(|part| part.text.as_deref().filter(|s| !s.trim().is_empty()))
-                {
-                    return Some(text);
-                }
-            }
-        }
-        self.catalog
+        let preview = self
+            .catalog
             .has_first_preview(id)
             .then_some(row.preview.trim())
-            .filter(|s| !s.is_empty() && *s != "Untitled thread" && *s != "Untitled Claude session")
+            .filter(|s| {
+                !s.is_empty() && *s != "Untitled thread" && *s != "Untitled Claude session"
+            });
+        title_prompt(self.transcripts.get(id).filter(|t| !t.has_older()), preview)
     }
     pub fn can_generate_title(&self, id: &str) -> bool {
         if let Some(remote) = self.remote() {
@@ -225,5 +218,72 @@ impl Store {
             self.changed.mark(Changed::NOTICE);
         }
         self.changed.catalog_row(&id);
+    }
+}
+
+fn title_prompt(transcript: Option<&Transcript>, mut preview: Option<&str>) -> Option<String> {
+    if let Some(t) = transcript {
+        for ix in 0..t.len() {
+            if let Some(Row::Message(key)) = t.row(ix)
+                && let Some(entry) = t.entry(key)
+                && let Item::UserMessage { content, source } = &entry.item
+            {
+                let text = joined_text(content);
+                if *source != Some(Source::Routine)
+                    && session_message::relay(*source, &text).is_some()
+                {
+                    // The catalog may contain a truncated copy of this arrival.
+                    preview = None;
+                    continue;
+                }
+                if !text.trim().is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+    }
+    preview
+        .filter(|text| session_message::relay(None, text).is_none())
+        .map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transcript::item::Content;
+
+    #[test]
+    fn titles_skip_arrivals_and_use_the_first_person_or_routine_instruction() {
+        let notice = "OX worker #7: failed (update 3).";
+        assert_eq!(title_prompt(None, Some(notice)), None);
+        for source in [Source::Person, Source::Routine] {
+            let mut t = Transcript::default();
+            let append = |t: &mut Transcript, source, parts: &[&str]| {
+                let id = t.len().to_string();
+                let content = parts
+                    .iter()
+                    .map(|text| Content {
+                        text: Some((*text).into()),
+                        path: None,
+                    })
+                    .collect();
+                t.observe_item(
+                    id.clone(),
+                    id,
+                    Item::UserMessage { source, content },
+                    true,
+                    None,
+                );
+            };
+            append(&mut t, Some(Source::Worker), &["worker update"]);
+            append(&mut t, Some(Source::Peer), &["peer update"]);
+            append(&mut t, None, &[notice]);
+            assert_eq!(title_prompt(Some(&t), Some("worker update")), None);
+            append(&mut t, Some(source), &["Review", "the patch"]);
+            assert_eq!(
+                title_prompt(Some(&t), None).as_deref(),
+                Some("Review\nthe patch")
+            );
+        }
     }
 }

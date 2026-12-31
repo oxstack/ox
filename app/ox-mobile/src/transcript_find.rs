@@ -82,10 +82,16 @@ fn match_item(
     needle: &str,
 ) -> Option<(Cow<'static, str>, String)> {
     match &entry.item {
-        Item::UserMessage { content } => {
+        Item::UserMessage { content, source } => {
             let mut parts = content.iter().filter_map(|part| part.text.as_deref());
-            if let Some(message) = parts.clone().next().and_then(session_message::received) {
-                Some((message.from_label().into(), preview(&message.text, needle)?))
+            if let Some(message) = parts
+                .clone()
+                .next()
+                .and_then(|text| session_message::relay(*source, text))
+            {
+                let label = message.from_label();
+                let result = preview(&message.text, needle).or_else(|| preview(&label, needle))?;
+                Some((label.into(), result))
             } else {
                 Some(("You".into(), parts.find_map(|part| preview(part, needle))?))
             }

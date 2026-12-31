@@ -15730,12 +15730,10 @@ impl Mobile {
                             .overflow_y_scroll()
                             .gap(px(4.))
                             .children(messages.into_iter().enumerate().map(|(index, message)| {
-                                conversation_rows::prompt_card(
+                                conversation_rows::relay_card(
                                     palette,
                                     &format!("sent-{index}"),
-                                    message.to_label(),
-                                    message.text,
-                                    None,
+                                    message.sent(),
                                     None,
                                     cx,
                                 )
@@ -17200,13 +17198,12 @@ impl Mobile {
             index + 1 == transcript.len() && transcript.active_turn() == Some(key.turn.as_str());
         let Item::FileChange { status, changes } = &entry.item else {
             return match &entry.item {
-                Item::UserMessage { content } => {
+                Item::UserMessage { content, source } => {
                     let text = conversation_view::prompt_text(content);
                     let id = format!("{}-{}", key.turn, key.item);
-                    let (label, text, footer) = if let Some(message) =
-                        ox_desk_core::session_message::received(&text)
-                    {
-                        (message.from_label(), message.text, None)
+                    let relay = ox_desk_core::session_message::relay(*source, &text);
+                    let (label, text, footer) = if let Some(message) = &relay {
+                        (message.from_label(), message.text.clone(), None)
                     } else {
                         let carried = self.owner().and_then(|owner| {
                             ox_desk_core::handoff::fold(
@@ -17241,15 +17238,19 @@ impl Mobile {
                     );
                     div()
                         .py(px(6.))
-                        .child(conversation_rows::prompt_card(
-                            palette,
-                            &id,
-                            label,
-                            text,
-                            Some(actions.into_any_element()),
-                            footer,
-                            cx,
-                        ))
+                        .child(if let Some(message) = relay {
+                            conversation_rows::relay_card(palette, &id, message, Some(actions), cx)
+                        } else {
+                            conversation_rows::prompt_card(
+                                palette,
+                                &id,
+                                label,
+                                text,
+                                Some(actions.into_any_element()),
+                                footer,
+                                cx,
+                            )
+                        })
                         .into_any_element()
                 }
                 Item::AgentMessage { text, is_update } => {

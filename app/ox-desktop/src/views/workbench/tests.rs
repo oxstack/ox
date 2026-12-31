@@ -764,7 +764,7 @@ fn stock_session() {
     let t = store.transcript(&id).unwrap();
     assert_eq!(answers(t), 1);
     assert!((0..t.len()).any(|ix|matches!(t.row(ix),Some(Row::Message(k))
-        if matches!(&t.entry(k).unwrap().item,Item::UserMessage{content} if content.iter().any(|c|c.text.as_ref()==Some(&prompt))))));
+        if matches!(&t.entry(k).unwrap().item,Item::UserMessage{content,..} if content.iter().any(|c|c.text.as_ref()==Some(&prompt))))));
     if mode == "legacy" {
         assert!(
             store

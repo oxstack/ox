@@ -57,3 +57,8 @@ impl Cartridge {
         }
     }
 }
+
+/// Two hollow terminals joined by a stepped signal trace.
+pub const RELAY_PIXELS: [u8; 7] = [
+    0b1110000, 0b1011100, 0b1110100, 0b0011100, 0b0010111, 0b0011101, 0b0000111,
+];

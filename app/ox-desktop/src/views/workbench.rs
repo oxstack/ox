@@ -3120,9 +3120,9 @@ impl Workbench {
                                     ox_desk_core::session_message::recorded(messages)
                                         .into_iter()
                                         .map(|message| {
-                                            col()
-                                                .child(crate::small(p, message.to_label()))
-                                                .child(div().child(message.text))
+                                            let message = message.sent();
+                                            super::transcript::relay_card(p, &message, div())
+                                                .child(div().w_full().min_w_0().child(message.text))
                                         }),
                                 ),
                         )

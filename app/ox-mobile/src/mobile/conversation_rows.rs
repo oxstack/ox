@@ -19,8 +19,7 @@ use ox_desk_core::transcript::{ItemKey, item::Item};
 /// How far above the end the reader is before the jump control appears.
 const AWAY_FROM_END: f32 = 120.;
 
-/// A card for a message someone sent: a person's own prompt, or one that
-/// arrived from another session. Keep the full action strip in normal flow
+/// The person's own prompt. Keep the full action strip in normal flow
 /// below the text so wrapped controls never overlap the eyebrow or border.
 pub(crate) fn prompt_card(
     p: Palette,
@@ -59,6 +58,54 @@ pub(crate) fn prompt_card(
                 .children(footer)
                 .children(actions),
         )
+}
+
+pub(crate) fn relay_card(
+    p: Palette,
+    id: &str,
+    message: ox_desk_core::session_message::Relay,
+    actions: Option<gpui::Div>,
+    cx: &App,
+) -> gpui::Div {
+    use ox_desk_core::{cartridge::RELAY_PIXELS, session_message::Signal};
+    let tone = match message.signal {
+        Signal::Message => Tone::Muted,
+        Signal::Success => Tone::Success,
+        Signal::Attention => Tone::Warning,
+        Signal::Failure => Tone::Error,
+    };
+    let ink = tone.color(p);
+    let header = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.))
+        .child(arcade::pixel_icon(RELAY_PIXELS, ink))
+        .child(arcade::eyebrow(p, tone, "A2A", cx))
+        .child(arcade::status_pill(p, tone, message.status, cx));
+    arcade::card(p)
+        .min_w_0()
+        .gap(px(6.))
+        .border_l(px(3.))
+        .border_color(rgb(arcade::mix(p.line, ink, 32)))
+        .bg(rgb(arcade::mix(p.panel, ink, 4)))
+        .child(header)
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_sm()
+                .text_color(rgb(p.muted))
+                .child(selectable(format!("relay-source-{id}"), message.sender)),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_color(rgb(p.fg))
+                .child(selectable(format!("prompt-text-{id}"), message.text)),
+        )
+        .children(actions)
 }
 
 pub(crate) fn message_actions(quote: Button, side: Option<Button>, copy: Button) -> gpui::Div {

@@ -245,6 +245,10 @@ impl Worker {
                         "Oxa is still accepting the previous message.",
                     ));
                 }
+                let source = context
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix("<ox-context>\n"))
+                    .and_then(ox_desk_core::session_message::Source::context);
                 let prompt =
                     context.map_or_else(|| text.clone(), |context| format!("{text}\n\n{context}"));
                 session.send(json!({
@@ -252,6 +256,7 @@ impl Worker {
                     "streamingBehavior": "steer",
                 }))?;
                 session.prompt = Some(Prompt {
+                    source,
                     key: key.into(),
                     new,
                     text,
@@ -523,6 +528,7 @@ struct Saved {
 }
 
 struct Prompt {
+    source: Option<ox_desk_core::session_message::Source>,
     key: String,
     new: bool,
     text: String,
@@ -710,7 +716,7 @@ impl Session {
                 self.saved.updated_at = super::now_unix();
                 self.timeline
                     .items
-                    .push(user_item(&turn, &turn, &prompt.text));
+                    .push(user_item(&turn, &turn, &prompt.text, prompt.source));
                 self.publish(deliver);
                 complete(
                     deliver,
@@ -725,6 +731,7 @@ impl Session {
                     turn,
                     &Uuid::new_v4().to_string(),
                     &prompt.text,
+                    prompt.source,
                 ));
                 self.publish(deliver);
                 complete(deliver, prompt.key, Ok(None));
@@ -923,8 +930,14 @@ fn item(turn: &str, id: &str, role: &str, text: String, detail: Value) -> Timeli
     }
 }
 
-fn user_item(turn: &str, id: &str, text: &str) -> TimelineItem {
+fn user_item(
+    turn: &str,
+    id: &str,
+    text: &str,
+    source: Option<ox_desk_core::session_message::Source>,
+) -> TimelineItem {
     let detail = Item::UserMessage {
+        source,
         content: vec![Content {
             text: Some(text.into()),
             path: None,
@@ -988,19 +1001,24 @@ fn history_items(messages: &Value) -> Vec<TimelineItem> {
                 turn = id;
                 let text = content.as_str().unwrap_or_default();
                 // The literal prompt carries OX's context before Oxa's own runtime note.
-                let text = text
+                let (text, source) = text
                     .rsplit_once("\n\n<ox-context>\n")
                     .and_then(|(text, tail)| {
                         tail.split_once("\n</ox-context>")
-                            .map(|(_, after)| (text, after))
+                            .map(|(context, after)| (text, context, after))
                     })
-                    .filter(|(_, after)| {
+                    .filter(|(_, _, after)| {
                         after.is_empty()
                             || after.starts_with("\n\n<env>\n")
                             || after.starts_with("\n\n[local time ")
                     })
-                    .map_or(text, |(text, _)| text);
-                items.push(user_item(turn, id, text));
+                    .map_or((text, None), |(text, context, _)| {
+                        (
+                            text,
+                            ox_desk_core::session_message::Source::context(context),
+                        )
+                    });
+                items.push(user_item(turn, id, text, source));
             }
             Some("assistant") => {
                 let text = content_text(content);

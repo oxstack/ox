@@ -10,6 +10,9 @@ fn field<T: DeserializeOwned>(input: &Value, key: &str) -> Option<T> {
 fn decode_item(input: &Value) -> Option<Item> {
     Some(match input.get("type")?.as_str()? {
         "userMessage" => Item::UserMessage {
+            source: input["additionalContext"][crate::surface::CODEX_CONTEXT_KEY]["value"]
+                .as_str()
+                .and_then(crate::session_message::Source::context),
             content: field(input, "content")?,
         },
         "agentMessage" => Item::AgentMessage {

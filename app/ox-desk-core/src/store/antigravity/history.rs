@@ -375,7 +375,7 @@ fn project_steps(steps: &[RawStep]) -> Vec<(ItemKey, Item, Option<String>)> {
                 let turn = format!("step:{}", step.step_index);
                 current_turn = Some(turn.clone());
                 let raw = step.content.as_deref().unwrap_or_default();
-                let text = clean_user_input(raw);
+                let (source, text) = clean_user_input(raw);
                 if !text.is_empty() {
                     out.push((
                         ItemKey {
@@ -383,6 +383,7 @@ fn project_steps(steps: &[RawStep]) -> Vec<(ItemKey, Item, Option<String>)> {
                             item: format!("user:{}", step.step_index),
                         },
                         Item::UserMessage {
+                            source,
                             content: vec![Content {
                                 text: Some(text),
                                 path: None,
@@ -651,7 +652,7 @@ fn build_file_changes(name: &str, path: &str, args: &BTreeMap<String, Value>) ->
 /// Extract the operator's text from Antigravity's `USER_INPUT` envelope,
 /// stripping `<USER_REQUEST>`, trailing metadata blocks, and OX's
 /// `ox://turn-context` header.
-pub(super) fn clean_user_input(raw: &str) -> String {
+pub(super) fn clean_user_input(raw: &str) -> (Option<super::Source>, String) {
     let body = if let Some(after) = raw.strip_prefix("<USER_REQUEST>\n") {
         after
             .split_once("\n</USER_REQUEST>")
@@ -663,7 +664,10 @@ pub(super) fn clean_user_input(raw: &str) -> String {
     } else {
         raw
     };
-    strip_turn_context(body).trim().to_owned()
+    let source = body
+        .strip_prefix("Content of ox://turn-context:\n")
+        .and_then(super::Source::context);
+    (source, strip_turn_context(body).trim().to_owned())
 }
 
 fn strip_turn_context(body: &str) -> &str {
@@ -726,10 +730,16 @@ mod tests {
     #[test]
     fn clean_user_input_strips_envelope_and_ox_turn_context() {
         let raw = "<USER_REQUEST>\nContent of ox://turn-context:\nThis message was sent from the OX phone app. This session uses Antigravity on the Google account. For OX settings, run the installed CLI's `ox help settings`.\n\nUse list_ox_hosts to discover paired worker hosts and their capabilities when choosing where to run a worker.\n\nUse recall_ox_memory when saved context could guide the task.\n\nUse list_ox_routines to find routines for this project.\n\nOX memory (pinned):\n- [policy/global] Keep responses short.\nFix the pagination speed\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-08T15:00:05+01:00.\n</ADDITIONAL_METADATA>";
-        assert_eq!(clean_user_input(raw), "Fix the pagination speed");
+        assert_eq!(
+            clean_user_input(raw),
+            (
+                Some(crate::session_message::Source::Person),
+                "Fix the pagination speed".into()
+            )
+        );
 
         let plain = "<USER_REQUEST>\nPlain question\n</USER_REQUEST>";
-        assert_eq!(clean_user_input(plain), "Plain question");
+        assert_eq!(clean_user_input(plain), (None, "Plain question".into()));
     }
 
     #[test]
@@ -803,7 +813,7 @@ mod tests {
                 && let Some(entry) = t.entry(key)
             {
                 match &entry.item {
-                    Item::UserMessage { content } => {
+                    Item::UserMessage { content, .. } => {
                         users.push(content[0].text.clone().unwrap());
                     }
                     Item::AgentMessage { text, .. } => answers.push(text.clone()),

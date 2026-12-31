@@ -13,6 +13,7 @@ pub(super) struct EventState {
     pub(super) pending: HashMap<String, HashMap<String, String>>,
     alive: Arc<()>,
     awaiting_echo: Vec<(String, String, Vec<crate::mentions::ImageInput>)>,
+    pub(super) sources: HashMap<String, crate::session_message::Source>,
     needs_sign_in: bool,
 }
 impl EventState {
@@ -602,6 +603,11 @@ impl Store {
                         .events
                         .awaiting_echo
                         .retain(|(uuid, _, _)| uuid != &id);
+                    if let Item::UserMessage { source, .. } = &mut item
+                        && let Some(sent) = process.events.sources.remove(&id)
+                    {
+                        *source = Some(sent);
+                    }
                     let notice = process.worker_notice.take_if(|(uuid, _)| uuid == &id);
                     let attachment = process.memory_attachment.take_if(|(uuid, _)| uuid == &id);
                     if let Some((_, notice)) = notice {
@@ -1135,6 +1141,10 @@ impl Store {
                     {
                         process.memory_brief_pending = true;
                     }
+                    process
+                        .events
+                        .sources
+                        .retain(|id, _| !cancelled.contains(id.as_str()));
                     let pending = &mut process.events.awaiting_echo;
                     let (mut cancelled, survivors): (Vec<_>, _) = std::mem::take(pending)
                         .into_iter()
@@ -2398,7 +2408,7 @@ mod tests {
             event,
             wire::Event::Item {
                 id,
-                item: Item::UserMessage { content },
+                item: Item::UserMessage { content, .. },
                 ..
             } if id == "msg-img-1" && content.len() == 1 && content[0].text.is_none()
         ));

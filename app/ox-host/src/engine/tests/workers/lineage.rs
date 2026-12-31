@@ -289,6 +289,7 @@ fn capture_finals_records_actual_model_for_codex_and_opencode_workers() {
     };
     let codex_row = view(&codex_scope, "cx-worker", "running", "read_only");
     let user_item = ox_desk_core::transcript::item::Item::UserMessage {
+        source: None,
         content: vec![ox_desk_core::transcript::item::Content {
             text: Some("Run check".into()),
             path: None,

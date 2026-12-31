@@ -5092,6 +5092,7 @@ mod local_command_tests {
                         text: text.into(),
                         revision: 1,
                         detail: serde_json::to_value(Item::UserMessage {
+                            source: None,
                             content: vec![
                                 crate::transcript::item::Content {
                                     text: Some(text.into()),
@@ -5147,6 +5148,7 @@ mod local_command_tests {
                         text: "do not lose me".into(),
                         revision: 1,
                         detail: serde_json::to_value(Item::UserMessage {
+                            source: None,
                             content: vec![
                                 crate::transcript::item::Content {
                                     text: Some("do not lose me".into()),
@@ -5286,6 +5288,7 @@ mod local_command_tests {
                     text: text.into(),
                     revision: 1,
                     detail: serde_json::to_value(Item::UserMessage {
+                        source: None,
                         content: vec![crate::transcript::item::Content {
                             text: Some(text.into()),
                             path: None,

@@ -948,6 +948,12 @@ impl Store {
             Some(SentInput::Draft(_, images)) => images.as_slice(),
             _ => &[],
         };
+        let stamp = submit
+            .context
+            .as_deref()
+            .and_then(crate::session_message::Source::context)
+            .filter(|_| !text.is_empty())
+            .map(|source| (text.clone(), source));
         let input = match crate::mentions::turn_input(text, images) {
             Ok(input) => input,
             Err(error) => {
@@ -969,7 +975,14 @@ impl Store {
                 context: submit.context.clone(),
             },
         };
-        self.request(call, Pending::Compose(Operation::Send(submit)))
+        let thread = id.to_owned();
+        self.request(call, Pending::Compose(Operation::Send(submit)))?;
+        if let Some(stamp) = stamp
+            && let Some(t) = self.transcripts.get_mut(&thread)
+        {
+            t.pending_sources.push_back(stamp);
+        }
+        Ok(())
     }
     pub fn stop(&mut self, id: &str) -> io::Result<()> {
         if self.remote().is_some() {
@@ -1252,6 +1265,20 @@ impl Store {
     }
 
     pub(super) fn compose_failed(&mut self, op: Operation, reason: String) {
+        if let Operation::Send(s) = &op
+            && let Some(id) = s.owner.as_deref()
+            && let Some(t) = self.transcripts.get_mut(id)
+            && let Some(text) = self
+                .drafts
+                .get(&s.owner)
+                .and_then(|d| d.sent.as_ref())
+                .and_then(SentInput::text)
+            && t.pending_sources
+                .back()
+                .is_some_and(|(sent, _)| sent == text)
+        {
+            t.pending_sources.pop_back();
+        }
         if let Operation::New(s) = &op
             && !s.routine
             && s.selection == self.selection

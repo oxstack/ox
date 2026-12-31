@@ -8532,7 +8532,7 @@ fn recent_transcript_overlay_text(t: &ox_desk_core::transcript::Transcript) -> S
     let count = t.len();
     let start = count.saturating_sub(25);
     let push_item = |item: &Item, buf: &mut String| match item {
-        Item::UserMessage { content } => {
+        Item::UserMessage { content, .. } => {
             for c in content {
                 if buf.len() >= MAX_LIVE_OVERLAY_DOC_BYTES {
                     break;
@@ -15456,6 +15456,7 @@ mod tests {
                             revision: 0,
                             detail: if *role == "user" {
                                 json!(Item::UserMessage {
+                                    source: None,
                                     content: vec![Content {
                                         text: Some((*text).into()),
                                         path: None,

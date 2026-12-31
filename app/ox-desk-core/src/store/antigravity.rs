@@ -3,6 +3,7 @@ mod history;
 mod wire;
 
 use super::{Connection, Profile, Store, ThreadRow, catalog::now_secs};
+use crate::session_message::Source;
 use crate::{
     asks::{Ask, Decision},
     changed::Changed,
@@ -272,6 +273,8 @@ struct Stream {
     chunk: Option<(Chunk, String)>,
     user: String,
     user_images: usize,
+    user_source: Option<Source>,
+    next_source: Option<Source>,
     pending_user: Option<(String, String)>,
     tools: HashMap<String, ToolUpdate>,
 }
@@ -955,6 +958,7 @@ impl Store {
         } else {
             None
         };
+        let source = context.as_deref().and_then(Source::context);
         if session.embedded_context
             && let Some(context) = context
         {
@@ -971,7 +975,7 @@ impl Store {
             return Err(io::Error::other(IMAGE_UNSUPPORTED));
         }
         input.append_to(&mut prompt)?;
-        let item = user_item(input.text.clone(), input.images.len());
+        let item = user_item(input.text.clone(), input.images.len(), source);
         let params = json!({"sessionId": native_id(&id), "prompt":prompt});
         // An overlapping session/prompt steers the live ACP turn. Its reply and the
         // original reply may arrive in either order, with updates between them.
@@ -1782,11 +1786,11 @@ impl Store {
                 let owner = session.owner.clone();
                 let local_history = session.local_history;
                 let pending_user = session.stream.take_pending_user();
-                if let Some((turn, item, text, images)) = pending_user
+                if let Some((turn, item, input)) = pending_user
                     && let Some(owner) = owner
                     && let Some(t) = self.transcripts.get_mut(&owner)
                 {
-                    t.observe_item(turn, item, user_item(text, images), true, None);
+                    t.observe_item(turn, item, input, true, None);
                 }
                 match local_history {
                     LocalHistory::Pending => return Ok(()),
@@ -2405,7 +2409,7 @@ impl Store {
     }
 }
 
-fn user_item(text: String, images: usize) -> Item {
+fn user_item(text: String, images: usize, source: Option<Source>) -> Item {
     let mut content = Vec::with_capacity(images + 1);
     if !text.is_empty() {
         content.push(Content {
@@ -2420,7 +2424,7 @@ fn user_item(text: String, images: usize) -> Item {
             path: None,
         },
     );
-    Item::UserMessage { content }
+    Item::UserMessage { content, source }
 }
 
 fn cancelled() -> Value {
@@ -2428,16 +2432,18 @@ fn cancelled() -> Value {
 }
 
 impl Stream {
-    fn take_pending_user(&mut self) -> Option<(String, String, String, usize)> {
+    fn take_pending_user(&mut self) -> Option<(String, String, Item)> {
         let (turn, item) = self.pending_user.take()?;
         let text = std::mem::take(&mut self.user);
         let images = std::mem::take(&mut self.user_images);
-        Some((turn, item, text, images))
+        let source = self.user_source.take();
+        Some((turn, item, user_item(text, images, source)))
     }
 
     fn flush_user(&mut self, t: &mut Transcript) {
-        if let Some((turn, item, text, images)) = self.take_pending_user() {
-            t.observe_item(turn, item, user_item(text, images), true, None);
+        self.next_source = None;
+        if let Some((turn, item, input)) = self.take_pending_user() {
+            t.observe_item(turn, item, input, true, None);
         }
     }
 
@@ -2450,13 +2456,20 @@ impl Stream {
     ) {
         use wire::Update;
         match update {
+            Update::Sender(source) if replay => {
+                self.flush_user(t);
+                self.chunk = None;
+                self.next_source = Some(source);
+            }
             Update::UserContent { message_id, text } if replay => {
                 if !matches!(&self.chunk, Some((Chunk::User, id)) if message_id.as_ref().is_none_or(|message| id.strip_prefix("User:") == Some(message.as_str())))
                 {
+                    let source = self.next_source.take();
                     self.flush_user(t);
                     self.turn += 1;
                     self.user.clear();
                     self.user_images = 0;
+                    self.user_source = source;
                     self.tools.clear();
                 }
                 let (turn, item) = self.chunk(Chunk::User, message_id);
@@ -2472,7 +2485,7 @@ impl Stream {
                     t.observe_item(
                         turn,
                         item,
-                        user_item(self.user.clone(), self.user_images),
+                        user_item(self.user.clone(), self.user_images, self.user_source),
                         true,
                         None,
                     );
@@ -2913,6 +2926,62 @@ mod image_tests {
             super::super::opencode::PROVIDER
         );
         assert_eq!(oc.command_caps(None).model, "openrouter/fast");
+    }
+
+    #[test]
+    fn replay_discards_an_unpaired_sender_before_an_agent_reply() {
+        let mut stream = Stream::default();
+        let mut transcript = Transcript::default();
+        for update in [
+            wire::Update::Sender(Source::Worker),
+            wire::Update::AgentText {
+                message_id: None,
+                text: "reply".into(),
+            },
+            wire::Update::UserContent {
+                message_id: None,
+                text: Some("later".into()),
+            },
+        ] {
+            stream.observe(&mut transcript, update, true, true);
+        }
+        stream.flush_user(&mut transcript);
+        let key = transcript.last_key().unwrap();
+        assert_eq!(
+            transcript.entry(&key).unwrap().item,
+            user_item("later".into(), 0, None)
+        );
+    }
+
+    #[test]
+    fn replay_binds_context_to_one_prompt_without_showing_memory() {
+        for context in [
+            json!({"type":"resource","resource":{"uri":TURN_CONTEXT_URI,"text":"OX generated this worker status update.\nsecret"}}),
+            json!({"type":"text","text":"Content of ox://turn-context:\nOX generated this worker status update.\nsecret"}),
+        ] {
+            let mut stream = Stream::default();
+            let mut transcript = Transcript::default();
+            let (_,stamp)=wire::update(json!({"sessionId":"s","update":{"sessionUpdate":"user_message_chunk","content":context}})).unwrap();
+            stream.observe(&mut transcript, stamp, true, true);
+            for (id, expected) in [("one", Some(Source::Worker)), ("two", None)] {
+                stream.observe(
+                    &mut transcript,
+                    wire::Update::UserContent {
+                        message_id: Some(id.into()),
+                        text: Some("hello".into()),
+                    },
+                    true,
+                    true,
+                );
+                stream.flush_user(&mut transcript);
+                let key = transcript.last_key().unwrap();
+                assert_eq!(
+                    transcript.entry(&key).unwrap().item,
+                    user_item("hello".into(), 0, expected)
+                );
+            }
+            assert_eq!(transcript.len(), 2);
+        }
     }
 
     #[test]

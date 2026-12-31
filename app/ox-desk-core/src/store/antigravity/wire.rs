@@ -348,6 +348,7 @@ pub(super) enum Update {
         message_id: Option<String>,
         text: String,
     },
+    Sender(crate::session_message::Source),
     UserContent {
         message_id: Option<String>,
         // None is an inline image. Never copy its bytes into transcript text.
@@ -376,8 +377,12 @@ pub(super) fn update(params: Value) -> Option<(String, Update)> {
             let content = &update["content"];
             if tag == "user_message_chunk" && content["resource"]["uri"] == super::TURN_CONTEXT_URI
             {
-                // Sender and pinned memory are model context, not the operator's draft.
-                return None;
+                return Some((
+                    session,
+                    Update::Sender(crate::session_message::Source::context(
+                        content["resource"]["text"].as_str()?,
+                    )?),
+                ));
             }
             let message_id = update["messageId"].as_str().map(str::to_owned);
             if tag == "user_message_chunk" && content["type"] == "image" {
@@ -393,12 +398,12 @@ pub(super) fn update(params: Value) -> Option<(String, Update)> {
             // `agy` 1.5 replays an embedded resource as a text chunk of its own,
             // `Content of <uri>:` and the text, ahead of the operator's message.
             if tag == "user_message_chunk"
-                && text
-                    .strip_prefix("Content of ")
-                    .and_then(|rest| rest.strip_prefix(super::TURN_CONTEXT_URI))
-                    .is_some_and(|rest| rest.starts_with(":\n"))
+                && let Some(context) = text.strip_prefix("Content of ox://turn-context:\n")
             {
-                return None;
+                return Some((
+                    session,
+                    Update::Sender(crate::session_message::Source::context(context)?),
+                ));
             }
             match tag {
                 "agent_message_chunk" => Update::AgentText { message_id, text },

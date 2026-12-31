@@ -1536,6 +1536,7 @@ mod tests {
         let block = "<ox-handoff>\ncarried\n</ox-handoff>\n\nrequest";
         let mut t = Transcript::default();
         let user = |text: &str| Item::UserMessage {
+            source: None,
             content: vec![crate::transcript::item::Content {
                 text: Some(text.into()),
                 path: None,
