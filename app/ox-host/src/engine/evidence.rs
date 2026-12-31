@@ -1,6 +1,7 @@
 //! Only process exit records and typed runtime command completions create facts.
 use super::*;
 use ox_desk_core::evidence::*;
+use std::sync::{Arc, OnceLock, mpsc};
 pub(crate) const FILE: &str = "evidence-board-v1.json";
 
 pub(crate) struct Measurement {
@@ -92,6 +93,7 @@ fn fact(
         })
     };
     EvidenceFact {
+        extra: Default::default(),
         id: uuid::Uuid::new_v4().to_string(),
         host_id: host.into(),
         snapshot_fingerprint: fingerprint.into(),
@@ -107,7 +109,18 @@ fn fact(
         stale: false,
     }
 }
+fn merge_missing(current: &mut Value, incoming: &Value) {
+    if let (Some(current), Some(incoming)) = (current.as_object_mut(), incoming.as_object()) {
+        for (key, value) in incoming {
+            current.entry(key).or_insert_with(|| value.clone());
+        }
+    }
+}
+
 pub(super) fn absorb(current: &mut Value, incoming: &Value) {
+    if let Some(board) = current.get_mut("board") {
+        merge_missing(board, &incoming["board"]);
+    }
     for path in ["/facts", "/board/facts", "/board/claims"] {
         let Some(other) = incoming.pointer(path).and_then(Value::as_array) else {
             continue;
@@ -115,9 +128,16 @@ pub(super) fn absorb(current: &mut Value, incoming: &Value) {
         let Some(list) = current.pointer_mut(path).and_then(Value::as_array_mut) else {
             continue;
         };
-        let mut ids: std::collections::HashSet<_> = list.iter().map(|v| v["id"].clone()).collect();
+        let mut ids: HashMap<_, _> = list
+            .iter()
+            .enumerate()
+            .map(|(idx, v)| (v["id"].clone(), idx))
+            .collect();
         for item in other {
-            if ids.insert(item["id"].clone()) {
+            if let Some(&idx) = ids.get(&item["id"]) {
+                merge_missing(&mut list[idx], item);
+            } else {
+                ids.insert(item["id"].clone(), list.len());
                 list.push(item.clone());
             }
         }
@@ -202,51 +222,118 @@ fn fingerprint(root: &Path, policy: &crate::worktrees::GitDiffPolicy) -> io::Res
     Ok(format!("workspace:{}", hex::encode(hash.finalize())))
 }
 
+type Job = Box<dyn FnOnce() + Send>;
 #[derive(Default)]
 pub(super) struct Writer {
-    queue: Option<std::sync::mpsc::Sender<Batch>>,
-    pending: HashMap<(Scope, String, String), Instant>,
+    queue: Option<mpsc::Sender<Job>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    pending: HashMap<(Scope, String, String), Pending>,
 }
-struct Batch {
-    scope: Scope,
-    owner: String,
-    policy: crate::worktrees::GitDiffPolicy,
-    facts: Vec<EvidenceFact>,
-    claims: Vec<(String, String)>,
+
+struct Pending {
+    started: Instant,
+    snapshot: Arc<OnceLock<String>>,
 }
+
+impl Pending {
+    fn finish(self, host: &str, item: &wire::TimelineItem) -> Option<EvidenceFact> {
+        // A snapshot still in flight could include edits after completion.
+        // Keep the same empty, always-stale fingerprint as historical facts.
+        let tree = self.snapshot.get().cloned().unwrap_or_default();
+        let mut f = command_fact(host, item, self.started.elapsed().as_millis() as u64)?;
+        f.stale = tree.is_empty();
+        f.snapshot_fingerprint = tree;
+        Some(f)
+    }
+}
+
 impl Writer {
-    fn submit(&mut self, batch: Batch) {
+    fn enqueue(&mut self, job: impl FnOnce() + Send + 'static) {
         let queue = self.queue.get_or_insert_with(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<Batch>();
-            std::thread::spawn(move || {
-                for mut job in rx {
-                    let Ok(tree) = fingerprint(&job.scope.project, &job.policy) else {
-                        continue;
-                    };
-                    let _ = update_board(
-                        &job.policy.state_dir,
-                        &job.scope,
-                        &job.owner,
-                        &tree,
-                        |board| {
-                            for mut f in job.facts.drain(..) {
-                                f.snapshot_fingerprint.clone_from(&tree);
-                                board.facts.retain(|old| old.id != f.id);
-                                board.facts.push(f);
-                            }
-                            for (turn, text) in job.claims {
-                                board.claims.retain(|c| {
-                                    c.source_turn_id != turn || c.status != ClaimStatus::Stale
-                                });
-                                board.extract(&turn, &text, fleet::now());
-                            }
-                        },
-                    );
+            let (tx, rx) = mpsc::channel::<Job>();
+            self.worker = Some(std::thread::spawn(move || {
+                for job in rx {
+                    job();
                 }
-            });
+            }));
             tx
         });
-        let _ = queue.send(batch);
+        let _ = queue.send(Box::new(job));
+    }
+
+    pub(super) fn shutdown(&mut self) {
+        // Disconnect first so the worker drains accepted writes and exits.
+        self.pending.clear();
+        self.queue.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+
+    fn start(&mut self, key: (Scope, String, String), policy: crate::worktrees::GitDiffPolicy) {
+        if self.pending.contains_key(&key) {
+            return;
+        }
+        let root = key.0.project.clone();
+        let snapshot = Arc::new(OnceLock::new());
+        let pending = Arc::downgrade(&snapshot);
+        self.pending.insert(
+            key,
+            Pending {
+                started: Instant::now(),
+                snapshot,
+            },
+        );
+        self.enqueue(move || {
+            if let Some(snapshot) = pending.upgrade()
+                && let Ok(tree) = fingerprint(&root, &policy)
+            {
+                let _ = snapshot.set(tree);
+            }
+        });
+    }
+
+    fn submit(
+        &mut self,
+        scope: Scope,
+        owner: String,
+        policy: crate::worktrees::GitDiffPolicy,
+        facts: Vec<EvidenceFact>,
+        claims: Vec<(String, String)>,
+    ) {
+        self.enqueue(move || {
+            let Ok(tree) = fingerprint(&scope.project, &policy) else {
+                return;
+            };
+            let _ = update_board(&policy.state_dir, &scope, &owner, &tree, |board| {
+                for mut f in facts {
+                    f.stale = f.snapshot_fingerprint != tree;
+                    if let Some(old) = board.facts.iter_mut().find(|old| old.id == f.id) {
+                        f.extra = std::mem::take(&mut old.extra);
+                        *old = f;
+                    } else {
+                        board.facts.push(f);
+                    }
+                }
+                for (turn, text) in claims {
+                    let mut extras = HashMap::new();
+                    board.claims.retain_mut(|c| {
+                        if c.source_turn_id == turn && c.status == ClaimStatus::Stale {
+                            extras.insert(c.id.clone(), std::mem::take(&mut c.extra));
+                            return false;
+                        }
+                        true
+                    });
+                    let first = board.claims.len();
+                    board.extract(&turn, &text, fleet::now());
+                    for c in &mut board.claims[first..] {
+                        if let Some(extra) = extras.remove(&c.id) {
+                            c.extra = extra;
+                        }
+                    }
+                }
+            });
+        });
     }
 }
 fn command_fact(host: &str, item: &wire::TimelineItem, duration: u64) -> Option<EvidenceFact> {
@@ -277,6 +364,7 @@ fn update_board(
             let mut board: EvidenceBoard = match rows.get(&key) {
                 Some(row) => serde_json::from_value(row["board"].clone())?,
                 None => EvidenceBoard {
+                    extra: Default::default(),
                     scope: scope.clone(),
                     thread_id: owner.into(),
                     snapshot_fingerprint: tree.into(),
@@ -332,29 +420,22 @@ impl Engine {
                 if active == Some(i.turn.as_str())
                     && i.detail["item"]["CommandExecution"]["exit_code"].is_null()
                 {
-                    self.evidence_writer
-                        .pending
-                        .entry(key)
-                        .or_insert_with(Instant::now);
-                } else if let Some(start) = self.evidence_writer.pending.remove(&key)
+                    self.evidence_writer.start(key, self.board_policy());
+                } else if let Some(pending) = self.evidence_writer.pending.remove(&key)
                     && prior.get(thread) == Some(&i.turn)
-                    && let Some(f) = command_fact(
-                        &self.host_id.to_string(),
-                        i,
-                        start.elapsed().as_millis() as u64,
-                    )
+                    && let Some(f) = pending.finish(&self.host_id.to_string(), i)
                 {
                     facts.push(f);
                 }
             }
             if !facts.is_empty() {
-                self.evidence_writer.submit(Batch {
-                    scope: scope.clone(),
-                    owner: thread.clone(),
-                    policy: self.board_policy(),
+                self.evidence_writer.submit(
+                    scope.clone(),
+                    thread.clone(),
+                    self.board_policy(),
                     facts,
-                    claims: vec![],
-                });
+                    vec![],
+                );
             }
         }
         for (thread, turn) in prior {
@@ -374,13 +455,13 @@ impl Engine {
                 .map(|i| (turn.clone(), i.text.clone()))
                 .collect();
             if !claims.is_empty() {
-                self.evidence_writer.submit(Batch {
-                    scope: scope.clone(),
-                    owner: thread.clone(),
-                    policy: self.board_policy(),
-                    facts: vec![],
+                self.evidence_writer.submit(
+                    scope.clone(),
+                    thread.clone(),
+                    self.board_policy(),
+                    vec![],
                     claims,
-                });
+                );
             }
         }
     }
@@ -420,6 +501,7 @@ fn historical(board: &mut EvidenceBoard, items: &[wire::TimelineItem], host: &st
 #[test]
 fn claims_never_create_facts_and_expire_on_change() {
     let mut board = EvidenceBoard {
+        extra: Default::default(),
         scope: Scope {
             project: "/workspace".into(),
             route: Runtime::Codex.route(None),
@@ -509,4 +591,150 @@ fn historical_items_and_rolling_evidence_keep_provenance() {
     );
     assert_eq!(current["facts"].as_array().unwrap().len(), 2);
     assert_eq!(current["board"]["facts"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn rolling_evidence_preserves_future_fields_through_refresh_and_replacement() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("primary");
+    let other = tmp.path().join("secondary");
+    let scope = Scope {
+        project: tmp.path().join("project"),
+        route: Runtime::Codex.route(None),
+    };
+    std::fs::create_dir(&scope.project).unwrap();
+    let key = serde_json::to_string(&(&scope, "lead")).unwrap();
+    let result = fact("host", "old", "cargo test", 0, 10, "");
+    let board = update_board(&dir, &scope, "lead", "old", |b| {
+        b.facts.push(result.clone());
+        b.extract("turn", "cargo test passed", 1);
+    })
+    .unwrap();
+    // The older row carries extensions missing from the more recent copy.
+    let mut seed = json!(board);
+    seed["future_board"] = json!({"nested":[null, true]});
+    seed["facts"][0]["future_fact"] = json!(["a", 2]);
+    seed["claims"][0]["future_claim"] = json!({"confidence":0.5});
+    review_guide::update(&other.join(FILE), |rows| {
+        rows.insert(key.clone(), json!({"updated":0,"board":seed}));
+    })
+    .unwrap();
+    review_guide::absorb_files(&dir, &other, &[FILE]).unwrap();
+    let refreshed = update_board(&dir, &scope, "lead", "changed", |_| {}).unwrap();
+    assert!(refreshed.facts[0].stale);
+    assert_eq!(refreshed.claims[0].status, ClaimStatus::Stale);
+    let mut writer = Writer::default();
+    writer.submit(
+        scope,
+        "lead".into(),
+        crate::worktrees::GitDiffPolicy {
+            state_dir: dir.clone(),
+            ..Default::default()
+        },
+        vec![result],
+        vec![("turn".into(), "cargo test passed".into())],
+    );
+    writer.shutdown();
+    let rows = review_guide::read_records(&dir.join(FILE)).unwrap();
+    let saved = &rows[&key]["board"];
+    assert_eq!(saved["claims"][0]["status"], "unverified");
+    for path in [
+        "/future_board",
+        "/facts/0/future_fact",
+        "/claims/0/future_claim",
+    ] {
+        assert_eq!(saved.pointer(path), seed.pointer(path));
+    }
+}
+
+#[test]
+fn engine_drop_flushes_execution_snapshot_even_after_a_checkout_edit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    ox_host_service::private_directory(&dir).unwrap();
+    let config = RuntimeConfig {
+        ox: "/usr/bin/false".into(),
+        path: "/bin".into(),
+        desktop: dir.clone(),
+        home: None,
+        codex_home: None,
+        stock_clients: None,
+    };
+    let (tx, _rx) = mpsc::sync_channel(8);
+    let mut engine = Engine::open(config, &dir, tx).unwrap();
+    let scope = Scope {
+        project: tmp.path().join("project"),
+        route: Runtime::Codex.route(None),
+    };
+    std::fs::create_dir(&scope.project).unwrap();
+    let file = scope.project.join("source");
+    std::fs::write(&file, "original").unwrap();
+    let policy = engine.board_policy();
+    let before = fingerprint(&scope.project, &policy).unwrap();
+    let item = wire::TimelineItem {
+        turn: "turn".into(),
+        id: "cmd".into(),
+        role: "tool".into(),
+        text: String::new(),
+        revision: 1,
+        detail: json!({"item":{"CommandExecution":{"command":"cargo test","exit_code":0}}}),
+    };
+    let writer = &mut engine.evidence_writer;
+    let key = (scope.clone(), "lead".into(), item.id.clone());
+    writer.start(key.clone(), policy.clone());
+    // A FIFO barrier ensures the snapshot finished during execution.
+    let (tx, rx) = mpsc::channel();
+    writer.enqueue(move || tx.send(()).unwrap());
+    rx.recv().unwrap();
+    let result = writer
+        .pending
+        .remove(&key)
+        .unwrap()
+        .finish("host", &item)
+        .unwrap();
+    assert_eq!(result.snapshot_fingerprint, before);
+    assert!(!result.stale);
+
+    // Hold the worker through a second, fast command and the edit.
+    let (tx, rx) = mpsc::channel();
+    writer.enqueue(move || {
+        let _ = rx.recv();
+    });
+    writer.start(key.clone(), policy.clone());
+    let fast = writer
+        .pending
+        .remove(&key)
+        .unwrap()
+        .finish(
+            "host",
+            &wire::TimelineItem {
+                id: "fast".into(),
+                ..item
+            },
+        )
+        .unwrap();
+    assert!(fast.stale);
+    assert!(fast.snapshot_fingerprint.is_empty());
+    writer.submit(
+        scope.clone(),
+        "lead".into(),
+        policy.clone(),
+        vec![result, fast],
+        vec![],
+    );
+    std::fs::write(&file, "edited after completion").unwrap();
+    let after = fingerprint(&scope.project, &policy).unwrap();
+    assert_ne!(before, after);
+    tx.send(()).unwrap();
+    drop(engine);
+
+    let rows = review_guide::read_records(&dir.join(FILE)).unwrap();
+    let key = serde_json::to_string(&(&scope, "lead")).unwrap();
+    let mut saved: EvidenceBoard = serde_json::from_value(rows[&key]["board"].clone()).unwrap();
+    assert_eq!(saved.snapshot_fingerprint, after);
+    assert_eq!(saved.facts.len(), 2);
+    assert_eq!(saved.facts[0].snapshot_fingerprint, before);
+    assert!(saved.facts.iter().all(|f| f.stale));
+    saved.refresh(&after);
+    assert!(saved.facts.iter().all(|f| f.stale));
 }

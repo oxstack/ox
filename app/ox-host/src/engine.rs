@@ -700,6 +700,7 @@ impl Drop for Engine {
         self.subprocs.cancel_all();
         self.routine_clock.cancel_all_preflights();
         self.schema_reader.shutdown();
+        self.evidence_writer.shutdown();
     }
 }
 

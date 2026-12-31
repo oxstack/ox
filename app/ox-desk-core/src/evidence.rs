@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct EvidenceBoard {
+    #[serde(flatten)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     pub scope: Scope,
     pub thread_id: String,
     pub snapshot_fingerprint: String,
@@ -13,6 +16,9 @@ pub struct EvidenceBoard {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct EvidenceFact {
+    #[serde(flatten)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     pub id: String,
     pub host_id: String,
     pub snapshot_fingerprint: String,
@@ -40,6 +46,9 @@ pub enum FactKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct EvidenceClaim {
+    #[serde(flatten)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     pub id: String,
     pub source_turn_id: String,
     pub route: Route,
@@ -139,6 +148,7 @@ impl EvidenceBoard {
                 _ => ClaimStatus::Contradicted,
             };
             self.claims.push(EvidenceClaim {
+                extra: Default::default(),
                 id,
                 source_turn_id: turn.into(),
                 route: self.scope.route.clone(),
