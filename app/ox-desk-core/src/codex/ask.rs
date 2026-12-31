@@ -219,6 +219,7 @@ impl Ask {
             questions,
             decisions,
             lock_screen,
+            secret: None,
         }
     }
 }

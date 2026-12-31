@@ -864,6 +864,7 @@ impl Session {
             lock_screen: None,
             // An Oxa approval names no item, so it carries no file changes.
             changes: Vec::new(),
+            secret: None,
         };
         self.asks.insert(id, (native.into(), ask));
         self.publish(deliver);

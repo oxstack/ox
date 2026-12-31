@@ -3,7 +3,13 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use ox_desk_core::mentions::{
     ImageInput, MAX_UPLOAD_BYTES, MAX_UPLOAD_FILES, upload_bytes, valid_upload_name,
 };
-use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, path::PathBuf, sync::Arc};
+use std::{
+    fs::OpenOptions,
+    io::Read,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 const LIMIT: &str = "Choose up to 10 attachments totaling 24 MiB or less.";
 
@@ -112,6 +118,81 @@ pub(crate) fn check_draft(existing: &[ImageInput], added: &[ImageInput]) -> Resu
     check_limits(existing.len() + added.len(), total)
 }
 
+/// Read a screenshot PNG from disk, strictly refusing symlinks (`O_NOFOLLOW`),
+/// non-regular files, empty/oversize payloads, and invalid PNG headers.
+pub(crate) fn read_validated_png_file(path: &Path) -> Result<Vec<u8>, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| format!("Cannot open screenshot {}: {error}", path.display()))?;
+    let meta = file.metadata().map_err(|error| error.to_string())?;
+    if !meta.is_file() {
+        return Err("Screenshot must be a regular file.".into());
+    }
+    if meta.len() == 0 {
+        return Err("Screenshot file is empty.".into());
+    }
+    if meta.len() > MAX_UPLOAD_BYTES as u64 {
+        return Err(LIMIT.into());
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_UPLOAD_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    ox_desk_core::host_protocol::WorkspacePng::validate_attachment(&bytes, MAX_UPLOAD_BYTES)?;
+    Ok(bytes)
+}
+
+/// Validate raw PNG screenshot bytes and encode them as a composer attachment
+/// within the thread's attachment count and byte budget.
+pub(crate) fn encode_validated_png_screenshot(
+    bytes: &[u8],
+    existing: &[ImageInput],
+    inline_images: bool,
+    documents: bool,
+) -> Result<ImageInput, String> {
+    ox_desk_core::host_protocol::WorkspacePng::validate_attachment(bytes, MAX_UPLOAD_BYTES)?;
+    let input = if inline_images {
+        encode("image/png", bytes)
+    } else if documents {
+        ImageInput::Document {
+            name: "browser-preview.png".into(),
+            data: STANDARD.encode(bytes).into(),
+        }
+    } else {
+        return Err("This session cannot accept screenshot attachments.".into());
+    };
+    check_draft(existing, std::slice::from_ref(&input))?;
+    Ok(input)
+}
+
+/// Attach a validated PNG screenshot into `owner`'s composer draft without
+/// auto-sending, preserving existing draft text, context chips, and image chips.
+pub(crate) fn attach_png_screenshot_to_store(
+    store: &mut ox_desk_core::store::Store,
+    owner: Option<&str>,
+    png_bytes: &[u8],
+) -> Result<(), String> {
+    let can_stage = match owner {
+        Some(id) => store.can_compose(Some(id)) || store.can_queue(id),
+        None => store.can_compose(None),
+    };
+    if !can_stage {
+        return Err("Wait for the composer to be ready, then attach the screenshot.".into());
+    }
+    let inline_images = store.replica_can_attach_image(owner);
+    let documents = store.replica_can_attach_file(owner);
+    let input = encode_validated_png_screenshot(
+        png_bytes,
+        store.draft_images(owner),
+        inline_images,
+        documents,
+    )?;
+    store.attach_image(owner, input);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,5 +254,118 @@ mod tests {
             .is_err()
         );
         assert!(check_draft(&vec![images[0].clone(); MAX_UPLOAD_FILES], &images).is_err());
+    }
+
+    fn tiny_valid_png() -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([26, 42, 96, 255]));
+        let mut out = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn validated_png_file_rejects_symlinks_non_regular_non_png_and_accepts_valid_png() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid_path = dir.path().join("preview.png");
+        let valid_bytes = tiny_valid_png();
+        std::fs::write(&valid_path, &valid_bytes).unwrap();
+        assert_eq!(read_validated_png_file(&valid_path).unwrap(), valid_bytes);
+
+        // Symlink must be refused by O_NOFOLLOW.
+        let link_path = dir.path().join("symlink.png");
+        std::os::unix::fs::symlink(&valid_path, &link_path).unwrap();
+        assert!(read_validated_png_file(&link_path).is_err());
+
+        // Directory (non-regular file) must be refused.
+        assert!(read_validated_png_file(dir.path()).is_err());
+
+        // Non-PNG content with .png extension must be refused.
+        let fake_png = dir.path().join("not-a-png.png");
+        std::fs::write(&fake_png, b"<html>not a png</html>").unwrap();
+        assert!(read_validated_png_file(&fake_png).is_err());
+
+        // Empty file must be refused.
+        let empty_png = dir.path().join("empty.png");
+        std::fs::write(&empty_png, b"").unwrap();
+        assert!(read_validated_png_file(&empty_png).is_err());
+    }
+
+    #[test]
+    fn attaching_screenshot_preserves_existing_draft_text_context_chips_and_enforces_bounds() {
+        use ox_desk_core::{
+            host_protocol::{Cursor, Scope, ScopeState, Server},
+            links::LinkEvent,
+            mentions::ComposerContext,
+            runtime::Route,
+            store::{Profile, Store},
+        };
+
+        let route = Route::CODEX_SUBSCRIPTION;
+        let mut store = Store::remote_client(
+            Profile {
+                project: "/p".into(),
+                route: route.clone(),
+                provider: "openai".into(),
+            },
+            |_, _| Ok("sent".into()),
+        );
+        store.apply(LinkEvent::Host(Box::new(Server::Snapshot {
+            cursor: Cursor {
+                epoch: "e".into(),
+                seq: 1,
+            },
+            scopes: vec![ScopeState {
+                scope: Scope {
+                    project: "/p".into(),
+                    route,
+                },
+                connection: "ready".into(),
+                capabilities: vec!["start".into(), "attach_image".into()],
+                sessions: vec![],
+                asks: vec![],
+                transcripts: Default::default(),
+                detail: serde_json::json!({}),
+                synced: Default::default(),
+            }],
+        })));
+
+        // Seed existing draft text, Wave 1 PR 1A context chip, and an existing image attachment.
+        store.edit(None, "Check the header spacing against the mock".into());
+        store
+            .contexts_mut(None)
+            .push(ComposerContext::MessageQuote {
+                role: "assistant".into(),
+                excerpt: "Keep the 4px grid".into(),
+            });
+        let png = tiny_valid_png();
+        let first_chip = encode("image/png", &png);
+        store.attach_image(None, first_chip.clone());
+
+        attach_png_screenshot_to_store(&mut store, None, &png).unwrap();
+        assert_eq!(
+            store.draft(None),
+            "Check the header spacing against the mock"
+        );
+        assert_eq!(store.contexts(None).len(), 1);
+        assert_eq!(store.contexts(None)[0].excerpt(), "Keep the 4px grid");
+        assert_eq!(store.draft_images(None).len(), 2);
+        assert_eq!(store.draft_images(None)[0], first_chip);
+        assert!(
+            !store.has_pending_turn(),
+            "attaching a screenshot must never auto-send the composer draft"
+        );
+
+        // Fill up to MAX_UPLOAD_FILES and confirm the 11th screenshot is rejected without losing existing draft/chips.
+        while store.draft_images(None).len() < MAX_UPLOAD_FILES {
+            attach_png_screenshot_to_store(&mut store, None, &png).unwrap();
+        }
+        assert!(attach_png_screenshot_to_store(&mut store, None, &png).is_err());
+        assert_eq!(store.draft_images(None).len(), MAX_UPLOAD_FILES);
+        assert_eq!(
+            store.draft(None),
+            "Check the header spacing against the mock"
+        );
+        assert_eq!(store.contexts(None).len(), 1);
     }
 }

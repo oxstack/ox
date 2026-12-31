@@ -3,3 +3,5 @@
 .env.*
 auth.json
 *.log
+__pycache__/
+*.py[cod]

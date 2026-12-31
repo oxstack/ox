@@ -269,9 +269,9 @@ impl Render for Viewport {
                                 if self.evidence_paused {
                                     "Screenshots paused during move"
                                 } else if self.capturing {
-                                    "Adding screenshot…"
+                                    "Attaching screenshot…"
                                 } else {
-                                    "Add screenshot"
+                                    "Attach screenshot"
                                 },
                                 true,
                                 !self.capturing && !self.evidence_paused && self.stopping.is_none(),
@@ -443,10 +443,10 @@ impl Workbench {
             return;
         }
         let paused = phase.is_some_and(MovePhase::locks_composer);
-        let screenshots = self
-            .store
-            .as_ref()
-            .is_some_and(|store| store.replica_can_attach_image(Some(&preview.owner)));
+        let screenshots = self.store.as_ref().is_some_and(|store| {
+            store.replica_can_attach_image(Some(&preview.owner))
+                || store.replica_can_attach_file(Some(&preview.owner))
+        });
         preview.viewport.update(cx, |viewport, cx| {
             if viewport.evidence_paused != paused || viewport.screenshot_supported != screenshots {
                 viewport.evidence_paused = paused;
@@ -490,11 +490,13 @@ impl Workbench {
             return;
         };
         let Some(store) = self.store.as_ref().filter(|store| {
-            store.can_compose(Some(&owner)) && store.replica_can_attach_image(Some(&owner))
+            (store.can_compose(Some(&owner)) || store.can_queue(&owner))
+                && (store.replica_can_attach_image(Some(&owner))
+                    || store.replica_can_attach_file(Some(&owner)))
         }) else {
             preview.viewport.update(cx, |viewport, cx| {
                 viewport.error =
-                    Some("Wait for the composer to be ready, then add the screenshot.".into());
+                    Some("Wait for the composer to be ready, then attach the screenshot.".into());
                 cx.notify();
             });
             return;
@@ -505,19 +507,21 @@ impl Workbench {
             .focused(cx)
             .filter(|_| preview.focus.contains_focused(window, cx))
             .map(|focus| focus.downgrade());
-        preview.viewport.update(cx, |viewport, cx| {
+        let (capture_project, capture_label) = preview.viewport.update(cx, |viewport, cx| {
             viewport.capturing = true;
             viewport.error = None;
             cx.notify();
+            (viewport.project.clone(), viewport.label.clone())
         });
         let draft = Some(owner.clone());
         *self.image_work.entry(draft.clone()).or_default() += 1;
         cx.notify();
-        let convert = cx.background_spawn(async move {
-            crate::platform::attachments::encode("image/jpeg", &bytes)
+        let capture = cx.background_spawn(async move {
+            crate::platform::browser::capture_screenshot(&capture_project, &capture_label)
+                .or_else(|_| crate::platform::browser::jpeg_frame_to_png(&bytes))
         });
         cx.spawn_in(window, async move |view, cx| {
-            let image = convert.await;
+            let png_result = capture.await;
             let _ = view.update_in(cx, |s, window, cx| {
                 if let Some(count) = s.image_work.get_mut(&draft) {
                     *count -= 1;
@@ -526,39 +530,58 @@ impl Workbench {
                     }
                 }
                 cx.notify();
-                // Like a pasted image, the accepted screenshot belongs to the original draft.
-                let attached = s.store.as_mut().is_some_and(|store| {
-                    if store.profile().project != project
-                        || store.profile().route != route
-                        || !store.can_compose(Some(&owner))
-                        || !store.replica_can_attach_image(Some(&owner))
-                        || MoveStatus::read(store, &owner)
-                            .is_some_and(|mark| mark.phase.locks_composer())
-                    {
-                        return false;
+                // Like a pasted image, the accepted screenshot belongs to the original draft,
+                // never auto-sends, preserves existing draft text and chips, and flushes drafts.
+                let mut attach_error: Option<String> = None;
+                let attached = match png_result {
+                    Ok(png_bytes) => {
+                        let ok = s.store.as_mut().is_some_and(|store| {
+                            if store.profile().project != project
+                                || store.profile().route != route
+                                || MoveStatus::read(store, &owner)
+                                    .is_some_and(|mark| mark.phase.locks_composer())
+                            {
+                                return false;
+                            }
+                            match crate::platform::attachments::attach_png_screenshot_to_store(
+                                store,
+                                Some(&owner),
+                                &png_bytes,
+                            ) {
+                                Ok(()) => true,
+                                Err(error) => {
+                                    attach_error = Some(error);
+                                    false
+                                }
+                            }
+                        });
+                        if ok {
+                            s.schedule_draft_save(cx);
+                            s.save_drafts();
+                        }
+                        ok
                     }
-                    if s.route.runtime == ox_desk_core::runtime::Runtime::Antigravity
-                        && let Err(error) = crate::platform::attachments::check_draft(
-                            store.draft_images(Some(&owner)),
-                            std::slice::from_ref(&image),
-                        )
-                    {
-                        s.launch_error = Some(error);
-                        return false;
+                    Err(error) => {
+                        attach_error = Some(error);
+                        false
                     }
-                    store.attach_image(Some(&owner), image);
-                    true
-                });
+                };
                 let Some(preview) = s.browser_preview.as_ref().filter(|preview| {
                     preview.viewport.entity_id() == generation
                         && preview.owner == owner
                         && !s.review.open
                         && s.browser_owner() == Some(owner.as_str())
                 }) else {
+                    if let Some(error) = attach_error {
+                        s.launch_error = Some(error);
+                    }
                     return;
                 };
                 preview.viewport.update(cx, |viewport, cx| {
                     viewport.capturing = false;
+                    if let Some(error) = attach_error {
+                        viewport.error = Some(error);
+                    }
                     cx.notify();
                 });
                 if !attached
@@ -721,10 +744,10 @@ impl Workbench {
         self.review.open = false;
         let project = self.project.clone();
         let label = session_label(&self.route, &owner);
-        let screenshot_supported = self
-            .store
-            .as_ref()
-            .is_some_and(|store| store.replica_can_attach_image(Some(&owner)));
+        let screenshot_supported = self.store.as_ref().is_some_and(|store| {
+            store.replica_can_attach_image(Some(&owner))
+                || store.replica_can_attach_file(Some(&owner))
+        });
         let evidence_paused = self.live_move_locked();
         let viewport = cx.new(|cx| {
             let address =
@@ -850,6 +873,41 @@ impl Workbench {
                 }),
             )
         });
+        let toolbar_attach = {
+            let vp = preview.viewport.read(cx);
+            vp.screenshot_supported.then(|| {
+                let can_click = vp.frame.is_some()
+                    && !vp.capturing
+                    && !vp.evidence_paused
+                    && vp.stopping.is_none();
+                let label = if vp.capturing {
+                    "Attaching…"
+                } else {
+                    "Attach screenshot"
+                };
+                button(
+                    p,
+                    "browser-preview-toolbar-attach",
+                    label,
+                    false,
+                    can_click,
+                    cx.listener(|s, _, window, cx| {
+                        let Some(preview) = s.browser_preview.as_ref() else {
+                            return;
+                        };
+                        let vp_id = preview.viewport.entity_id();
+                        let jpeg = preview.viewport.read(cx).frame.as_ref().and_then(|frame| {
+                            let vp = preview.viewport.read(cx);
+                            (!vp.capturing && !vp.evidence_paused && vp.stopping.is_none())
+                                .then(|| frame.jpeg.clone())
+                        });
+                        if let Some(bytes) = jpeg {
+                            s.stage_browser_screenshot(vp_id, bytes, window, cx);
+                        }
+                    }),
+                )
+            })
+        };
         Some(
             col()
                 .id("browser-preview")
@@ -892,7 +950,14 @@ impl Workbench {
                         .gap_2()
                         .justify_between()
                         .child("Preview")
-                        .child(row().gap_2().children(expand).child(close)),
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .gap_2()
+                                .children(toolbar_attach)
+                                .children(expand)
+                                .child(close),
+                        ),
                 )
                 .child(preview.viewport.clone())
                 .into_any_element(),

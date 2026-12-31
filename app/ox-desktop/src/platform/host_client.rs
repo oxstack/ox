@@ -1820,6 +1820,7 @@ mod process_monitor_tests {
             questions: vec![],
             held_for_parent: false,
             lock_screen,
+            secret: None,
         }
     }
 

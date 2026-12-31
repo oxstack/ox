@@ -120,6 +120,7 @@ pub(crate) struct Access {
     client_capabilities: bool,
     git_diff_scopes: bool,
     checkpoints: bool,
+    secret_request: bool,
     ready: bool,
     projects: HashSet<PathBuf>,
     routes: HashSet<Route>,
@@ -165,6 +166,9 @@ impl Access {
                     self.git_diff_scopes = capabilities
                         .iter()
                         .any(|c| c == ox_desk_core::host_protocol::GIT_DIFF_SCOPES_CAPABILITY);
+                    self.secret_request = capabilities
+                        .iter()
+                        .any(|c| c == ox_desk_core::host_protocol::SECRET_REQUEST_CAPABILITY);
                     self.ready = true;
                     self.projects = projects.into_iter().collect();
                     self.routes = routes.into_iter().collect();
@@ -248,6 +252,39 @@ impl Access {
             return Some((
                 Some(id.clone()),
                 "This checkout or route is no longer available on this host.".into(),
+            ));
+        }
+        if let Client::SubmitSecret {
+            id, scope, secret, ..
+        } = req
+            && self.ready
+            && self.selected.as_ref() == Some(scope)
+            && !id.is_empty()
+            && id.len() <= 96
+        {
+            if !self.secret_request {
+                return Some((
+                    Some(id.clone()),
+                    "Update OX on this host to provide secrets securely.".into(),
+                ));
+            }
+            if secret.is_empty() || secret.len() > ox_desk_core::asks::MAX_SECRET_BYTES {
+                return Some((
+                    Some(id.clone()),
+                    "Enter a non-empty secret of up to 64 KiB.".into(),
+                ));
+            }
+        }
+        if let Client::DeclineSecret { id, scope, .. } = req
+            && self.ready
+            && self.selected.as_ref() == Some(scope)
+            && !id.is_empty()
+            && id.len() <= 96
+            && !self.secret_request
+        {
+            return Some((
+                Some(id.clone()),
+                "Update OX on this host to answer secret requests.".into(),
             ));
         }
         if let Client::EditProject { id, .. } = req
@@ -525,6 +562,47 @@ impl Access {
                     return false;
                 }
                 self.selected = scope.clone();
+                true
+            }
+            Client::SubmitSecret {
+                id,
+                scope,
+                approval,
+                secret,
+                ..
+            } if self.ready
+                && self.secret_request
+                && matches!(
+                    self.class,
+                    crate::admin::DeviceClass::Desktop | crate::admin::DeviceClass::Phone
+                )
+                && self.selected.as_ref() == Some(scope)
+                && !id.is_empty()
+                && id.len() <= 96
+                && !approval.is_empty()
+                && approval.len() <= 256
+                && !secret.is_empty()
+                && secret.len() <= ox_desk_core::asks::MAX_SECRET_BYTES =>
+            {
+                true
+            }
+            Client::DeclineSecret {
+                id,
+                scope,
+                approval,
+                ..
+            } if self.ready
+                && self.secret_request
+                && matches!(
+                    self.class,
+                    crate::admin::DeviceClass::Desktop | crate::admin::DeviceClass::Phone
+                )
+                && self.selected.as_ref() == Some(scope)
+                && !id.is_empty()
+                && id.len() <= 96
+                && !approval.is_empty()
+                && approval.len() <= 256 =>
+            {
                 true
             }
             Client::Act {

@@ -2220,6 +2220,7 @@ impl Store {
             questions: vec![],
             decisions,
             lock_screen,
+            secret: None,
         });
         self.agy_mut().permissions.insert(ask_id, (generation, id));
         self.changed.mark(Changed::ASK | Changed::THREADS);

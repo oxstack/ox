@@ -683,7 +683,8 @@ fn unsupported_action(
             action: Action::Checkpoint(..)
                 | Action::ReadGitDiff(_, wire::GitDiffScope::Checkpoint { .. }),
             ..
-        }
+        } | Client::SubmitSecret { .. }
+            | Client::DeclineSecret { .. }
     ) || matches!(request, Client::Act{id,..} if id.starts_with("outbox-"));
     if !views.hello_seen(slot) {
         return if needs_hello {
@@ -732,6 +733,14 @@ fn unsupported_action(
         return Some(Route::Refuse(Box::new(Server::Error {
             id: Some(id.clone()),
             message: "Update the owning host to use turn checkpoints.".into(),
+        })));
+    }
+    if let Client::SubmitSecret { id, .. } | Client::DeclineSecret { id, .. } = request
+        && !views.supports(slot, wire::SECRET_REQUEST_CAPABILITY)
+    {
+        return Some(Route::Refuse(Box::new(Server::Error {
+            id: Some(id.clone()),
+            message: "Update the owning host to answer secret requests.".into(),
         })));
     }
     None
@@ -892,6 +901,34 @@ fn owner(pool: &Pool, new: Slot, request: &mut Client) -> io::Result<Option<Slot
             id,
             approval.as_deref(),
         )?,
+        Client::SubmitSecret {
+            scope,
+            request,
+            approval,
+            ..
+        }
+        | Client::DeclineSecret {
+            scope,
+            request,
+            approval,
+            ..
+        } => {
+            let scope = canonical(scope)?;
+            if primary_only(&scope) {
+                Slot::Primary
+            } else {
+                match pool.owners.owner(&scope, "approval", approval)? {
+                    Some(Slot::Secondary) => match views::native_id(request) {
+                        Some(native) => {
+                            *request = native;
+                            Slot::Secondary
+                        }
+                        None => Slot::Primary,
+                    },
+                    _ => Slot::Primary,
+                }
+            }
+        }
         Client::ReadLiveActivity { scope, thread }
         | Client::TerminalPreview { scope, thread, .. } => pool
             .owners
@@ -955,7 +992,9 @@ fn owner(pool: &Pool, new: Slot, request: &mut Client) -> io::Result<Option<Slot
 /// has no reply of its own; the primary answers it then.
 fn refusal(request: &Client) -> Option<Box<Server>> {
     let id = match request {
-        Client::Act { id, .. } => {
+        Client::Act { id, .. }
+        | Client::SubmitSecret { id, .. }
+        | Client::DeclineSecret { id, .. } => {
             return Some(Box::new(Server::Error {
                 id: Some(id.clone()),
                 message: RECONNECTING.into(),

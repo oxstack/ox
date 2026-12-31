@@ -1081,6 +1081,17 @@
           },
           "type": "array"
         },
+        "secret": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretPrompt"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Present when this ask requests a masked secret via `request_ox_secret`."
+        },
         "thread": {
           "type": [
             "string",
@@ -2048,6 +2059,70 @@
             "id",
             "scope",
             "action"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Provide a secret requested via `request_ox_secret` without entering transcripts,\naction journals, or model context. Answered by `Server::Ack` or `Server::Error`.",
+          "properties": {
+            "approval": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "request": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "scope": {
+              "$ref": "#/$defs/Scope"
+            },
+            "secret": {
+              "$ref": "#/$defs/string"
+            },
+            "type": {
+              "const": "submit_secret",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "scope",
+            "request",
+            "approval",
+            "secret"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Decline a pending `request_ox_secret` ask cleanly (`{\"status\": \"declined\"}`).\nAnswered by `Server::Ack` or `Server::Error`.",
+          "properties": {
+            "approval": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "request": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "scope": {
+              "$ref": "#/$defs/Scope"
+            },
+            "type": {
+              "const": "decline_secret",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "scope",
+            "request",
+            "approval"
           ],
           "type": "object"
         },
@@ -3969,6 +4044,42 @@
         },
         {
           "additionalProperties": false,
+          "description": "Prompt the human operator on Desktop or Mobile for a masked secret stored in\nan owner-only `0600` temporary file on the host, never entering model context.",
+          "properties": {
+            "env_var": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "label": {
+              "type": "string"
+            },
+            "op": {
+              "const": "request_secret",
+              "type": "string"
+            },
+            "purpose": {
+              "type": "string"
+            },
+            "ttl_seconds": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "op",
+            "label",
+            "purpose"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Sent by a terminal gateway, never by the agent: the gateway observed its\nown native session. The host records it once on the launch's workers so\na later resume of that session can reach them.",
           "properties": {
             "op": {
@@ -5527,6 +5638,35 @@
       ],
       "type": "object"
     },
+    "SecretPrompt": {
+      "description": "Metadata displayed on Desktop and Mobile for a pending `request_ox_secret` ask.\nNever carries a secret value.",
+      "properties": {
+        "env_var": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "purpose": {
+          "type": "string"
+        },
+        "ttl_seconds": {
+          "description": "Seconds before the host overwrites and unlinks the `0600` temp file (`0` = session lifetime).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "label",
+        "purpose",
+        "ttl_seconds"
+      ],
+      "type": "object"
+    },
     "SelectionRefs": {
       "description": "References to a selection. This, never message text, is what the stamp keeps.",
       "properties": {
@@ -6848,6 +6988,9 @@
         "ignored"
       ],
       "type": "object"
+    },
+    "string": {
+      "type": "string"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",

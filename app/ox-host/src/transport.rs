@@ -58,6 +58,15 @@ pub(crate) fn encode_for(
         }
         Server::Snapshot { scopes, .. } => {
             scopes.retain(|state| supports_route(version, &state.scope.route));
+            if !client_capabilities.is_some_and(|caps| {
+                caps.contains(ox_desk_core::host_protocol::SECRET_REQUEST_CAPABILITY)
+            }) {
+                for state in scopes {
+                    for ask in &mut state.asks {
+                        crate::engine::secrets::project_ask_for_legacy_client(ask);
+                    }
+                }
+            }
         }
         Server::DiscoveredEnd {
             directory: Some(directory),
@@ -85,9 +94,24 @@ pub(crate) fn encode_for(
         Server::Processes { processes, .. } => {
             processes.retain(|process| supports_route(version, &process.scope.route));
         }
+        Server::Delta { scope, changes, .. } => {
+            if !supports_route(version, &scope.route) {
+                return Ok(None);
+            }
+            if !client_capabilities.is_some_and(|caps| {
+                caps.contains(ox_desk_core::host_protocol::SECRET_REQUEST_CAPABILITY)
+            }) {
+                for change in changes {
+                    if let ox_desk_core::host_protocol::Change::Asks { asks } = change {
+                        for ask in asks {
+                            crate::engine::secrets::project_ask_for_legacy_client(ask);
+                        }
+                    }
+                }
+            }
+        }
         Server::Opened { scope, .. }
         | Server::Discovered { scope, .. }
-        | Server::Delta { scope, .. }
         | Server::TerminalPreview { scope, .. }
         | Server::Handoff { scope, .. }
         | Server::GitDiff { scope, .. }
@@ -159,6 +183,19 @@ pub(crate) fn join(packets: impl Iterator<Item = Packet>) -> Packet {
 }
 
 impl Peer {
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        capabilities: Option<std::collections::BTreeSet<String>>,
+        writer: SyncSender<Packet>,
+    ) -> Self {
+        let (stop, _other) = UnixStream::pair().unwrap();
+        Self {
+            capabilities,
+            writer,
+            backlog: Arc::new(Backlog::default()),
+            stop,
+        }
+    }
     pub(crate) fn send(&self, packet: Packet) -> bool {
         self.send_for(packet, "reply")
     }

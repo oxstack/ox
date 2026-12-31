@@ -4,6 +4,7 @@
 //! same provider registry and credential lookup. The relay lives for the
 //! lifetime of the client process.
 
+mod acp_profiles;
 mod adapt;
 mod adapters;
 mod browser;
@@ -229,6 +230,11 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
     }
     if args.len() == 1 && args[0] == "--ox-antigravity-mcp-v1" {
         return Ok(host_lifetime::antigravity_mcp_proxy()?);
+    }
+    if args.len() == 1
+        && (args[0] == "--print-mcp-schemas" || args[0] == "--ox-print-mcp-schemas-v1")
+    {
+        return workers::print_mcp_schemas_json();
     }
     let codex_home = std::env::var_os("CODEX_HOME")
         .filter(|path| !path.is_empty())

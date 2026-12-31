@@ -6,6 +6,7 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Layers {
     pub(crate) cabinet: bool,
+    pub(crate) secret_request: bool,
     pub(crate) session_actions: bool,
     pub(crate) access_picker: bool,
     pub(crate) file_preview: bool,
@@ -29,6 +30,7 @@ pub(crate) enum Step {
     /// and changes nothing.
     Held,
     Cabinet,
+    SecretRequest,
     SessionActions,
     AccessPicker,
     FilePreview,
@@ -49,6 +51,7 @@ pub(crate) enum Step {
 pub(crate) fn next(layers: Layers, leaves_screen: bool, held: bool) -> Option<Step> {
     let step = [
         (layers.cabinet, Step::Cabinet),
+        (layers.secret_request, Step::SecretRequest),
         (layers.session_actions, Step::SessionActions),
         (layers.access_picker, Step::AccessPicker),
         (layers.file_preview, Step::FilePreview),
@@ -153,6 +156,17 @@ mod tests {
         layers.checkpoint = true;
         assert_eq!(next(layers, true, false), Some(Step::Checkpoint));
         layers.checkpoint = false;
+        assert_eq!(next(layers, true, false), Some(Step::Screen));
+    }
+
+    #[test]
+    fn a_secret_request_sheet_closes_before_leaving_the_conversation() {
+        let mut layers = Layers {
+            secret_request: true,
+            ..Layers::default()
+        };
+        assert_eq!(next(layers, true, false), Some(Step::SecretRequest));
+        layers.secret_request = false;
         assert_eq!(next(layers, true, false), Some(Step::Screen));
     }
 }

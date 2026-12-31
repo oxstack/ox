@@ -602,6 +602,10 @@ pub(crate) struct Engine {
     shell_asks: BTreeMap<u64, linked_shell::ShellAsk>,
     /// The operator's one-time answers to shell requests.
     allowed_shells: linked_shell::Allowed,
+    /// Masked `request_ox_secret` prompts waiting for the operator, by request.
+    secret_asks: BTreeMap<u64, secrets::SecretAsk>,
+    /// Host-private `0700` vault owning active `0600` secret temp files in memory.
+    secret_vault: secrets::SecretVault,
     preparing: Vec<Preparing>,
     reading: Vec<Reading>,
     relays: flows::history::Relays,
@@ -648,6 +652,7 @@ mod opencode;
 mod oxa;
 mod routine_access;
 mod routines;
+pub(crate) mod secrets;
 mod session_messages;
 mod source_moves;
 mod subscription_usage;
@@ -779,6 +784,8 @@ impl Engine {
             mode_requests: Default::default(),
             shell_asks: Default::default(),
             allowed_shells: Default::default(),
+            secret_asks: Default::default(),
+            secret_vault: secrets::SecretVault::open(host_dir)?,
             preparing: Default::default(),
             reading: Default::default(),
             relays: Default::default(),
@@ -855,6 +862,7 @@ impl Engine {
                     running == 0 && !self.running.values().any(Live::has_pending_promotion)
                 };
                 if settled || Instant::now() >= at {
+                    self.retire_all_secrets_for_handover()?;
                     crate::handover::record(&self.state_dir, "upgrade", running)?;
                     if running == 0 {
                         crate::transport::flush_outputs(
@@ -897,6 +905,7 @@ impl Engine {
                 .chain(self.move_check_deadline())
                 .chain(self.move_send.activation_deadline())
                 .chain(self.shell_wait_deadline())
+                .chain(self.secret_deadline())
                 .min();
             let msg = if deadline.is_some_and(|at| at <= Instant::now()) {
                 // An overdue timer must not starve the mailbox: a reply, ListProcesses or
@@ -976,6 +985,7 @@ impl Engine {
                     }
                     self.advance_flows()?;
                     self.expire_shell_waits(now)?;
+                    self.expire_secrets(now)?;
                 }
                 Some(Message::Replace(binary, reservation)) => {
                     if reservation.is_none() {
@@ -990,6 +1000,7 @@ impl Engine {
                         continue;
                     }
                     let running = self.running_turns();
+                    self.retire_all_secrets_for_handover()?;
                     crate::handover::record(&self.state_dir, "upgrade", running)?;
                     if running == 0 {
                         crate::transport::flush_outputs(
@@ -1001,6 +1012,7 @@ impl Engine {
                 }
                 Some(Message::Stop) => {
                     self.replacement = None;
+                    self.retire_all_secrets_for_handover()?;
                     crate::handover::record(&self.state_dir, "stop", self.running_turns())?;
                     break;
                 }
@@ -1084,6 +1096,14 @@ impl Engine {
                     }
                     Gateway::Call(ParentCall::Routine { host, request }) => {
                         self.routine_agent(&caller, host, request, reply)?
+                    }
+                    Gateway::Call(ParentCall::RequestSecret {
+                        label,
+                        purpose,
+                        env_var,
+                        ttl_seconds,
+                    }) => {
+                        self.request_secret(&caller, label, purpose, env_var, ttl_seconds, reply)?
                     }
                     Gateway::Call(call) => self.dispatch_parent_call(&caller, call, reply)?,
                 },
@@ -1364,6 +1384,7 @@ impl Engine {
                 capabilities.push(wire::TURN_CHECKPOINTS.into());
                 capabilities.push(wire::OUTBOX_DEDUPE.into());
                 capabilities.push(wire::PROMPT_QUEUE_CAPABILITY.into());
+                capabilities.push(wire::SECRET_REQUEST_CAPABILITY.into());
                 capabilities.push("worker_inventory".into());
                 capabilities.push("worker_codex_subscription".into());
                 capabilities.push("worker_placement".into());
@@ -1682,9 +1703,28 @@ impl Engine {
                     ParentCall::Routine { host, request } => {
                         self.routine_agent(&caller, host, request, reply)
                     }
+                    ParentCall::RequestSecret {
+                        label,
+                        purpose,
+                        env_var,
+                        ttl_seconds,
+                    } => self.request_secret(&caller, label, purpose, env_var, ttl_seconds, reply),
                     call => self.dispatch_parent_call(&caller, call, reply),
                 }
             }
+            Client::SubmitSecret {
+                id: key,
+                scope,
+                request,
+                approval,
+                secret,
+            } => self.submit_secret(id, key, scope, request, approval, secret),
+            Client::DeclineSecret {
+                id: key,
+                scope,
+                request,
+                approval,
+            } => self.decline_secret(id, key, scope, request, approval),
             Client::Act {
                 id: key,
                 scope,
@@ -3438,6 +3478,11 @@ impl Engine {
             // Its route worker answers later, under the key of the client's action.
             live.store.opencode_key(key);
         }
+        if let Action::AnswerAsk(ask, _) = &action
+            && secrets::job_of(ask).is_some()
+        {
+            return self.answer_secret_legacy_decline(scope, ask);
+        }
         if let Action::AnswerAsk(ask, choice) = &action
             && let Some(job) = crate::yolo::job_of(ask)
         {
@@ -3776,6 +3821,10 @@ impl Engine {
                 },
             );
         }
+        let stopped_thread = match &action {
+            Action::Stop(thread) => Some(thread.clone()),
+            _ => None,
+        };
         let antigravity_images = scope.route.runtime == Runtime::Antigravity
             && matches!(&action, Action::SendImages(_, _, images) if images.iter().any(|image| matches!(image, ox_desk_core::mentions::ImageInput::Clipboard(..))));
         let sent = if let Some((move_id, native, request)) = first_moved_input {
@@ -3817,6 +3866,9 @@ impl Engine {
         }
         if fork && let (Some(origin), Some(source)) = (&origin, &target) {
             live.fork_origin = Some(origin.fork(source));
+        }
+        if let Some(ref stopped) = stopped_thread {
+            self.cancel_pending_secrets(scope, stopped)?;
         }
         if let Some(t) = &target
             && let Some(entry) = self.workers.get_mut(scope, t)
@@ -4165,7 +4217,7 @@ impl Engine {
         let previous_yolo: Vec<wire::AskView> = {
             let (yolo, native): (Vec<_>, Vec<_>) = std::mem::take(&mut live.state.asks)
                 .into_iter()
-                .partition(crate::yolo::is_request);
+                .partition(|ask| crate::yolo::is_request(ask) || secrets::is_request(ask));
             live.state.asks = native;
             yolo
         };
@@ -4430,6 +4482,12 @@ impl Engine {
                         .values()
                         .filter(|a| a.scope() == scope)
                         .map(linked_shell::ShellAsk::view),
+                )
+                .chain(
+                    self.secret_asks
+                        .values()
+                        .filter(|a| a.scope() == scope)
+                        .map(secrets::SecretAsk::view),
                 ),
             scope,
             previous_yolo,
@@ -4787,7 +4845,10 @@ impl Engine {
     /// parked until someone spoke to it by hand, which is the restart this
     /// replaces.
     fn settled_for_replacement(&self) -> bool {
-        self.running_turns() == 0 && self.pending_sends() == 0 && self.terminals.active_count() == 0
+        self.running_turns() == 0
+            && self.pending_sends() == 0
+            && self.terminals.active_count() == 0
+            && self.secret_asks.is_empty()
     }
 
     /// Accepted sends, in-flight session opens/forks (`live.opening`), and
@@ -4855,6 +4916,7 @@ impl Engine {
         let pending_sends = self.pending_sends();
         let approvals: usize = self.asking.len()
             + self.mode_requests.len()
+            + self.secret_asks.len()
             + self
                 .running
                 .values()
@@ -5020,6 +5082,7 @@ impl Engine {
             || self.asking.contains_key(&candidate)
             || self.mode_requests.contains_key(&candidate)
             || self.shell_asks.contains_key(&candidate)
+            || self.secret_asks.contains_key(&candidate)
             || self
                 .ledger
                 .data
@@ -5674,8 +5737,10 @@ impl Engine {
                 };
             }
             ParentCall::ListHosts => unreachable!("host inventory is answered asynchronously"),
-            ParentCall::HostShell { .. } | ParentCall::HostMaintenance { .. } => {
-                unreachable!("linked host operations are answered asynchronously")
+            ParentCall::HostShell { .. }
+            | ParentCall::HostMaintenance { .. }
+            | ParentCall::RequestSecret { .. } => {
+                unreachable!("linked host and secret operations are answered asynchronously")
             }
             ParentCall::List => {
                 let mut jobs: Vec<u64> = self
@@ -5758,7 +5823,8 @@ impl Engine {
             | ParentCall::Bind { .. }
             | ParentCall::Status { .. }
             | ParentCall::ReadThread { .. }
-            | ParentCall::Routine { .. } => self.job_status(job_id),
+            | ParentCall::Routine { .. }
+            | ParentCall::RequestSecret { .. } => self.job_status(job_id),
             ParentCall::Answer {
                 request,
                 choice,
@@ -6166,6 +6232,7 @@ impl Engine {
             && live.terminal.is_none()
             && live.held_handoff.is_none()
             && !self.mode_requests.values().any(|r| &r.scope == scope)
+            && !self.secret_asks.values().any(|a| a.scope() == scope)
             && !self
                 .asking
                 .values()
@@ -6177,6 +6244,7 @@ impl Engine {
         self.capture_finals(scope);
         self.withdraw_activations(|r| &r.scope == scope, "The session host closed this route.")?;
         self.withdraw_shell_asks(|a| &a.scope == scope, "The session host closed this route.")?;
+        self.revoke_scope_secrets(scope)?;
         self.occupied.remove(scope);
         let live = self.running.remove(scope).expect("checked above");
         self.swap.remove_scope(scope);
@@ -8053,6 +8121,7 @@ mod tests {
             questions: vec![],
             held_for_parent: false,
             lock_screen: Some(decisions),
+            secret: None,
         };
         let approval = wire::ApprovalRef {
             id,
@@ -8247,6 +8316,7 @@ mod tests {
             questions: vec![],
             held_for_parent: false,
             lock_screen: None,
+            secret: None,
         };
         // Request 7 has a live token; request 8 has none yet.
         let asks = vec![ask(7, Some("t"), &"ab".repeat(16)), ask(8, Some("t"), "")];
@@ -8984,6 +9054,7 @@ mod tests {
                 questions: vec![],
                 held_for_parent: false,
                 lock_screen: None,
+                secret: None,
             }
         }
 
@@ -9469,6 +9540,7 @@ mod tests {
                 questions: vec![],
                 held_for_parent: false,
                 lock_screen: None,
+                secret: None,
             };
             let (l, log) = live(
                 &worker,
@@ -9669,6 +9741,7 @@ mod tests {
                 questions: vec![],
                 held_for_parent: false,
                 lock_screen: None,
+                secret: None,
             };
             let mut files = command.clone();
             files.id = RequestId::Number(10);
@@ -10043,6 +10116,7 @@ mod tests {
                 questions: vec![],
                 held_for_parent: false,
                 lock_screen: None,
+                secret: None,
             };
             let (l, log) = live(
                 &worker,
@@ -10744,6 +10818,7 @@ mod tests {
                 questions: vec![],
                 held_for_parent: false,
                 lock_screen: None,
+                secret: None,
             };
             let (l, log) = live(
                 &worker,
@@ -11945,6 +12020,7 @@ mod tests {
                 questions: vec![],
                 held_for_parent: false,
                 lock_screen: None,
+                secret: None,
             };
             engine.running.insert(
                 source.clone(),

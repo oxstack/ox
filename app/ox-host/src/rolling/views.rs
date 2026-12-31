@@ -957,6 +957,7 @@ impl Views {
                 for cap in [
                     ox_desk_core::host_protocol::TURN_CHECKPOINTS,
                     ox_desk_core::host_protocol::OUTBOX_DEDUPE,
+                    ox_desk_core::host_protocol::SECRET_REQUEST_CAPABILITY,
                 ] {
                     if self.supports(Slot::Secondary, cap) && !capabilities.iter().any(|c| c == cap)
                     {

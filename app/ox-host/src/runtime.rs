@@ -167,6 +167,19 @@ impl RuntimeConfig {
             stock_clients: ox_desk_core::stock_options::file(),
         })
     }
+    /// Load user-configured `[acp.<name>]` profiles strictly from the operator's
+    /// trusted user-level config (`codex_home` and the operator's `~/.config/ox`
+    /// directory). Cloned repository `codeox.toml` files are never read here.
+    #[allow(dead_code)]
+    pub(crate) fn acp_profiles(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, crate::acp_profiles::AcpProfile>, String> {
+        let user_ox_config = self
+            .stock_clients
+            .as_deref()
+            .and_then(std::path::Path::parent);
+        crate::acp_profiles::load_trusted_user_profiles(self.codex_home.as_deref(), user_ox_config)
+    }
     pub(crate) fn projects(&self) -> Vec<PathBuf> {
         let Ok(f) = std::fs::File::open(self.desktop.join("workspace.json")) else {
             return vec![];

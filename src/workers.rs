@@ -1715,6 +1715,21 @@ impl Service {
                         }
                     }
                 }
+                Some("request_ox_secret") => match serde_json::from_value::<RequestSecret>(
+                    params
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| json!({})),
+                ) {
+                    Ok(req) => tool_result(self.request_secret(req, thread).await),
+                    Err(_) => {
+                        return plain(rpc_error(
+                            id.clone(),
+                            -32602,
+                            "Provide label and purpose (with optional env_var [A-Z0-9_]+ and ttl_seconds >= 0)",
+                        ));
+                    }
+                },
                 _ => return plain(rpc_error(id.clone(), -32602, "Unknown worker tool")),
             },
             _ => return plain(rpc_error(id.clone(), -32601, "Method not found")),
@@ -2335,6 +2350,64 @@ impl Service {
             .await
     }
 
+    async fn request_secret(
+        &self,
+        input: RequestSecret,
+        thread: Option<&str>,
+    ) -> Result<Value, String> {
+        let label = input.label.trim();
+        if label.is_empty() || label.chars().count() > 120 || label.chars().any(char::is_control) {
+            return Err(
+                "Provide a non-empty secret label of up to 120 characters without control characters."
+                    .into(),
+            );
+        }
+        let purpose = input.purpose.trim();
+        if purpose.is_empty()
+            || purpose.chars().count() > 500
+            || purpose.chars().any(char::is_control)
+        {
+            return Err(
+                "Provide a non-empty secret purpose of up to 500 characters without control characters."
+                    .into(),
+            );
+        }
+        let env_var = match input.env_var.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(v)
+                if v.len() <= 128
+                    && v.bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') =>
+            {
+                Some(v.to_owned())
+            }
+            Some(_) => {
+                return Err(
+                    "env_var must match [A-Z0-9_]+ (1..=128 uppercase ASCII letters, digits, or underscores)."
+                        .into(),
+                );
+            }
+        };
+        if crate::host_lifetime::HostLink::find(&self.cwd, self.host_policy)?.is_none() {
+            return Err(
+                "request_ox_secret requires the OX session host so the operator can enter the secret in OX Desktop or OX Mobile."
+                    .into(),
+            );
+        }
+        let mut call = json!({
+            "op": "request_secret",
+            "label": label,
+            "purpose": purpose,
+        });
+        if let Some(env_var) = env_var {
+            call["env_var"] = json!(env_var);
+        }
+        if let Some(ttl) = input.ttl_seconds {
+            call["ttl_seconds"] = json!(ttl);
+        }
+        self.host_call(call, thread).await
+    }
+
     async fn list_jobs(&self, thread: Option<&str>) -> Result<Value, String> {
         let mut local = self.jobs.lock().unwrap().list();
         if crate::host_lifetime::HostLink::find(&self.cwd, self.host_policy)?.is_some() {
@@ -2574,7 +2647,7 @@ fn initialize(params: &Value, tools: Tools, defer_secondary: bool) -> Value {
     };
     let discovery_note = match tools {
         Tools::All | Tools::Hosted if defer_secondary => {
-            " Use search_ox_tools to discover and unlock deferred ox_workers toolkits (routines, linked-host shells, host maintenance, worker steering/cancellation, Antigravity consultations, model delegation, peer session messaging, and handoff thread reading)."
+            " Use search_ox_tools to discover and unlock deferred ox_workers toolkits (routines, linked-host shells, host maintenance, secret requests, worker steering/cancellation, Antigravity consultations, model delegation, peer session messaging, and handoff thread reading)."
         }
         Tools::All | Tools::Hosted | Tools::Memory | Tools::Consultation => "",
     };
@@ -2644,6 +2717,10 @@ fn tool_category_and_keywords(name: &str) -> (&'static str, &'static str) {
             "discovery",
             "host hosts fleet inventory model models catalog billing subscription",
         ),
+        "request_ox_secret" => (
+            "secrets",
+            "secret secrets credential credentials api key token password ask masked temp file 0600",
+        ),
         "search_ox_tools" => ("meta", "search tools discover unlock mcp schema"),
         _ => ("other", ""),
     }
@@ -2657,11 +2734,11 @@ fn job_id_schema() -> Value {
 }
 
 fn tools() -> Value {
-    json!({
+    let mut catalog = json!({
         "tools": [
             {
                 "name": "search_ox_tools",
-                "description": "Search and unlock deferred ox_workers toolkits (routines, linked-host shells, host maintenance and isolated project checks, worker steering and cancellation, Antigravity consultations, model delegation, peer session messaging, and handoff thread reading). Pass a keyword or toolkit name (such as \"routine\", \"shell\", \"maintain\", \"steer\", \"cancel\", \"antigravity\", \"delegate\", \"session\", \"thread\", or \"all\") to unlock matching tools in tools/list and view their schemas.",
+                "description": "Search and unlock deferred ox_workers toolkits (routines, linked-host shells, host maintenance and isolated project checks, masked operator secret requests, worker steering and cancellation, Antigravity consultations, model delegation, peer session messaging, and handoff thread reading). Pass a keyword or toolkit name (such as \"routine\", \"shell\", \"maintain\", \"secret\", \"steer\", \"cancel\", \"antigravity\", \"delegate\", \"session\", \"thread\", or \"all\") to unlock matching tools in tools/list and view their schemas.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -2904,7 +2981,91 @@ fn tools() -> Value {
                 "annotations": {"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false},
             },
         ]
-    })
+    });
+    if let Some(arr) = catalog["tools"].as_array_mut() {
+        arr.push(json!({
+            "name": "request_ox_secret",
+            "description": "Ask the operator in OX Desktop or OX Mobile to enter a secret (such as an API key or webhook secret) in a masked input card. The raw secret never enters model context or transcripts: OX writes it to an owner-only 0600 temporary file on the host and returns only {status, handle, path, env_hint} (or {status: \"declined\"}). Read the file directly from commands or scripts without printing its contents.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "label": {
+                        "type": "string",
+                        "description": "Short human-readable name of the secret (for example, \"Stripe test API key\")."
+                    },
+                    "purpose": {
+                        "type": "string",
+                        "description": "Concise explanation of why the secret is needed right now."
+                    },
+                    "env_var": {
+                        "type": "string",
+                        "pattern": "^[A-Z0-9_]+$",
+                        "description": "Optional environment variable hint matching [A-Z0-9_]+ (for example, \"STRIPE_API_KEY\")."
+                    },
+                    "ttl_seconds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 900,
+                        "description": "Seconds until the host overwrites and deletes the 0600 secret file (default 900; 0 keeps it for the session lifetime)."
+                    }
+                },
+                "required": ["label", "purpose"],
+                "additionalProperties": false
+            },
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false},
+        }));
+    }
+    catalog
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestSecret {
+    label: String,
+    purpose: String,
+    #[serde(default)]
+    env_var: Option<String>,
+    #[serde(default)]
+    ttl_seconds: Option<u64>,
+}
+
+/// Print the live `ox_workers` MCP tool catalog and metadata as deterministic JSON
+/// for offline evaluation and schema verification (`evals/`).
+pub(crate) fn print_mcp_schemas_json() -> Result<u8, RelayError> {
+    let all = all_catalog_tools();
+    let tools = all["tools"].as_array().cloned().unwrap_or_default();
+    let default_eager = [
+        "start_ox_worker",
+        "ox_worker_status",
+        "list_ox_workers",
+        "answer_ox_worker",
+        "recall_ox_memory",
+        "save_ox_memory",
+        "list_ox_hosts",
+        "list_ox_models",
+        "search_ox_tools",
+    ];
+    let enriched: Vec<Value> = tools
+        .into_iter()
+        .map(|mut tool| {
+            let name = tool["name"].as_str().unwrap_or_default().to_owned();
+            let (toolkit, keywords) = tool_category_and_keywords(&name);
+            let eager = default_eager.contains(&name.as_str());
+            if let Some(obj) = tool.as_object_mut() {
+                obj.insert("toolkit".into(), json!(toolkit));
+                obj.insert("keywords".into(), json!(keywords));
+                obj.insert("eager_when_deferred".into(), json!(eager));
+            }
+            tool
+        })
+        .collect();
+    let out = serde_json::to_string_pretty(&json!({
+        "server": SERVER,
+        "version": crate::VERSION,
+        "tools": enriched,
+    }))?;
+    println!("{out}");
+    Ok(0)
 }
 
 /// The linked host and the receiving host's shell request for one shell tool.
@@ -3956,7 +4117,7 @@ mod tests {
         let full_catalog = all_catalog_tools();
         let full_count = full_catalog["tools"].as_array().unwrap().len();
         let full_bytes = serde_json::to_vec(&full_catalog).unwrap().len();
-        assert_eq!(full_count, 30);
+        assert_eq!(full_count, 31);
 
         let initial = service.visible_tools(None).await;
         let initial_bytes = serde_json::to_vec(&initial).unwrap().len();
@@ -4148,7 +4309,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let _all_off = EnvGuard::set(MCP_ALL_TOOLS_ENV, "0").await;
 
-        // 1. Configured ClientKind::Codex keeps all 23 non-pruned tools eager (pruning only the 7
+        // 1. Configured ClientKind::Codex keeps all 24 non-pruned tools eager (pruning only the 7
         // ungranted linked-shell and host-maintenance tools).
         let mut codex_svc = Service::new(
             None,
@@ -4170,7 +4331,7 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert_eq!(codex_names.len(), 23, "{codex_names:?}");
+        assert_eq!(codex_names.len(), 24, "{codex_names:?}");
         for eager_secondary in [
             "steer_ox_worker",
             "cancel_ox_worker",
@@ -4181,6 +4342,7 @@ mod tests {
             "read_ox_thread",
             "list_ox_sessions",
             "message_ox_session",
+            "request_ox_secret",
         ] {
             assert!(
                 codex_names.contains(eager_secondary),
@@ -4262,8 +4424,8 @@ mod tests {
             .await;
         assert_eq!(
             after_shell_list["tools"].as_array().unwrap().len(),
-            23,
-            "Codex must stay at 23 tools after searching shell with zero command-grant hosts"
+            24,
+            "Codex must stay at 24 tools after searching shell with zero command-grant hosts"
         );
 
         // Likewise searching `"maintain"` or `"all"` keeps capability-pruned tools out of
@@ -4294,14 +4456,14 @@ mod tests {
         let (after_all_list, _) = codex_svc
             .visible_tools_with_change(None, Some(&codex_sid))
             .await;
-        assert_eq!(after_all_list["tools"].as_array().unwrap().len(), 23);
+        assert_eq!(after_all_list["tools"].as_array().unwrap().len(), 24);
 
         drop(_all_off);
         let _all_on = EnvGuard::set(MCP_ALL_TOOLS_ENV, "1").await;
         let (override_list, _) = codex_svc
             .visible_tools_with_change(None, Some(&codex_sid))
             .await;
-        assert_eq!(override_list["tools"].as_array().unwrap().len(), 30);
+        assert_eq!(override_list["tools"].as_array().unwrap().len(), 31);
         let (override_search, _) = codex_svc
             .search_tools(
                 SearchTools {
@@ -4360,7 +4522,7 @@ mod tests {
             "clientInfo": {"name": "codex-mcp-client", "title": "Codex", "version": "0.180.0"}
         }))
         .await;
-        assert_eq!(codex_count, 23);
+        assert_eq!(codex_count, 24);
 
         let (_, claude_count) = init_session(json!({
             "protocolVersion": "2025-11-25",
@@ -5076,6 +5238,102 @@ mod tests {
         assert_eq!(
             verified_launch_level(&os(&["--dangerously-skip-permissions"]), ClientKind::Claude),
             Some("yolo")
+        );
+    }
+
+    #[tokio::test]
+    async fn request_ox_secret_is_deferred_unlockable_and_validates_inputs() {
+        let home = tempfile::tempdir().unwrap();
+        let _all_off = EnvGuard::set(MCP_ALL_TOOLS_ENV, "0").await;
+        let mut svc = Service::new(
+            None,
+            "tok".into(),
+            "http://127.0.0.1:1".into(),
+            home.path(),
+            home.path().to_path_buf(),
+            None,
+            None,
+            Some(ClientKind::Claude),
+            Tools::All,
+        )
+        .unwrap();
+        svc.host_policy = crate::provider::WorkersHost::Never;
+
+        // Deferred by default for dynamic-tool clients.
+        let initial = svc.visible_tools(None).await;
+        assert!(
+            !initial["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "request_ox_secret")
+        );
+
+        // Unlocked via search_ox_tools(query: "secret").
+        let init_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "clientInfo": {"name": "claude-code", "version": "2.1.358"}
+            }
+        }))
+        .unwrap();
+        let init_out = svc.rpc_with_meta(&init_req, None, None, false, true).await;
+        let sid = init_out
+            .response
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let (found, changed) = svc
+            .search_tools(
+                SearchTools {
+                    query: "secret".into(),
+                },
+                None,
+                Some(&sid),
+            )
+            .await;
+        assert!(changed);
+        assert_eq!(found["unlocked"], json!(["request_ox_secret"]));
+        let (after, _) = svc.visible_tools_with_change(None, Some(&sid)).await;
+        assert!(
+            after["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "request_ox_secret")
+        );
+
+        // Rejects invalid env_var before touching any host socket.
+        let bad_env = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "request_ox_secret",
+                "arguments": {
+                    "label": "Stripe test API key",
+                    "purpose": "Verify webhook handler",
+                    "env_var": "stripe-bad"
+                }
+            }
+        }))
+        .unwrap();
+        let resp = svc.rpc(&bad_env, None).await;
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["result"]["isError"], true, "{body}");
+        assert!(
+            body["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("[A-Z0-9_]+"),
+            "{body}"
         );
     }
 }

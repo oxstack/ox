@@ -60,8 +60,10 @@ impl<P> PreviewReply<P> {
     ) -> Self {
         let png = file.png.take().map(|png| {
             let dimensions = png.dimensions();
+            let bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(png.as_bytes());
             decode(png).map(|image| PreviewImage {
                 image,
+                bytes,
                 dimensions,
                 total_bytes: file.total_bytes,
             })
@@ -73,6 +75,7 @@ impl<P> PreviewReply<P> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PreviewImage<I> {
     pub image: I,
+    pub bytes: std::sync::Arc<[u8]>,
     pub total_bytes: u64,
     pub dimensions: (u32, u32),
 }
@@ -234,6 +237,7 @@ impl<I> FilePreviewState<I> {
                 open.state = match png {
                     Some(Ok(png)) => LoadState::Image(PreviewImage {
                         image: attach(png.image),
+                        bytes: png.bytes,
                         dimensions: png.dimensions,
                         total_bytes: png.total_bytes,
                     }),
@@ -306,6 +310,51 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+/// Validate a previewed PNG's header and attachment budget and stage it as a
+/// removable composer attachment chip without auto-sending or disturbing
+/// existing draft text and chips.
+#[cfg_attr(
+    not(any(test, target_os = "ios", target_os = "android")),
+    allow(dead_code)
+)]
+pub(crate) fn attach_preview_png_to_store(
+    store: &mut ox_desk_core::store::Store,
+    owner: Option<&str>,
+    png_bytes: &[u8],
+    file_name: &str,
+) -> Result<ox_desk_core::mentions::ImageInput, &'static str> {
+    ox_desk_core::host_protocol::WorkspacePng::validate_attachment(
+        png_bytes,
+        crate::image_attachments::MAX_BYTES,
+    )?;
+    let can_stage = match owner {
+        Some(id) => store.can_compose(Some(id)) || store.can_queue(id),
+        None => store.can_compose(None),
+    };
+    if !can_stage {
+        return Err("Wait for the composer to be ready before attaching a screenshot.");
+    }
+    let inline_images = store.replica_can_attach_image(owner);
+    let all_files = store.replica_can_attach_file(owner);
+    if !inline_images && !all_files {
+        return Err("This session cannot accept screenshot attachments.");
+    }
+    let budget = crate::image_attachments::remaining(store.draft_images(owner));
+    let name = if file_name.trim().is_empty() {
+        "browser-preview.png"
+    } else {
+        file_name
+    };
+    let image = crate::image_attachments::encode(
+        png_bytes,
+        budget,
+        Some(name).filter(|_| all_files),
+        inline_images,
+    )?;
+    store.attach_image(owner, image.clone());
+    Ok(image)
 }
 
 #[cfg(test)]
@@ -614,5 +663,83 @@ mod tests {
             let actual: Vec<&str> = ranges.iter().map(|&(s, e)| &sample[s..e]).collect();
             assert_eq!(actual, expected, "mismatch for {sample:?}");
         }
+    }
+
+    #[test]
+    fn attaching_preview_png_to_composer_preserves_draft_chips_and_enforces_bounds() {
+        use ox_desk_core::{
+            host_protocol::{Cursor, Scope, ScopeState, Server},
+            links::LinkEvent,
+            mentions::{ComposerContext, MAX_UPLOAD_FILES},
+            runtime::Route,
+            store::{Profile, Store},
+        };
+
+        // 1x1 valid PNG (67 bytes).
+        let valid_png: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, b'I', b'D', b'A', b'T', 0x08,
+            0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d,
+            0xb0, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+        ];
+
+        let route = Route::CODEX_SUBSCRIPTION;
+        let mut store = Store::remote_client(
+            Profile {
+                project: "/p".into(),
+                route: route.clone(),
+                provider: "openai".into(),
+            },
+            |_, _| Ok("sent".into()),
+        );
+        store.apply(LinkEvent::Host(Box::new(Server::Snapshot {
+            cursor: Cursor {
+                epoch: "e".into(),
+                seq: 1,
+            },
+            scopes: vec![ScopeState {
+                scope: Scope {
+                    project: "/p".into(),
+                    route,
+                },
+                connection: "ready".into(),
+                capabilities: vec!["start".into(), "attach_image".into()],
+                sessions: vec![],
+                asks: vec![],
+                transcripts: Default::default(),
+                detail: serde_json::json!({}),
+                synced: Default::default(),
+            }],
+        })));
+
+        store.edit(None, "Inspect mobile layout alignment".into());
+        store
+            .contexts_mut(None)
+            .push(ComposerContext::MessageQuote {
+                role: "assistant".into(),
+                excerpt: "44pt touch target".into(),
+            });
+
+        // Rejects non-PNG payload cleanly without touching existing draft.
+        assert!(attach_preview_png_to_store(&mut store, None, b"not-a-png", "shot.png").is_err());
+        assert!(store.draft_images(None).is_empty());
+
+        // Attaches valid PNG while preserving draft text and context chips and never auto-sending.
+        attach_preview_png_to_store(&mut store, None, valid_png, "browser-preview.png").unwrap();
+        assert_eq!(store.draft(None), "Inspect mobile layout alignment");
+        assert_eq!(store.contexts(None).len(), 1);
+        assert_eq!(store.draft_images(None).len(), 1);
+        assert!(!store.has_pending_turn());
+
+        while store.draft_images(None).len() < MAX_UPLOAD_FILES {
+            attach_preview_png_to_store(&mut store, None, valid_png, "browser-preview.png")
+                .unwrap();
+        }
+        assert!(
+            attach_preview_png_to_store(&mut store, None, valid_png, "browser-preview.png")
+                .is_err()
+        );
+        assert_eq!(store.draft_images(None).len(), MAX_UPLOAD_FILES);
     }
 }

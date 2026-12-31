@@ -541,6 +541,7 @@ impl Store {
                 held_for_parent: false,
                 lock_screen: a.lock_screen(),
                 changes: self.ask_file_changes(a),
+                secret: a.secret.as_deref().cloned(),
             })
             .collect()
     }
@@ -2146,6 +2147,7 @@ mod session_change_tests {
                 Decision::new("Deny", json!({})),
             ],
             lock_screen: Some(pair),
+            secret: None,
         });
         assert_eq!(store.host_snapshot(&scope).asks[0].lock_screen, Some(pair));
 
@@ -2216,6 +2218,7 @@ mod session_change_tests {
                     Decision::new("Deny", json!({})),
                 ],
                 lock_screen,
+                secret: None,
             });
             store.changed.mark(Changed::ASK);
             store
@@ -2280,6 +2283,7 @@ mod session_change_tests {
             questions: vec![],
             lock_screen: None,
             held_for_parent: false,
+            secret: None,
         };
         assert_eq!(approval_detail(&ask), "Run command: cargo test --locked");
         ask.command = None;
@@ -2864,6 +2868,7 @@ mod session_change_tests {
             questions: vec![],
             decisions: vec![crate::asks::Decision::new("Allow once", json!({}))],
             lock_screen: None,
+            secret: None,
         });
         store.changed.mark(Changed::ASK);
         assert!(!store.changed.affects_all_sessions());
@@ -3394,6 +3399,7 @@ mod session_change_tests {
             questions: vec![],
             decisions: vec![],
             lock_screen: None,
+            secret: None,
         });
         let state = store.host_snapshot(&scope);
         let expected = store.ask_preview(&store.asks()[0]).unwrap();

@@ -203,6 +203,7 @@ pub(super) fn view(job: u64, asker: &Asker, title: &str, call: &Call) -> AskView
         questions: vec![],
         held_for_parent: false,
         lock_screen: None,
+        secret: None,
     }
 }
 
