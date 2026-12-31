@@ -20269,7 +20269,7 @@ for line in sys.stdin:
     fn cancelling_ready_occurrence_with_crash_between_file_writes_never_reexecutes_gate() {
         use crate::routines::PreflightPhase;
         use ox_desk_core::{
-            routines::{RoutineCheckout, RoutineDefinition, RoutineRequest, RoutineStatus},
+            routines::{RoutineDefinition, RoutineRequest, RoutineStatus},
             runtime::{Access, Route},
         };
 
@@ -20492,36 +20492,17 @@ for line in sys.stdin:
                 entry.preflight_attempt = None;
                 entry.preflight_completed_folder = None;
 
-                // ...while also adding a new gated definition so Phase 1 writes `routine-gates-v1.json`
-                // BEFORE Phase 2 writes `ownership-v1.json`.
-                let extra = RoutineDefinition {
-                    id: String::new(),
-                    revision: 0,
-                    title: "Extra gated routine".into(),
-                    instructions: "Check logs.".into(),
-                    enabled: true,
-                    archived: false,
-                    owner: String::new(),
-                    project: None,
-                    folder: Some(canon_repo.clone()),
-                    checkout: RoutineCheckout::Worktree,
-                    gate_command: Some("true".into()),
-                    gate_authorized_by: Some("local-operator".into()),
-                    schedule: None,
-                    event: None,
-                    primary: ox_desk_core::routines::RoutineRoute {
-                        route: Route::CODEX_SUBSCRIPTION,
-                        access: Access::ReadOnly,
-                        model: None,
-                    },
-                    backup: None,
-                    continuing: false,
-                    updated_at: 0,
-                    updated_by: String::new(),
-                };
-                data.routines
-                    .save(extra, "host-1", "local-operator", 999)
+                // ...while another run advances to `GateStarted` so Phase 1 writes
+                // `routine-gates-v1.json` BEFORE Phase 2 writes `ownership-v1.json`.
+                let saved_def = data.routines.definitions[&routine_id].clone();
+                let other_run_id = data
+                    .routines
+                    .claim(saved_def, "manual:concurrent-preflight".into(), 999, None)
                     .unwrap();
+                let other = data.routines.get_mut(&other_run_id).unwrap();
+                other.run.status = RoutineStatus::Starting;
+                other.preflight_phase = Some(PreflightPhase::GateStarted);
+                other.preflight_attempt = Some("routine:concurrent-attempt".into());
             })
             .expect_err("must simulate crash after Phase 1 sidecar write-ahead");
         assert!(

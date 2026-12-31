@@ -380,6 +380,94 @@ pub(crate) const LEDGER: &str = "ownership-v1.json";
 /// `ownership-v1.json` stays valid on older releases (`ff7978a4`) and gate state
 /// survives an older release rewriting `ownership-v1.json`.
 pub(crate) const ROUTINE_GATES_SIDECAR: &str = "routine-gates-v1.json";
+/// Inline revision stamp written onto `RoutineDefinition` objects in `ownership-v1.json`.
+/// Older releases (`ff7978a4`) ignore unknown fields when reading `ownership-v1.json` and
+/// strip them on rewrite, letting `Ledger::open` distinguish gate-aware commits from
+/// legacy rewrites without ever writing uncommitted revisions ahead of `ownership-v1.json`.
+const GATE_AWARE_REVISION_FIELD: &str = "gate_aware_revision";
+
+#[derive(Clone, Debug, Default)]
+struct GateAwareMarkers {
+    definitions: BTreeMap<String, u64>,
+    revisions: BTreeMap<String, BTreeMap<usize, u64>>,
+    runs: BTreeMap<usize, u64>,
+}
+
+impl GateAwareMarkers {
+    fn capture(json: &Value) -> Self {
+        let mut markers = Self::default();
+        if let Some(defs) = json
+            .pointer("/routines/definitions")
+            .and_then(Value::as_object)
+        {
+            for (id, val) in defs {
+                if let Some(rev) = val.get(GATE_AWARE_REVISION_FIELD).and_then(Value::as_u64) {
+                    markers.definitions.insert(id.clone(), rev);
+                }
+            }
+        }
+        if let Some(revs_map) = json
+            .pointer("/routines/revisions")
+            .and_then(Value::as_object)
+        {
+            for (id, val) in revs_map {
+                if let Some(arr) = val.as_array() {
+                    let mut by_idx = BTreeMap::new();
+                    for (idx, item) in arr.iter().enumerate() {
+                        if let Some(rev) =
+                            item.get(GATE_AWARE_REVISION_FIELD).and_then(Value::as_u64)
+                        {
+                            by_idx.insert(idx, rev);
+                        }
+                    }
+                    if !by_idx.is_empty() {
+                        markers.revisions.insert(id.clone(), by_idx);
+                    }
+                }
+            }
+        }
+        if let Some(runs) = json.pointer("/routines/runs").and_then(Value::as_array) {
+            for (idx, entry) in runs.iter().enumerate() {
+                if let Some(rev) = entry
+                    .get("definition")
+                    .and_then(|def| def.get(GATE_AWARE_REVISION_FIELD))
+                    .and_then(Value::as_u64)
+                {
+                    markers.runs.insert(idx, rev);
+                }
+            }
+        }
+        markers
+    }
+
+    fn definition_is_gate_aware(
+        &self,
+        routine_id: &str,
+        def: &ox_desk_core::routines::RoutineDefinition,
+    ) -> bool {
+        self.definitions.get(routine_id) == Some(&def.revision)
+    }
+
+    fn revision_is_gate_aware(
+        &self,
+        routine_id: &str,
+        idx: usize,
+        def: &ox_desk_core::routines::RoutineDefinition,
+    ) -> bool {
+        self.revisions
+            .get(routine_id)
+            .and_then(|by_idx| by_idx.get(&idx))
+            == Some(&def.revision)
+    }
+
+    fn run_definition_is_gate_aware(
+        &self,
+        idx: usize,
+        def: &ox_desk_core::routines::RoutineDefinition,
+    ) -> bool {
+        self.runs.get(&idx) == Some(&def.revision)
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct RoutineGatesSidecar {
@@ -405,24 +493,6 @@ fn execution_revision(entry: &crate::routines::Execution) -> u64 {
     }
 }
 
-fn legacy_definition_fingerprint(
-    routine_id: &str,
-    revision: u64,
-    def: &ox_desk_core::routines::RoutineDefinition,
-) -> String {
-    use sha2::Digest;
-    let mut legacy = def.clone();
-    if legacy.id.is_empty() {
-        legacy.id = routine_id.to_owned();
-    }
-    legacy.revision = revision;
-    legacy.checkout = ox_desk_core::routines::RoutineCheckout::Folder;
-    legacy.gate_command = None;
-    legacy.gate_authorized_by = None;
-    let bytes = serde_json::to_vec(&legacy).expect("serialize legacy routine definition");
-    hex::encode(sha2::Sha256::digest(&bytes))
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct RevisionGateRecord {
     #[serde(
@@ -434,21 +504,14 @@ struct RevisionGateRecord {
     gate_command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gate_authorized_by: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    legacy_fingerprint: Option<String>,
 }
 
 impl RevisionGateRecord {
-    fn capture_for(
-        routine_id: &str,
-        revision: u64,
-        def: &ox_desk_core::routines::RoutineDefinition,
-    ) -> Self {
+    fn capture(def: &ox_desk_core::routines::RoutineDefinition) -> Self {
         Self {
             checkout: def.checkout,
             gate_command: def.gate_command.clone(),
             gate_authorized_by: def.gate_authorized_by.clone(),
-            legacy_fingerprint: Some(legacy_definition_fingerprint(routine_id, revision, def)),
         }
     }
 
@@ -462,18 +525,8 @@ impl RevisionGateRecord {
             && self.gate_authorized_by.is_none()
     }
 
-    fn matches_fingerprint(&self, current_legacy_fingerprint: &str) -> bool {
-        self.legacy_fingerprint
-            .as_deref()
-            .is_none_or(|fp| fp == current_legacy_fingerprint)
-    }
-
-    fn from_definition_for(
-        routine_id: &str,
-        revision: u64,
-        def: &ox_desk_core::routines::RoutineDefinition,
-    ) -> Option<Self> {
-        (!Self::has_default_gates(def)).then(|| Self::capture_for(routine_id, revision, def))
+    fn from_definition(def: &ox_desk_core::routines::RoutineDefinition) -> Option<Self> {
+        (!Self::has_default_gates(def)).then(|| Self::capture(def))
     }
 
     fn apply_to(&self, def: &mut ox_desk_core::routines::RoutineDefinition) {
@@ -514,6 +567,13 @@ fn preflight_phase_rank(phase: &Option<crate::routines::PreflightPhase>) -> u8 {
 }
 
 impl RunGateRecord {
+    fn has_preflight_or_skip(&self) -> bool {
+        self.skipped_by_gate
+            || self.preflight_phase.is_some()
+            || self.preflight_attempt.is_some()
+            || self.completed_folder.is_some()
+    }
+
     fn write_ahead_merge(old: &Self, new: &Self) -> Self {
         let skipped_by_gate = new.skipped_by_gate || old.skipped_by_gate;
         let preflight_phase = if skipped_by_gate {
@@ -526,7 +586,7 @@ impl RunGateRecord {
             old.preflight_phase.clone()
         };
         Self {
-            definition: new.definition.clone().or_else(|| old.definition.clone()),
+            definition: old.definition.clone(),
             skipped_by_gate,
             gate_exit_code: new.gate_exit_code.or(old.gate_exit_code),
             preflight_phase,
@@ -549,32 +609,11 @@ impl RoutineGatesSidecar {
         self.definitions.is_empty() && self.runs.is_empty()
     }
 
-    fn resolve_revision<'a>(
-        routine_id: &str,
-        by_rev: &'a BTreeMap<u64, RevisionGateRecord>,
-        committed_fingerprints: &BTreeMap<u64, String>,
+    fn resolve_legacy_revision(
+        by_rev: &BTreeMap<u64, RevisionGateRecord>,
         revision: u64,
-        def: &ox_desk_core::routines::RoutineDefinition,
-    ) -> Option<&'a RevisionGateRecord> {
-        let current_fp = legacy_definition_fingerprint(routine_id, revision, def);
-        if let Some(exact) = by_rev
-            .get(&revision)
-            .filter(|rec| rec.matches_fingerprint(&current_fp))
-        {
-            return Some(exact);
-        }
-        if !RevisionGateRecord::has_default_gates(def) || revision == 0 {
-            return None;
-        }
-        by_rev
-            .range(..revision)
-            .rev()
-            .find(|(rev, rec)| {
-                committed_fingerprints
-                    .get(rev)
-                    .is_none_or(|fp| rec.matches_fingerprint(fp))
-            })
-            .map(|(_, rec)| rec)
+    ) -> Option<&RevisionGateRecord> {
+        by_rev.range(..=revision).next_back().map(|(_, rec)| rec)
     }
 
     fn from_owned(data: &Owned) -> Self {
@@ -589,36 +628,21 @@ impl RoutineGatesSidecar {
                 let entry_routine_id = execution_routine_id(entry);
                 let entry_rev = execution_revision(entry);
                 if entry_routine_id == routine_id {
-                    by_rev.insert(
-                        entry_rev,
-                        RevisionGateRecord::capture_for(routine_id, entry_rev, &entry.definition),
-                    );
+                    by_rev.insert(entry_rev, RevisionGateRecord::capture(&entry.definition));
                 }
             }
             if let Some(revs) = data.routines.revisions.get(routine_id) {
                 for rev in revs {
-                    by_rev.insert(
-                        rev.revision,
-                        RevisionGateRecord::capture_for(routine_id, rev.revision, rev),
-                    );
+                    by_rev.insert(rev.revision, RevisionGateRecord::capture(rev));
                 }
             }
-            by_rev.insert(
-                def.revision,
-                RevisionGateRecord::capture_for(routine_id, def.revision, def),
-            );
+            by_rev.insert(def.revision, RevisionGateRecord::capture(def));
             if by_rev.values().any(|rec| !rec.is_default()) {
                 sidecar.definitions.insert(routine_id.clone(), by_rev);
             }
         }
         for entry in &data.routines.runs {
-            let entry_routine_id = execution_routine_id(entry);
-            let entry_rev = execution_revision(entry);
-            let definition = RevisionGateRecord::from_definition_for(
-                entry_routine_id,
-                entry_rev,
-                &entry.definition,
-            );
+            let definition = RevisionGateRecord::from_definition(&entry.definition);
             let skipped_by_gate = entry.run.status == RoutineStatus::SkippedByGate;
             let has_preflight = entry.preflight_phase.is_some()
                 || entry.preflight_attempt.is_some()
@@ -655,112 +679,59 @@ impl RoutineGatesSidecar {
         sidecar
     }
 
-    /// Monotone union preserving existing sidecar markers until `ownership-v1.json` commits,
-    /// while recording any newly added, upgraded, or explicitly cleared revision markers ahead
-    /// of the ledger write.
-    fn write_ahead_union(old: &Self, new: &Self, target_data: &Owned) -> Self {
-        let mut definitions = old.definitions.clone();
-        for (routine_id, by_rev) in &new.definitions {
-            definitions
-                .entry(routine_id.clone())
-                .or_default()
-                .extend(by_rev.iter().map(|(rev, rec)| (*rev, rec.clone())));
-        }
-        for (routine_id, by_rev) in &mut definitions {
-            if !new.definitions.contains_key(routine_id) {
-                if let Some(revs) = target_data.routines.revisions.get(routine_id) {
-                    for rev in revs {
-                        by_rev.insert(
-                            rev.revision,
-                            RevisionGateRecord::capture_for(routine_id, rev.revision, rev),
-                        );
-                    }
-                }
-                if let Some(def) = target_data.routines.definitions.get(routine_id) {
-                    by_rev.insert(
-                        def.revision,
-                        RevisionGateRecord::capture_for(routine_id, def.revision, def),
-                    );
-                }
-            }
-        }
+    /// Monotone write-ahead union for run preflight/gate markers ONLY.
+    ///
+    /// Never writes new or uncommitted `RevisionGateRecord`s to `routine-gates-v1.json`
+    /// before `ownership-v1.json` commits; committed revision records are synced strictly
+    /// after `ownership-v1.json` commits while preserving existing markers until then.
+    fn write_ahead_union(old: &Self, new: &Self) -> Self {
+        let definitions = old.definitions.clone();
         let mut runs = old.runs.clone();
         for (run_id, new_rec) in &new.runs {
+            if !new_rec.has_preflight_or_skip() {
+                continue;
+            }
             match runs.get_mut(run_id) {
                 Some(existing) => *existing = RunGateRecord::write_ahead_merge(existing, new_rec),
                 None => {
-                    runs.insert(run_id.clone(), new_rec.clone());
+                    let mut run_only = new_rec.clone();
+                    run_only.definition = None;
+                    runs.insert(run_id.clone(), run_only);
                 }
             }
         }
         Self { definitions, runs }
     }
 
-    fn restore(self, data: &mut Owned) {
+    fn restore(self, data: &mut Owned, gate_aware: &GateAwareMarkers) {
         use crate::routines::PreflightPhase;
         use ox_desk_core::routines::RoutineStatus;
 
         for (routine_id, by_rev) in self.definitions {
-            let mut committed_fingerprints = BTreeMap::new();
-            for entry in &data.routines.runs {
-                if execution_routine_id(entry) == routine_id {
-                    let rev = execution_revision(entry);
-                    committed_fingerprints.insert(
-                        rev,
-                        legacy_definition_fingerprint(&routine_id, rev, &entry.definition),
-                    );
-                }
-            }
-            if let Some(revs) = data.routines.revisions.get(&routine_id) {
-                for rev in revs {
-                    committed_fingerprints.insert(
-                        rev.revision,
-                        legacy_definition_fingerprint(&routine_id, rev.revision, rev),
-                    );
-                }
-            }
-            if let Some(def) = data.routines.definitions.get(&routine_id) {
-                committed_fingerprints.insert(
-                    def.revision,
-                    legacy_definition_fingerprint(&routine_id, def.revision, def),
-                );
-            }
-
             if let Some(def) = data.routines.definitions.get_mut(&routine_id)
-                && let Some(rec) = Self::resolve_revision(
-                    &routine_id,
-                    &by_rev,
-                    &committed_fingerprints,
-                    def.revision,
-                    def,
-                )
+                && !gate_aware.definition_is_gate_aware(&routine_id, def)
+                && RevisionGateRecord::has_default_gates(def)
+                && let Some(rec) = Self::resolve_legacy_revision(&by_rev, def.revision)
             {
                 rec.apply_to(def);
             }
             if let Some(revs) = data.routines.revisions.get_mut(&routine_id) {
-                for rev in revs {
-                    if let Some(rec) = Self::resolve_revision(
-                        &routine_id,
-                        &by_rev,
-                        &committed_fingerprints,
-                        rev.revision,
-                        rev,
-                    ) {
+                for (idx, rev) in revs.iter_mut().enumerate() {
+                    if !gate_aware.revision_is_gate_aware(&routine_id, idx, rev)
+                        && RevisionGateRecord::has_default_gates(rev)
+                        && let Some(rec) = Self::resolve_legacy_revision(&by_rev, rev.revision)
+                    {
                         rec.apply_to(rev);
                     }
                 }
             }
-            for entry in &mut data.routines.runs {
+            for (run_idx, entry) in data.routines.runs.iter_mut().enumerate() {
                 let entry_routine_id = execution_routine_id(entry);
                 let entry_rev = execution_revision(entry);
                 if entry_routine_id == routine_id
-                    && let Some(rec) = Self::resolve_revision(
-                        &routine_id,
-                        &by_rev,
-                        &committed_fingerprints,
-                        entry_rev,
-                        &entry.definition,
-                    )
+                    && !gate_aware.run_definition_is_gate_aware(run_idx, &entry.definition)
+                    && RevisionGateRecord::has_default_gates(&entry.definition)
+                    && let Some(rec) = Self::resolve_legacy_revision(&by_rev, entry_rev)
                 {
                     rec.apply_to(&mut entry.definition);
                 }
@@ -768,17 +739,18 @@ impl RoutineGatesSidecar {
         }
 
         for (run_id, rec) in self.runs {
-            let Some(entry) = data.routines.get_mut(&run_id) else {
+            let Some((run_idx, entry)) = data
+                .routines
+                .runs
+                .iter_mut()
+                .enumerate()
+                .find(|(_, entry)| entry.run.id == run_id)
+            else {
                 continue;
             };
-            let entry_routine_id = execution_routine_id(entry).to_owned();
-            let entry_rev = execution_revision(entry);
-            let entry_fp =
-                legacy_definition_fingerprint(&entry_routine_id, entry_rev, &entry.definition);
-            if let Some(def_rec) = rec
-                .definition
-                .as_ref()
-                .filter(|def_rec| def_rec.matches_fingerprint(&entry_fp))
+            if !gate_aware.run_definition_is_gate_aware(run_idx, &entry.definition)
+                && RevisionGateRecord::has_default_gates(&entry.definition)
+                && let Some(def_rec) = &rec.definition
             {
                 def_rec.apply_to(&mut entry.definition);
             }
@@ -987,11 +959,41 @@ fn encode_owned(data: &Owned) -> io::Result<Vec<u8>> {
             }
         });
     }
+    if let Some(defs) = json
+        .pointer_mut("/routines/definitions")
+        .and_then(Value::as_object_mut)
+    {
+        for (id, def) in &data.routines.definitions {
+            if let Some(def_obj) = defs.get_mut(id).and_then(Value::as_object_mut) {
+                def_obj.insert(GATE_AWARE_REVISION_FIELD.into(), Value::from(def.revision));
+            }
+        }
+    }
+    if let Some(revs_map) = json
+        .pointer_mut("/routines/revisions")
+        .and_then(Value::as_object_mut)
+    {
+        for (id, revs) in &data.routines.revisions {
+            if let Some(arr) = revs_map.get_mut(id).and_then(Value::as_array_mut) {
+                for (rev, raw_rev) in revs.iter().zip(arr.iter_mut()) {
+                    if let Some(rev_obj) = raw_rev.as_object_mut() {
+                        rev_obj.insert(GATE_AWARE_REVISION_FIELD.into(), Value::from(rev.revision));
+                    }
+                }
+            }
+        }
+    }
     if let Some(runs) = json
         .pointer_mut("/routines/runs")
         .and_then(Value::as_array_mut)
     {
         for (entry, raw) in data.routines.runs.iter().zip(runs.iter_mut()) {
+            if let Some(def_obj) = raw.get_mut("definition").and_then(Value::as_object_mut) {
+                def_obj.insert(
+                    GATE_AWARE_REVISION_FIELD.into(),
+                    Value::from(entry.definition.revision),
+                );
+            }
             if let Some(run_obj) = raw.get_mut("run").and_then(Value::as_object_mut) {
                 run_obj.remove("gate_exit_code");
                 if entry.run.status == ox_desk_core::routines::RoutineStatus::SkippedByGate {
@@ -1014,7 +1016,7 @@ fn encode_owned(data: &Owned) -> io::Result<Vec<u8>> {
     Ok(serde_json::to_vec(&json)?)
 }
 
-fn decode_owned(reader: impl io::Read) -> io::Result<Owned> {
+fn decode_owned(reader: impl io::Read) -> io::Result<(Owned, GateAwareMarkers)> {
     let mut json: Value = serde_json::from_reader(reader)?;
     if let Some(extra) = json
         .as_object_mut()
@@ -1022,7 +1024,8 @@ fn decode_owned(reader: impl io::Read) -> io::Result<Owned> {
     {
         serde_json::from_value::<AntigravityRecords>(extra)?.restore(&mut json)?;
     }
-    Ok(serde_json::from_value(json)?)
+    let gate_aware = GateAwareMarkers::capture(&json);
+    Ok((serde_json::from_value(json)?, gate_aware))
 }
 
 pub(crate) struct Ledger {
@@ -1036,15 +1039,17 @@ pub(crate) struct Ledger {
 impl Ledger {
     pub(crate) fn open(dir: &Path) -> io::Result<Self> {
         let path = dir.join(LEDGER);
-        let mut data = match File::open(&path) {
+        let (mut data, gate_aware) = match File::open(&path) {
             Ok(f) => decode_owned(BufReader::new(f))?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Owned::default(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                (Owned::default(), GateAwareMarkers::default())
+            }
             Err(e) => return Err(e),
         };
         let sidecar = match File::open(dir.join(ROUTINE_GATES_SIDECAR)) {
             Ok(f) => {
                 let sidecar: RoutineGatesSidecar = serde_json::from_reader(BufReader::new(f))?;
-                sidecar.clone().restore(&mut data);
+                sidecar.clone().restore(&mut data, &gate_aware);
                 sidecar
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => RoutineGatesSidecar::default(),
@@ -1066,7 +1071,17 @@ impl Ledger {
         for scope in &mut self.data.scopes {
             scope.pending.clear();
         }
-        self.reserve(seq)
+        if self.data.reserved <= seq {
+            self.reserve(seq)
+        } else if RoutineGatesSidecar::from_owned(&self.data) != self.sidecar {
+            if let Err(e) = self.save() {
+                self.failed = true;
+                return Err(e);
+            }
+            Ok(())
+        } else {
+            Ok(())
+        }
     }
     pub(crate) fn next_sequence(&mut self, current: u64) -> io::Result<u64> {
         let next = current
@@ -1168,8 +1183,7 @@ impl Ledger {
         let state_dir = self.path.parent().expect("state directory");
         let sidecar_path = state_dir.join(ROUTINE_GATES_SIDECAR);
         let target_sidecar = RoutineGatesSidecar::from_owned(&self.data);
-        let union_sidecar =
-            RoutineGatesSidecar::write_ahead_union(&self.sidecar, &target_sidecar, &self.data);
+        let union_sidecar = RoutineGatesSidecar::write_ahead_union(&self.sidecar, &target_sidecar);
         let write_ahead_bytes = if union_sidecar != self.sidecar {
             Some(serde_json::to_vec(&union_sidecar)?)
         } else {
@@ -1187,8 +1201,9 @@ impl Ledger {
         #[cfg(test)]
         let crash_limit = self.simulated_crash_after_writes;
 
-        // 1. Write-ahead union: persist any added/upgraded sidecar markers BEFORE
-        // `ownership-v1.json`, while preserving markers being cleared until the ledger commits.
+        // 1. Write-ahead union: persist any added/upgraded run preflight or skip markers
+        // BEFORE `ownership-v1.json`, while preserving existing markers until commit.
+        // Uncommitted `RevisionGateRecord`s are NEVER written ahead of `ownership-v1.json`.
         if let Some(bytes) = write_ahead_bytes {
             write_atomic(&sidecar_path, &bytes)?;
             sync_dir(state_dir)?;
@@ -1204,7 +1219,7 @@ impl Ledger {
             }
         }
 
-        // 2. Commit `ownership-v1.json`.
+        // 2. Commit `ownership-v1.json` (with inline `gate_aware_revision` markers).
         write_atomic(&self.path, &ledger_bytes)?;
         sync_dir(state_dir)?;
         #[cfg(test)]
@@ -1217,7 +1232,8 @@ impl Ledger {
             }
         }
 
-        // 3. Compact sidecar: prune cleared/removed markers ONLY after `ownership-v1.json` commits.
+        // 3. Post-commit sidecar sync: write committed `RevisionGateRecord`s and prune
+        // cleared run markers ONLY after `ownership-v1.json` has atomically committed.
         if target_sidecar != self.sidecar {
             if target_sidecar.is_empty() {
                 match fs::remove_file(&sidecar_path) {
@@ -1828,13 +1844,40 @@ mod tests {
         let initial = db.data.clone();
         drop(db);
 
-        // Verify raw `ownership-v1.json` contains no `"skipped_by_gate"` string and
-        // deserializes cleanly with the exact legacy `ff7978a4` types.
+        // Verify raw `ownership-v1.json` contains no `"skipped_by_gate"` string, carries
+        // inline `gate_aware_revision` markers, and deserializes cleanly with the exact
+        // legacy `ff7978a4` types (ignoring `checkout`, `gate_command`, `gate_authorized_by`,
+        // and `gate_aware_revision`).
         let ledger_path = tmp.path().join(LEDGER);
         let raw_text = fs::read_to_string(&ledger_path).unwrap();
         assert!(
             !raw_text.contains("skipped_by_gate"),
             "ownership-v1.json must never contain SkippedByGate: {raw_text}"
+        );
+        let raw_value: Value = serde_json::from_str(&raw_text).unwrap();
+        assert_eq!(
+            raw_value
+                .pointer(&format!(
+                    "/routines/definitions/{routine_id}/{GATE_AWARE_REVISION_FIELD}"
+                ))
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            raw_value
+                .pointer(&format!(
+                    "/routines/revisions/{routine_id}/0/{GATE_AWARE_REVISION_FIELD}"
+                ))
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            raw_value
+                .pointer(&format!(
+                    "/routines/runs/0/definition/{GATE_AWARE_REVISION_FIELD}"
+                ))
+                .and_then(Value::as_u64),
+            Some(1)
         );
         let mut legacy: LegacyFf7978a4Owned = serde_json::from_str(&raw_text).unwrap();
         assert_eq!(legacy.routines.runs.len(), 3);
@@ -1864,6 +1907,11 @@ mod tests {
         // leaving `routine-gates-v1.json` untouched on disk.
         legacy.reserved += 4096;
         fs::write(&ledger_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let rewritten_text = fs::read_to_string(&ledger_path).unwrap();
+        assert!(
+            !rewritten_text.contains(GATE_AWARE_REVISION_FIELD),
+            "legacy ff7978a4 rewrite naturally strips unknown gate_aware_revision field"
+        );
 
         let upgraded = Ledger::open(tmp.path()).unwrap();
         assert_eq!(upgraded.data.reserved, legacy.reserved);
@@ -1986,13 +2034,15 @@ mod tests {
         drop(db);
 
         // Simulate an older host rewriting `ownership-v1.json` without `checkout`,
-        // `gate_command`, or `gate_authorized_by` on definitions, revisions, or executions.
+        // `gate_command`, `gate_authorized_by`, or `gate_aware_revision` on definitions,
+        // revisions, or executions.
         let ledger_path = tmp.path().join(LEDGER);
         let mut raw_json: Value = serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
         let strip_gate_fields = |obj: &mut Map<String, Value>| {
             obj.remove("checkout");
             obj.remove("gate_command");
             obj.remove("gate_authorized_by");
+            obj.remove(GATE_AWARE_REVISION_FIELD);
         };
         if let Some(defs) = raw_json
             .pointer_mut("/routines/definitions")
@@ -2058,6 +2108,7 @@ mod tests {
             obj.remove("checkout");
             obj.remove("gate_command");
             obj.remove("gate_authorized_by");
+            obj.remove(GATE_AWARE_REVISION_FIELD);
         };
         let simulate_legacy_title_edit_and_claim =
             |ledger_path: &Path, routine_id: &str, new_title: &str, run_id: &str, now: i64| {
@@ -2338,8 +2389,8 @@ mod tests {
     }
 
     #[test]
-    fn uncommitted_future_revision_markers_never_collide_with_legacy_edits_while_committed_saves_resolve()
-     {
+    fn crashed_gate_saves_never_collide_with_identical_legacy_saves_and_preserve_b_to_c_commits() {
+        use crate::routines::PreflightPhase;
         use ox_desk_core::routines::{
             RoutineCheckout, RoutineDefinition, RoutineRoute, RoutineStatus,
         };
@@ -2348,6 +2399,7 @@ mod tests {
             obj.remove("checkout");
             obj.remove("gate_command");
             obj.remove("gate_authorized_by");
+            obj.remove(GATE_AWARE_REVISION_FIELD);
         };
         let strip_all_ledger_gate_fields = |ledger_path: &Path| {
             let mut raw: Value = serde_json::from_slice(&fs::read(ledger_path).unwrap()).unwrap();
@@ -2387,8 +2439,16 @@ mod tests {
             }
             fs::write(ledger_path, serde_json::to_vec(&raw).unwrap()).unwrap();
         };
-        let simulate_legacy_title_edit_and_claim =
-            |ledger_path: &Path, routine_id: &str, new_title: &str, run_id: &str, now: i64| {
+        // Simulates a legacy `ff7978a4` save that produces the EXACT same legacy-visible
+        // fields (`title`, `instructions`, `folder`, `owner`, `updated_by`, and second-resolution
+        // `updated_at`) as a crashed gate-aware save, plus queues an Execution at `next_rev`.
+        let simulate_legacy_save_and_claim =
+            |ledger_path: &Path,
+             routine_id: &str,
+             new_title: Option<&str>,
+             caller: &str,
+             now: i64,
+             run_id: &str| {
                 let mut raw: Value =
                     serde_json::from_slice(&fs::read(ledger_path).unwrap()).unwrap();
                 let new_rev = {
@@ -2398,7 +2458,10 @@ mod tests {
                         .expect("routine definition in ledger");
                     let next_rev = def_obj["revision"].as_u64().unwrap() + 1;
                     def_obj.insert("revision".into(), Value::from(next_rev));
-                    def_obj.insert("title".into(), Value::String(new_title.into()));
+                    if let Some(title) = new_title {
+                        def_obj.insert("title".into(), Value::String(title.into()));
+                    }
+                    def_obj.insert("updated_by".into(), Value::String(caller.into()));
                     def_obj.insert("updated_at".into(), Value::from(now));
                     strip_gate_fields(def_obj);
                     next_rev
@@ -2495,13 +2558,17 @@ mod tests {
         };
 
         // =========================================================================
-        // 1. Crashed explicit gate clear (rev 2 -> rev 3) MUST NOT drop a live gate
-        //    when a legacy host subsequently reuses rev 3.
+        // 1. Crash between Step A and Step B during an explicit gate clear (rev 2 -> rev 3),
+        //    followed by a legacy save at rev 3 with IDENTICAL legacy-visible fields,
+        //    IDENTICAL caller ("local-operator"), and IDENTICAL `updated_at` (510).
+        //    The uncommitted clear MUST NEVER be accepted across `definitions`,
+        //    `revisions`, or `Execution.definition`.
         // =========================================================================
         let clear_crash_dir = tempfile::tempdir().unwrap();
         let clear_ledger_path = clear_crash_dir.path().join(LEDGER);
         let clear_sidecar_path = clear_crash_dir.path().join(ROUTINE_GATES_SIDECAR);
         let mut routine_live_gate = String::new();
+        let mut preflight_run_live = String::new();
         {
             let mut db = Ledger::open(clear_crash_dir.path()).unwrap();
             db.change(|data| {
@@ -2516,27 +2583,38 @@ mod tests {
                 data.routines
                     .save(rev2, "host-1", "local-operator", 501)
                     .unwrap();
-                assert_eq!(data.routines.definitions[&routine_live_gate].revision, 2);
+                let saved_rev2 = data.routines.definitions[&routine_live_gate].clone();
+                assert_eq!(saved_rev2.revision, 2);
+                preflight_run_live = data
+                    .routines
+                    .claim(saved_rev2, "manual:rev2-preflight".into(), 502, None)
+                    .unwrap();
             })
             .unwrap();
         }
 
-        // Snapshot rev 2 before the crash to test a committed rev 3 clear afterwards as well.
-        let committed_clear_dir = tempfile::tempdir().unwrap();
-        fs::copy(&clear_ledger_path, committed_clear_dir.path().join(LEDGER)).unwrap();
+        // Snapshot rev 2 to also test Step B -> Step C crash and clean committed saves below.
+        let b_to_c_clear_dir = tempfile::tempdir().unwrap();
+        fs::copy(&clear_ledger_path, b_to_c_clear_dir.path().join(LEDGER)).unwrap();
         fs::copy(
             &clear_sidecar_path,
-            committed_clear_dir.path().join(ROUTINE_GATES_SIDECAR),
+            b_to_c_clear_dir.path().join(ROUTINE_GATES_SIDECAR),
         )
         .unwrap();
 
-        // Simulate crash AFTER `write_ahead_union` writes rev 3 (cleared) and BEFORE
-        // `ownership-v1.json` commits rev 3.
+        // Advance `preflight_run_live` to `GateStarted` in the same transaction so Step A
+        // actually writes `routine-gates-v1.json`, and crash right BEFORE Step B writes
+        // `ownership-v1.json`.
         {
             let mut crashing = Ledger::open(clear_crash_dir.path()).unwrap();
             crashing.simulated_crash_after_writes = Some(1);
             let err = crashing
                 .change(|data| {
+                    let run_entry = data.routines.get_mut(&preflight_run_live).unwrap();
+                    run_entry.run.status = RoutineStatus::Starting;
+                    run_entry.preflight_phase = Some(PreflightPhase::GateStarted);
+                    run_entry.preflight_attempt = Some("routine:attempt-a-b-clear".into());
+
                     let mut rev3_clear = data.routines.definitions[&routine_live_gate].clone();
                     rev3_clear.checkout = RoutineCheckout::Folder;
                     rev3_clear.gate_command = None;
@@ -2547,54 +2625,47 @@ mod tests {
                 })
                 .unwrap_err();
             assert!(
-                err.to_string().contains("simulated crash after sidecar"),
-                "expected crash right after write-ahead sidecar: {err}"
+                err.to_string()
+                    .contains("simulated crash after sidecar write-ahead"),
+                "expected crash strictly between Step A and Step B: {err}"
             );
         }
 
-        // Confirm disk state right after crash: ledger is still at rev 2, sidecar has rev 3 marker.
+        // Confirm Step A wrote run preflight marker to `routine-gates-v1.json` WITHOUT any
+        // uncommitted rev 3 entry in `sidecar.definitions`.
         let on_disk_sidecar: Value =
             serde_json::from_slice(&fs::read(&clear_sidecar_path).unwrap()).unwrap();
         assert!(
             on_disk_sidecar
-                .pointer(&format!(
-                    "/definitions/{routine_live_gate}/3/legacy_fingerprint"
-                ))
-                .and_then(Value::as_str)
+                .pointer(&format!("/runs/{preflight_run_live}/preflight_phase"))
                 .is_some(),
-            "sidecar must contain fingerprinted rev 3 write-ahead marker: {on_disk_sidecar}"
+            "Step A must persist run preflight marker: {on_disk_sidecar}"
         );
-        let reopened_at_rev2 = Ledger::open(clear_crash_dir.path()).unwrap();
-        assert_eq!(
-            reopened_at_rev2.data.routines.definitions[&routine_live_gate].revision,
-            2
+        assert!(
+            on_disk_sidecar
+                .pointer(&format!("/definitions/{routine_live_gate}/3"))
+                .is_none(),
+            "Step A must NEVER write uncommitted rev 3 to sidecar definitions: {on_disk_sidecar}"
         );
-        assert_eq!(
-            reopened_at_rev2.data.routines.definitions[&routine_live_gate]
-                .gate_command
-                .as_deref(),
-            Some("test -s live.gate"),
-            "future rev 3 marker (> rev 2) must be ignored"
-        );
-        drop(reopened_at_rev2);
 
-        // Legacy host edits routine rev 2 -> rev 3 (different title/updated_at -> different
-        // legacy fingerprint) and queues an Execution at rev 3.
-        let legacy_rev = simulate_legacy_title_edit_and_claim(
+        // Legacy host now saves rev 3 with IDENTICAL legacy-visible fields (`new_title = None`),
+        // IDENTICAL caller `"local-operator"`, and IDENTICAL second-resolution `updated_at = 510`!
+        let legacy_rev = simulate_legacy_save_and_claim(
             &clear_ledger_path,
             &routine_live_gate,
-            "Live gate check (legacy rename at rev 3)",
-            "legacy-exec-crashed-clear-rev3",
-            520,
+            None,
+            "local-operator",
+            510,
+            "legacy-identical-crashed-clear-rev3",
         );
         assert_eq!(legacy_rev, 3);
 
-        // Upgrading back and opening Ledger: uncommitted rev 3 clear marker MUST NOT drop
-        // the live gate on either the routine definition or Execution.definition!
         let upgraded_after_clear_crash = Ledger::open(clear_crash_dir.path()).unwrap();
         let live_def = &upgraded_after_clear_crash.data.routines.definitions[&routine_live_gate];
         assert_eq!(live_def.revision, 3);
-        assert_eq!(live_def.title, "Live gate check (legacy rename at rev 3)");
+        assert_eq!(live_def.title, "Live gate check");
+        assert_eq!(live_def.updated_by, "local-operator");
+        assert_eq!(live_def.updated_at, 510);
         assert_eq!(live_def.checkout, RoutineCheckout::Worktree);
         assert_eq!(live_def.gate_command.as_deref(), Some("test -s live.gate"));
         assert_eq!(
@@ -2602,10 +2673,24 @@ mod tests {
             Some("local-operator")
         );
 
+        let live_revs = &upgraded_after_clear_crash.data.routines.revisions[&routine_live_gate];
+        assert_eq!(live_revs.len(), 3);
+        assert_eq!(live_revs[0].revision, 1);
+        assert_eq!(live_revs[0].checkout, RoutineCheckout::Folder);
+        assert_eq!(live_revs[0].gate_command, None);
+        for rev_entry in &live_revs[1..] {
+            assert_eq!(rev_entry.checkout, RoutineCheckout::Worktree);
+            assert_eq!(rev_entry.gate_command.as_deref(), Some("test -s live.gate"));
+            assert_eq!(
+                rev_entry.gate_authorized_by.as_deref(),
+                Some("local-operator")
+            );
+        }
+
         let exec_after_clear_crash = upgraded_after_clear_crash
             .data
             .routines
-            .get("legacy-exec-crashed-clear-rev3")
+            .get("legacy-identical-crashed-clear-rev3")
             .unwrap();
         assert_eq!(exec_after_clear_crash.run.status, RoutineStatus::Queued);
         assert_eq!(exec_after_clear_crash.definition.revision, 3);
@@ -2626,16 +2711,37 @@ mod tests {
         );
         drop(upgraded_after_clear_crash);
 
-        // Even if the legacy host performs ANOTHER edit rev 3 -> rev 4, the mismatched
-        // uncommitted rev 3 marker is still skipped in favor of committed rev 2.
-        let legacy_rev4 = simulate_legacy_title_edit_and_claim(
+        // Even if legacy advances to rev 4 AND rev 3 is completely absent from `revisions`
+        // (no committed rev 3 record in `ownership-v1.json`), rev 4 still inherits committed
+        // rev 2 because uncommitted rev 3 was never written to `routine-gates-v1.json`.
+        let legacy_rev4 = simulate_legacy_save_and_claim(
             &clear_ledger_path,
             &routine_live_gate,
-            "Live gate check (legacy rename at rev 4)",
-            "legacy-exec-crashed-clear-rev4",
-            525,
+            None,
+            "local-operator",
+            510,
+            "legacy-identical-crashed-clear-rev4",
         );
         assert_eq!(legacy_rev4, 4);
+        {
+            let mut raw: Value =
+                serde_json::from_slice(&fs::read(&clear_ledger_path).unwrap()).unwrap();
+            if let Some(arr) = raw
+                .pointer_mut(&format!("/routines/revisions/{routine_live_gate}"))
+                .and_then(Value::as_array_mut)
+            {
+                arr.retain(|entry| entry.get("revision").and_then(Value::as_u64) != Some(3));
+            }
+            if let Some(runs) = raw
+                .pointer_mut("/routines/runs")
+                .and_then(Value::as_array_mut)
+            {
+                runs.retain(|entry| {
+                    entry.pointer("/run/revision").and_then(Value::as_u64) != Some(3)
+                });
+            }
+            fs::write(&clear_ledger_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        }
         let upgraded_rev4 = Ledger::open(clear_crash_dir.path()).unwrap();
         assert_eq!(
             upgraded_rev4.data.routines.definitions[&routine_live_gate]
@@ -2647,7 +2753,7 @@ mod tests {
             upgraded_rev4
                 .data
                 .routines
-                .get("legacy-exec-crashed-clear-rev4")
+                .get("legacy-identical-crashed-clear-rev4")
                 .unwrap()
                 .definition
                 .gate_command
@@ -2657,13 +2763,17 @@ mod tests {
         drop(upgraded_rev4);
 
         // =========================================================================
-        // 2. Crashed gate addition (rev 2 -> rev 3) MUST NOT resurrect or attach an
-        //    uncommitted gate when a legacy host subsequently reuses rev 3.
+        // 2. Crash between Step A and Step B during a gate addition (rev 2 -> rev 3),
+        //    followed by a legacy save at rev 3 with IDENTICAL legacy-visible fields,
+        //    IDENTICAL caller ("local-operator"), and IDENTICAL `updated_at` (610).
+        //    The uncommitted gate addition MUST NEVER be accepted across `definitions`,
+        //    `revisions`, or `Execution.definition`.
         // =========================================================================
         let add_crash_dir = tempfile::tempdir().unwrap();
         let add_ledger_path = add_crash_dir.path().join(LEDGER);
         let add_sidecar_path = add_crash_dir.path().join(ROUTINE_GATES_SIDECAR);
         let mut routine_cleared_gate = String::new();
+        let mut preflight_run_rev1 = String::new();
         {
             let mut db = Ledger::open(add_crash_dir.path()).unwrap();
             db.change(|data| {
@@ -2675,6 +2785,11 @@ mod tests {
                 routine_cleared_gate = data
                     .routines
                     .save(rev1, "host-1", "local-operator", 600)
+                    .unwrap();
+                let saved_rev1 = data.routines.definitions[&routine_cleared_gate].clone();
+                preflight_run_rev1 = data
+                    .routines
+                    .claim(saved_rev1, "manual:rev1-preflight".into(), 600, None)
                     .unwrap();
 
                 let mut rev2_clear = data.routines.definitions[&routine_cleared_gate].clone();
@@ -2689,22 +2804,27 @@ mod tests {
             .unwrap();
         }
 
-        // Snapshot rev 2 before the crash to test a committed rev 3 gate addition afterwards.
-        let committed_add_dir = tempfile::tempdir().unwrap();
-        fs::copy(&add_ledger_path, committed_add_dir.path().join(LEDGER)).unwrap();
+        // Snapshot rev 2 to also test Step B -> Step C crash for gate addition below.
+        let b_to_c_add_dir = tempfile::tempdir().unwrap();
+        fs::copy(&add_ledger_path, b_to_c_add_dir.path().join(LEDGER)).unwrap();
         fs::copy(
             &add_sidecar_path,
-            committed_add_dir.path().join(ROUTINE_GATES_SIDECAR),
+            b_to_c_add_dir.path().join(ROUTINE_GATES_SIDECAR),
         )
         .unwrap();
 
-        // Simulate crash AFTER `write_ahead_union` writes rev 3 (adding a gate) and BEFORE
-        // `ownership-v1.json` commits rev 3.
+        // Advance `preflight_run_rev1` to `GateStarted` so Step A writes `routine-gates-v1.json`,
+        // while attempting to save rev 3 (adding a gate) at `now = 610`, crashing before Step B.
         {
             let mut crashing = Ledger::open(add_crash_dir.path()).unwrap();
             crashing.simulated_crash_after_writes = Some(1);
             let err = crashing
                 .change(|data| {
+                    let run_entry = data.routines.get_mut(&preflight_run_rev1).unwrap();
+                    run_entry.run.status = RoutineStatus::Starting;
+                    run_entry.preflight_phase = Some(PreflightPhase::GateStarted);
+                    run_entry.preflight_attempt = Some("routine:attempt-a-b-add".into());
+
                     let mut rev3_add = data.routines.definitions[&routine_cleared_gate].clone();
                     rev3_add.checkout = RoutineCheckout::Worktree;
                     rev3_add.gate_command = Some("test -s uncommitted-rev3.gate".into());
@@ -2714,61 +2834,62 @@ mod tests {
                 })
                 .unwrap_err();
             assert!(
-                err.to_string().contains("simulated crash after sidecar"),
-                "expected crash right after write-ahead sidecar: {err}"
+                err.to_string()
+                    .contains("simulated crash after sidecar write-ahead"),
+                "expected crash strictly between Step A and Step B: {err}"
             );
         }
 
         let add_sidecar_json: Value =
             serde_json::from_slice(&fs::read(&add_sidecar_path).unwrap()).unwrap();
-        assert_eq!(
+        assert!(
             add_sidecar_json
-                .pointer(&format!(
-                    "/definitions/{routine_cleared_gate}/3/gate_command"
-                ))
-                .and_then(Value::as_str),
-            Some("test -s uncommitted-rev3.gate")
+                .pointer(&format!("/definitions/{routine_cleared_gate}/3"))
+                .is_none(),
+            "Step A must NEVER write uncommitted rev 3 gate addition to sidecar: {add_sidecar_json}"
         );
-        let reopened_cleared_rev2 = Ledger::open(add_crash_dir.path()).unwrap();
-        assert_eq!(
-            reopened_cleared_rev2.data.routines.definitions[&routine_cleared_gate].revision,
-            2
-        );
-        assert_eq!(
-            reopened_cleared_rev2.data.routines.definitions[&routine_cleared_gate].gate_command,
-            None,
-            "future rev 3 marker (> rev 2) must not attach an uncommitted gate"
-        );
-        drop(reopened_cleared_rev2);
 
-        // Legacy host edits routine rev 2 -> rev 3 and queues an Execution at rev 3.
-        let legacy_add_rev = simulate_legacy_title_edit_and_claim(
+        // Legacy host saves rev 3 with IDENTICAL legacy-visible fields (`new_title = None`),
+        // IDENTICAL caller `"local-operator"`, and IDENTICAL `updated_at = 610`!
+        let legacy_add_rev = simulate_legacy_save_and_claim(
             &add_ledger_path,
             &routine_cleared_gate,
-            "Cleared gate check (legacy rename at rev 3)",
-            "legacy-exec-crashed-add-rev3",
-            620,
+            None,
+            "local-operator",
+            610,
+            "legacy-identical-crashed-add-rev3",
         );
         assert_eq!(legacy_add_rev, 3);
 
-        // Upgrading back and opening Ledger: neither the uncommitted rev 3 gate NOR the
-        // cleared rev 1 gate may appear on the routine definition or Execution.definition!
         let upgraded_after_add_crash = Ledger::open(add_crash_dir.path()).unwrap();
         let cleared_def =
             &upgraded_after_add_crash.data.routines.definitions[&routine_cleared_gate];
         assert_eq!(cleared_def.revision, 3);
-        assert_eq!(
-            cleared_def.title,
-            "Cleared gate check (legacy rename at rev 3)"
-        );
+        assert_eq!(cleared_def.title, "Cleared gate check");
+        assert_eq!(cleared_def.updated_by, "local-operator");
+        assert_eq!(cleared_def.updated_at, 610);
         assert_eq!(cleared_def.checkout, RoutineCheckout::Folder);
         assert_eq!(cleared_def.gate_command, None);
         assert_eq!(cleared_def.gate_authorized_by, None);
 
+        let cleared_revs = &upgraded_after_add_crash.data.routines.revisions[&routine_cleared_gate];
+        assert_eq!(cleared_revs.len(), 3);
+        assert_eq!(cleared_revs[0].revision, 1);
+        assert_eq!(cleared_revs[0].checkout, RoutineCheckout::Worktree);
+        assert_eq!(
+            cleared_revs[0].gate_command.as_deref(),
+            Some("test -s old-rev1.gate")
+        );
+        for rev_entry in &cleared_revs[1..] {
+            assert_eq!(rev_entry.checkout, RoutineCheckout::Folder);
+            assert_eq!(rev_entry.gate_command, None);
+            assert_eq!(rev_entry.gate_authorized_by, None);
+        }
+
         let exec_after_add_crash = upgraded_after_add_crash
             .data
             .routines
-            .get("legacy-exec-crashed-add-rev3")
+            .get("legacy-identical-crashed-add-rev3")
             .unwrap();
         assert_eq!(exec_after_add_crash.run.status, RoutineStatus::Queued);
         assert_eq!(exec_after_add_crash.definition.revision, 3);
@@ -2781,101 +2902,204 @@ mod tests {
         drop(upgraded_after_add_crash);
 
         // =========================================================================
-        // 3. Committed gate-aware rev 3 (matching fingerprint) IS trusted cleanly
-        //    for both explicit clear and gate addition, including across a legacy
-        //    non-edit rewrite of `ownership-v1.json`.
+        // 3. Crash between Step B and Step C (`ownership-v1.json` committed with
+        //    `gate_aware_revision`, `routine-gates-v1.json` NOT yet updated):
+        //    BOTH explicit gate clear AND gate addition are preserved on `Ledger::open`
+        //    across `definitions`, `revisions`, and `Execution.definition`, and host
+        //    epoch startup (`begin`) heals the sidecar for future legacy edits!
         // =========================================================================
-        let mut committed_clear_run_id = String::new();
+
+        // 3a. Explicit gate clear crashing between Step B and Step C:
+        let mut b_to_c_clear_run_id = String::new();
         {
-            let mut db = Ledger::open(committed_clear_dir.path()).unwrap();
-            db.change(|data| {
-                let mut rev3_clear = data.routines.definitions[&routine_live_gate].clone();
-                rev3_clear.checkout = RoutineCheckout::Folder;
-                rev3_clear.gate_command = None;
-                rev3_clear.gate_authorized_by = None;
-                data.routines
-                    .save(rev3_clear, "host-1", "local-operator", 700)
-                    .unwrap();
-                let saved_rev3 = data.routines.definitions[&routine_live_gate].clone();
-                assert_eq!(saved_rev3.revision, 3);
-                committed_clear_run_id = data
-                    .routines
-                    .claim(saved_rev3, "manual:committed-clear-rev3".into(), 701, None)
-                    .unwrap();
-            })
-            .unwrap();
+            let mut db = Ledger::open(b_to_c_clear_dir.path()).unwrap();
+            // No run preflight markers change here, so Step A does 0 writes and write #1 is Step B.
+            db.simulated_crash_after_writes = Some(1);
+            let err = db
+                .change(|data| {
+                    let mut rev3_clear = data.routines.definitions[&routine_live_gate].clone();
+                    rev3_clear.checkout = RoutineCheckout::Folder;
+                    rev3_clear.gate_command = None;
+                    rev3_clear.gate_authorized_by = None;
+                    data.routines
+                        .save(rev3_clear, "host-1", "local-operator", 700)
+                        .unwrap();
+                    let saved_rev3 = data.routines.definitions[&routine_live_gate].clone();
+                    assert_eq!(saved_rev3.revision, 3);
+                    b_to_c_clear_run_id = data
+                        .routines
+                        .claim(saved_rev3, "manual:b-to-c-clear-rev3".into(), 701, None)
+                        .unwrap();
+                })
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("simulated crash after ownership ledger commit"),
+                "expected crash strictly between Step B and Step C: {err}"
+            );
         }
-        strip_all_ledger_gate_fields(&committed_clear_dir.path().join(LEDGER));
-        let reopened_committed_clear = Ledger::open(committed_clear_dir.path()).unwrap();
-        let committed_cleared_def =
-            &reopened_committed_clear.data.routines.definitions[&routine_live_gate];
-        assert_eq!(committed_cleared_def.revision, 3);
-        assert_eq!(committed_cleared_def.checkout, RoutineCheckout::Folder);
-        assert_eq!(committed_cleared_def.gate_command, None);
-        assert_eq!(committed_cleared_def.gate_authorized_by, None);
-        let committed_cleared_exec = reopened_committed_clear
+        // Confirm sidecar on disk is still behind at rev 2 (does NOT have rev 3 yet).
+        let stale_clear_sidecar: Value = serde_json::from_slice(
+            &fs::read(b_to_c_clear_dir.path().join(ROUTINE_GATES_SIDECAR)).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            stale_clear_sidecar
+                .pointer(&format!("/definitions/{routine_live_gate}/3"))
+                .is_none(),
+            "Step C has not run yet after B->C crash: {stale_clear_sidecar}"
+        );
+
+        let mut reopened_b_to_c_clear = Ledger::open(b_to_c_clear_dir.path()).unwrap();
+        let b_to_c_cleared_def =
+            &reopened_b_to_c_clear.data.routines.definitions[&routine_live_gate];
+        assert_eq!(b_to_c_cleared_def.revision, 3);
+        assert_eq!(b_to_c_cleared_def.checkout, RoutineCheckout::Folder);
+        assert_eq!(b_to_c_cleared_def.gate_command, None);
+        assert_eq!(b_to_c_cleared_def.gate_authorized_by, None);
+        let b_to_c_clear_revs = &reopened_b_to_c_clear.data.routines.revisions[&routine_live_gate];
+        assert_eq!(b_to_c_clear_revs[1].revision, 2);
+        assert_eq!(b_to_c_clear_revs[1].checkout, RoutineCheckout::Worktree);
+        assert_eq!(
+            b_to_c_clear_revs[1].gate_command.as_deref(),
+            Some("test -s live.gate")
+        );
+        assert_eq!(b_to_c_clear_revs[2].revision, 3);
+        assert_eq!(b_to_c_clear_revs[2].checkout, RoutineCheckout::Folder);
+        assert_eq!(b_to_c_clear_revs[2].gate_command, None);
+        let b_to_c_cleared_exec = reopened_b_to_c_clear
             .data
             .routines
-            .get(&committed_clear_run_id)
+            .get(&b_to_c_clear_run_id)
             .unwrap();
         assert_eq!(
-            committed_cleared_exec.definition.checkout,
+            b_to_c_cleared_exec.definition.checkout,
             RoutineCheckout::Folder
         );
-        assert_eq!(committed_cleared_exec.definition.gate_command, None);
+        assert_eq!(b_to_c_cleared_exec.definition.gate_command, None);
 
-        let mut committed_add_run_id = String::new();
-        {
-            let mut db = Ledger::open(committed_add_dir.path()).unwrap();
-            db.change(|data| {
-                let mut rev3_add = data.routines.definitions[&routine_cleared_gate].clone();
-                rev3_add.checkout = RoutineCheckout::Worktree;
-                rev3_add.gate_command = Some("test -s committed-rev3.gate".into());
-                data.routines
-                    .save(rev3_add, "host-1", "local-operator", 710)
-                    .unwrap();
-                let saved_rev3 = data.routines.definitions[&routine_cleared_gate].clone();
-                assert_eq!(saved_rev3.revision, 3);
-                committed_add_run_id = data
-                    .routines
-                    .claim(saved_rev3, "manual:committed-add-rev3".into(), 711, None)
-                    .unwrap();
-            })
-            .unwrap();
-        }
-        strip_all_ledger_gate_fields(&committed_add_dir.path().join(LEDGER));
-        let reopened_committed_add = Ledger::open(committed_add_dir.path()).unwrap();
-        let committed_added_def =
-            &reopened_committed_add.data.routines.definitions[&routine_cleared_gate];
-        assert_eq!(committed_added_def.revision, 3);
-        assert_eq!(committed_added_def.checkout, RoutineCheckout::Worktree);
+        // Starting the host epoch (`begin`) completes Step C so a subsequent legacy rewrite
+        // also sees rev 3 as committed cleared.
+        let seq = reopened_b_to_c_clear.data.reserved;
+        reopened_b_to_c_clear.begin(seq).unwrap();
+        drop(reopened_b_to_c_clear);
+        strip_all_ledger_gate_fields(&b_to_c_clear_dir.path().join(LEDGER));
+        let after_legacy_strip_clear = Ledger::open(b_to_c_clear_dir.path()).unwrap();
         assert_eq!(
-            committed_added_def.gate_command.as_deref(),
+            after_legacy_strip_clear.data.routines.definitions[&routine_live_gate].gate_command,
+            None
+        );
+        assert_eq!(
+            after_legacy_strip_clear
+                .data
+                .routines
+                .get(&b_to_c_clear_run_id)
+                .unwrap()
+                .definition
+                .gate_command,
+            None
+        );
+
+        // 3b. Gate addition crashing between Step B and Step C:
+        let mut b_to_c_add_run_id = String::new();
+        {
+            let mut db = Ledger::open(b_to_c_add_dir.path()).unwrap();
+            db.simulated_crash_after_writes = Some(1);
+            let err = db
+                .change(|data| {
+                    let mut rev3_add = data.routines.definitions[&routine_cleared_gate].clone();
+                    rev3_add.checkout = RoutineCheckout::Worktree;
+                    rev3_add.gate_command = Some("test -s committed-rev3.gate".into());
+                    data.routines
+                        .save(rev3_add, "host-1", "local-operator", 710)
+                        .unwrap();
+                    let saved_rev3 = data.routines.definitions[&routine_cleared_gate].clone();
+                    assert_eq!(saved_rev3.revision, 3);
+                    b_to_c_add_run_id = data
+                        .routines
+                        .claim(saved_rev3, "manual:b-to-c-add-rev3".into(), 711, None)
+                        .unwrap();
+                })
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("simulated crash after ownership ledger commit"),
+                "expected crash strictly between Step B and Step C: {err}"
+            );
+        }
+        let stale_add_sidecar: Value = serde_json::from_slice(
+            &fs::read(b_to_c_add_dir.path().join(ROUTINE_GATES_SIDECAR)).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            stale_add_sidecar
+                .pointer(&format!("/definitions/{routine_cleared_gate}/3"))
+                .is_none(),
+            "Step C has not run yet after B->C crash: {stale_add_sidecar}"
+        );
+
+        let mut reopened_b_to_c_add = Ledger::open(b_to_c_add_dir.path()).unwrap();
+        let b_to_c_added_def =
+            &reopened_b_to_c_add.data.routines.definitions[&routine_cleared_gate];
+        assert_eq!(b_to_c_added_def.revision, 3);
+        assert_eq!(b_to_c_added_def.checkout, RoutineCheckout::Worktree);
+        assert_eq!(
+            b_to_c_added_def.gate_command.as_deref(),
             Some("test -s committed-rev3.gate")
         );
         assert_eq!(
-            committed_added_def.gate_authorized_by.as_deref(),
+            b_to_c_added_def.gate_authorized_by.as_deref(),
             Some("local-operator")
         );
-        let committed_added_exec = reopened_committed_add
+        let b_to_c_add_revs = &reopened_b_to_c_add.data.routines.revisions[&routine_cleared_gate];
+        assert_eq!(b_to_c_add_revs[1].revision, 2);
+        assert_eq!(b_to_c_add_revs[1].checkout, RoutineCheckout::Folder);
+        assert_eq!(b_to_c_add_revs[1].gate_command, None);
+        assert_eq!(b_to_c_add_revs[2].revision, 3);
+        assert_eq!(b_to_c_add_revs[2].checkout, RoutineCheckout::Worktree);
+        assert_eq!(
+            b_to_c_add_revs[2].gate_command.as_deref(),
+            Some("test -s committed-rev3.gate")
+        );
+        let b_to_c_added_exec = reopened_b_to_c_add
             .data
             .routines
-            .get(&committed_add_run_id)
+            .get(&b_to_c_add_run_id)
             .unwrap();
         assert_eq!(
-            committed_added_exec.definition.checkout,
+            b_to_c_added_exec.definition.checkout,
             RoutineCheckout::Worktree
         );
         assert_eq!(
-            committed_added_exec.definition.gate_command.as_deref(),
+            b_to_c_added_exec.definition.gate_command.as_deref(),
             Some("test -s committed-rev3.gate")
         );
         assert_eq!(
-            committed_added_exec
-                .definition
-                .gate_authorized_by
-                .as_deref(),
+            b_to_c_added_exec.definition.gate_authorized_by.as_deref(),
             Some("local-operator")
+        );
+
+        let seq = reopened_b_to_c_add.data.reserved;
+        reopened_b_to_c_add.begin(seq).unwrap();
+        drop(reopened_b_to_c_add);
+        strip_all_ledger_gate_fields(&b_to_c_add_dir.path().join(LEDGER));
+        let after_legacy_strip_add = Ledger::open(b_to_c_add_dir.path()).unwrap();
+        assert_eq!(
+            after_legacy_strip_add.data.routines.definitions[&routine_cleared_gate]
+                .gate_command
+                .as_deref(),
+            Some("test -s committed-rev3.gate")
+        );
+        assert_eq!(
+            after_legacy_strip_add
+                .data
+                .routines
+                .get(&b_to_c_add_run_id)
+                .unwrap()
+                .definition
+                .gate_command
+                .as_deref(),
+            Some("test -s committed-rev3.gate")
         );
     }
 }
