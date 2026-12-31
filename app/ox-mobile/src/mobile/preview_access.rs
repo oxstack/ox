@@ -10,7 +10,10 @@ use gpui::{
     Window, div, px, rgb,
 };
 use gpui_component::{Disableable as _, switch::Switch};
-use ox_desk_core::settings_protocol::workspace_preview::{self, Status};
+use ox_desk_core::settings_protocol::{
+    workspace_preview::{self, Status},
+    worktree_hooks,
+};
 
 #[derive(Default)]
 pub(super) struct Access {
@@ -18,6 +21,10 @@ pub(super) struct Access {
     error: Option<String>,
     request: Option<Task<()>>,
     saved: bool,
+    pub(super) hooks_status: Option<worktree_hooks::Status>,
+    hooks_error: Option<String>,
+    hooks_request: Option<Task<()>>,
+    hooks_saved: bool,
     generation: u64,
 }
 
@@ -53,6 +60,7 @@ impl Mobile {
 
     pub(super) fn refresh_preview_access(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.send_preview_access(None, None, window, cx);
+        self.send_worktree_hooks_access(None, window, cx);
     }
 
     pub(super) fn enable_for_preview(
@@ -225,6 +233,146 @@ impl Mobile {
                     move |app, _, window, cx| {
                         if app.preview_host() == host && app.screen == Screen::Settings {
                             app.refresh_preview_access(window, cx);
+                        }
+                    },
+                )),
+            );
+        }
+        card.into_any_element()
+    }
+
+    fn send_worktree_hooks_access(
+        &mut self,
+        enabled: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((client, host)) = self.client.clone().zip(self.preview_host()) else {
+            return;
+        };
+        if self.preview_access.hooks_request.is_some() {
+            return;
+        }
+        self.preview_access.hooks_saved = false;
+        self.preview_access.hooks_error = None;
+        let generation = self.preview_access.generation;
+        let result = cx.background_spawn(async move {
+            let runtime = ox_host_web::client::runtime()?;
+            let response = runtime.block_on(client.settings(worktree_hooks::request(enabled)))?;
+            worktree_hooks::parse_reply(response)
+        });
+        self.preview_access.hooks_request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = result.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                if app.preview_host().as_ref() != Some(&host)
+                    || app.preview_access.generation != generation
+                {
+                    return;
+                }
+                app.preview_access.hooks_request = None;
+                app.preview_access.hooks_error = match result {
+                    Ok(status) => {
+                        app.preview_access.hooks_status = Some(status);
+                        if enabled.is_some_and(|wanted| status.configured != wanted) {
+                            Some(
+                                "The host did not save the requested worktree hooks setting."
+                                    .into(),
+                            )
+                        } else {
+                            app.preview_access.hooks_saved = enabled.is_some();
+                            None
+                        }
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+                        ) =>
+                    {
+                        Some(
+                            "Update OX on this host to configure repository worktree hooks here."
+                                .into(),
+                        )
+                    }
+                    Err(err) => Some(err.to_string()),
+                };
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn worktree_hooks_setting(&self, cx: &Context<Self>) -> AnyElement {
+        let p = Palette::get(cx);
+        let state = &self.preview_access;
+        let host = self.preview_host();
+        let busy = state.hooks_request.is_some();
+        let mut card = arcade::card(p).gap_2();
+        if let Some(status) = state.hooks_status {
+            let toggle = Switch::new("trust-repo-worktree-hooks")
+                .label("Trust repository worktree hooks")
+                .checked(status.configured)
+                .disabled(busy || host.is_none())
+                .on_change(cx.listener(move |app, enabled: &bool, window, cx| {
+                    if host.is_some()
+                        && app.preview_host() == host
+                        && app.screen == Screen::Settings
+                    {
+                        app.send_worktree_hooks_access(Some(*enabled), window, cx);
+                    }
+                }));
+            card = card
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .min_h(px(arcade::TOUCH_TARGET))
+                        .child(toggle),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.muted))
+                        .child(if status.environment {
+                            "The host environment also trusts repository worktree hooks."
+                        } else {
+                            "Off by default: setup and cleanup scripts require per-digest SHA-256 approval."
+                        }),
+                );
+            if busy || state.hooks_saved {
+                card = card.child(div().text_xs().text_color(rgb(p.muted)).child(if busy {
+                    "Updating host setting…"
+                } else {
+                    "Saved on this host."
+                }));
+            }
+        } else {
+            card = card.child("Repository hooks");
+            if busy {
+                card = card.child("Reading host setting…");
+            } else if self.client.is_none() {
+                card = card.child("Connect to this host to change worktree hook trust.");
+            }
+        }
+        if let Some(error) = &state.hooks_error {
+            card = card.child(arcade::banner(
+                p,
+                Tone::Warning,
+                "WORKTREE HOOKS",
+                error.clone(),
+                cx,
+            ));
+        }
+        if !busy
+            && self.client.is_some()
+            && (state.hooks_error.is_some() || state.hooks_status.is_none())
+        {
+            let host = self.preview_host();
+            card = card.child(
+                button("worktree-hooks-read", "Refresh").on_click(cx.listener(
+                    move |app, _, window, cx| {
+                        if app.preview_host() == host && app.screen == Screen::Settings {
+                            app.send_worktree_hooks_access(None, window, cx);
                         }
                     },
                 )),

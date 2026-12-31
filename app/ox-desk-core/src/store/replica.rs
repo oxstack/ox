@@ -82,6 +82,12 @@ pub struct Remote {
     pub(super) git_diff_scopes: bool,
     pub(super) session_git_diff_scopes: HashMap<String, bool>,
     pub(super) git_diff: Option<GitDiffState>,
+    pub(super) pr_watch: bool,
+    pub(super) session_pr_watch: HashMap<String, bool>,
+    pub(super) project_actions: bool,
+    pub(super) transcript_search: bool,
+    pub(super) quota_resume: bool,
+    pub(super) session_quota_resume: HashMap<String, bool>,
 }
 
 /// Cached host-generated Git diff state for the open review workspace on Desktop and Mobile.
@@ -265,6 +271,12 @@ impl Store {
             git_diff_scopes: false,
             session_git_diff_scopes: HashMap::new(),
             git_diff: None,
+            pr_watch: false,
+            session_pr_watch: HashMap::new(),
+            project_actions: false,
+            transcript_search: false,
+            quota_resume: false,
+            session_quota_resume: HashMap::new(),
         };
         Self::with_link(profile, Link::Host(Box::new(remote)))
     }
@@ -377,6 +389,75 @@ impl Store {
             .get(id)
             .and_then(|m| m.get(key))
             .filter(|v| !v.is_null())
+    }
+    pub fn set_wave2_capabilities(
+        &mut self,
+        pr_watch: bool,
+        project_actions: bool,
+        transcript_search: bool,
+        quota_resume: bool,
+    ) {
+        if let Link::Host(remote) = &mut self.link {
+            remote.pr_watch = pr_watch;
+            remote.project_actions = project_actions;
+            remote.transcript_search = transcript_search;
+            remote.quota_resume = quota_resume;
+        }
+    }
+    pub fn supports_pr_watch(&self) -> bool {
+        self.supports_pr_watch_for(self.selected())
+    }
+    pub fn supports_pr_watch_for(&self, thread: Option<&str>) -> bool {
+        let Some(remote) = self.remote() else {
+            return false;
+        };
+        match thread {
+            Some(id) => remote
+                .session_pr_watch
+                .get(id)
+                .copied()
+                .unwrap_or(remote.pr_watch),
+            None => remote
+                .detail
+                .get("pr_watch")
+                .and_then(Value::as_bool)
+                .unwrap_or(remote.pr_watch),
+        }
+    }
+    pub fn supports_project_actions(&self) -> bool {
+        self.remote().is_some_and(|r| r.project_actions)
+    }
+    pub fn supports_transcript_search(&self) -> bool {
+        self.remote().is_some_and(|r| r.transcript_search)
+    }
+    pub fn supports_quota_resume(&self) -> bool {
+        self.supports_quota_resume_for(self.selected())
+    }
+    pub fn supports_quota_resume_for(&self, thread: Option<&str>) -> bool {
+        let Some(remote) = self.remote() else {
+            return false;
+        };
+        match thread {
+            Some(id) => remote
+                .session_quota_resume
+                .get(id)
+                .copied()
+                .unwrap_or(remote.quota_resume),
+            None => remote
+                .detail
+                .get("quota_resume")
+                .and_then(Value::as_bool)
+                .unwrap_or(remote.quota_resume),
+        }
+    }
+    pub fn pr_watch(&self, id: &str) -> Option<crate::pr_watch::PrWatchView> {
+        serde_json::from_value(self.session_mark(id, "pr_watch_state")?.clone()).ok()
+    }
+    pub fn quota_resume(&self, id: &str) -> Option<crate::quota_resume::QuotaResumeView> {
+        serde_json::from_value(self.session_mark(id, "quota_resume_state")?.clone()).ok()
+    }
+    pub fn cache_compaction(&self, id: &str) -> Option<crate::quota_resume::CacheCompactionView> {
+        serde_json::from_value(self.session_mark(id, "cache_compaction")?.clone()).ok()
     }
     pub fn is_host_client(&self) -> bool {
         self.remote().is_some()
@@ -1828,6 +1909,8 @@ impl Store {
                 r.resume_access.clear();
                 r.access_choices.clear();
                 r.session_git_diff_scopes.clear();
+                r.session_pr_watch.clear();
+                r.session_quota_resume.clear();
                 for session in sessions {
                     self.apply_session(session);
                 }
@@ -2168,6 +2251,9 @@ impl Store {
             "linked_workers",
             "memory_attachment",
             "move",
+            "pr_watch_state",
+            "quota_resume_state",
+            "cache_compaction",
         ]
         .into_iter()
         .filter_map(|k| Some((k.to_owned(), data.get(k)?.clone())))
@@ -2187,10 +2273,26 @@ impl Store {
         }
         match data.get("git_diff_scopes").and_then(Value::as_bool) {
             Some(supported) => {
-                r.session_git_diff_scopes.insert(id, supported);
+                r.session_git_diff_scopes.insert(id.clone(), supported);
             }
             None => {
                 r.session_git_diff_scopes.remove(&id);
+            }
+        }
+        match data.get("pr_watch").and_then(Value::as_bool) {
+            Some(supported) => {
+                r.session_pr_watch.insert(id.clone(), supported);
+            }
+            None => {
+                r.session_pr_watch.remove(&id);
+            }
+        }
+        match data.get("quota_resume").and_then(Value::as_bool) {
+            Some(supported) => {
+                r.session_quota_resume.insert(id, supported);
+            }
+            None => {
+                r.session_quota_resume.remove(&id);
             }
         }
     }

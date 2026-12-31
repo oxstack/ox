@@ -50,6 +50,12 @@ pub fn target(action: &Action) -> Target<'_> {
         | RenameThread(id, _)
         | YoloGrant(id, _)
         | LinkedShellGrant(id, _)
+        | WatchPr(id, _)
+        | StopWatchingPr(id, _)
+        | InvestigatePr(id)
+        | ArmQuotaResume(id, _)
+        | CancelQuotaResume(id)
+        | CompactThread(id)
         | DismissError(id) => Target::Conversation(id),
         StartWorker(s) => Target::Conversation(&s.parent),
         StartHandoff(s) => Target::Conversation(&s.source),

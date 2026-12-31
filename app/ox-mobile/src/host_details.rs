@@ -26,6 +26,7 @@ use ox_host_web::{
 use std::io;
 
 mod policy;
+pub(crate) use policy::{cache_compaction_settings_card, suggest_cache_ttl_compaction};
 pub(crate) mod service;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

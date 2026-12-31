@@ -49,6 +49,8 @@ pub(crate) fn starts_work(action: &Action) -> bool {
             | Action::ExecuteCommand(_)
             | Action::NativeCommand(..)
             | Action::PaletteCommand(..)
+            | Action::InvestigatePr(_)
+            | Action::CompactThread(_)
     )
 }
 

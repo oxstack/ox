@@ -93,6 +93,8 @@ mod tests {
             workers: None,
             yolo_grant_folders: Vec::new(),
             new_session: None,
+            repo_actions: Vec::new(),
+            worktree_hooks: None,
         };
         assert_eq!(github_repo_seed(&project), "oxstack/ox");
 

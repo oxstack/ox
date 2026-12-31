@@ -4,6 +4,7 @@ mod legacy;
 mod rows;
 mod transfer;
 mod workspace_preview;
+mod worktree_hooks;
 use crate::provider::{
     CodeoxConfig, MAX_CONFIG_BYTES, RelayError, SavedKeys, alias_for, process_env,
 };
@@ -60,6 +61,9 @@ async fn handle(home: &Path, request: Request) -> Result<Value, RelayError> {
         Request::WorkspacePreview { enabled } => Ok(serde_json::to_value(
             workspace_preview::apply(home, enabled)?,
         )?),
+        Request::WorktreeHooks { enabled } => {
+            Ok(serde_json::to_value(worktree_hooks::apply(home, enabled)?)?)
+        }
         Request::ReadRows => {
             let _lock = setup::lock_config(home)?;
             Ok(serde_json::to_value(rows::read(home)?)?)

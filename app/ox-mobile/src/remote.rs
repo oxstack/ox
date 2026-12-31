@@ -689,13 +689,45 @@ pub(crate) fn new_scratch(client: PairedClient) -> io::Result<PathBuf> {
     })
 }
 
+pub(crate) enum WorktreeCreateOutcome {
+    Created(PathBuf),
+    ApprovalRequired(Vec<ox_desk_core::host_protocol::HookApprovalPrompt>),
+}
+
+pub(crate) enum WorktreeRemoveOutcome {
+    Removed,
+    ApprovalRequired(Vec<ox_desk_core::host_protocol::HookApprovalPrompt>),
+}
+
 /// Ask the paired host for a Git worktree of `project`, started from its committed
 /// `HEAD`. The path it returns is an ordinary checkout for the next subscribe.
+#[allow(dead_code)]
 pub(crate) fn new_worktree(
     client: PairedClient,
     project: PathBuf,
     name: Option<String>,
 ) -> io::Result<PathBuf> {
+    match new_worktree_with_hooks(client, project, name, Vec::new(), false)? {
+        WorktreeCreateOutcome::Created(path) => Ok(path),
+        WorktreeCreateOutcome::ApprovalRequired(hooks) => {
+            let first = hooks
+                .first()
+                .map_or("setup hook", |h| h.command_display.as_str());
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("Repository worktree setup hook ({first}) requires SHA-256 approval."),
+            ))
+        }
+    }
+}
+
+pub(crate) fn new_worktree_with_hooks(
+    client: PairedClient,
+    project: PathBuf,
+    name: Option<String>,
+    approved_hooks: Vec<String>,
+    skip_hooks: bool,
+) -> io::Result<WorktreeCreateOutcome> {
     let mut link = Link::open(&client)?;
     if !link.directory.support.worktrees {
         return Err(io::Error::new(
@@ -710,12 +742,19 @@ pub(crate) fn new_worktree(
             id: id.clone(),
             project,
             name,
+            approved_hooks,
+            skip_hooks,
         },
     )?;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         match read_frame_until(&mut link, deadline)? {
-            Server::Worktree { id: got, path, .. } if got == id => return Ok(path),
+            Server::Worktree { id: got, path, .. } if got == id => {
+                return Ok(WorktreeCreateOutcome::Created(path));
+            }
+            Server::WorktreeHookApprovalRequired { id: got, hooks, .. } if got == id => {
+                return Ok(WorktreeCreateOutcome::ApprovalRequired(hooks));
+            }
             Server::Error { id: got, message } if got.as_deref().is_none_or(|got| got == id) => {
                 return Err(io::Error::other(message));
             }
@@ -748,12 +787,35 @@ pub(crate) fn worktrees(
 
 /// Remove one worktree, keeping its branch. `force` discards uncommitted and ignored
 /// files in it.
+#[allow(dead_code)]
 pub(crate) fn remove_worktree(
     client: PairedClient,
     project: PathBuf,
     path: PathBuf,
     force: bool,
 ) -> io::Result<()> {
+    match remove_worktree_with_hooks(client, project, path, force, Vec::new(), false)? {
+        WorktreeRemoveOutcome::Removed => Ok(()),
+        WorktreeRemoveOutcome::ApprovalRequired(hooks) => {
+            let first = hooks
+                .first()
+                .map_or("cleanup hook", |h| h.command_display.as_str());
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("Repository worktree cleanup hook ({first}) requires SHA-256 approval."),
+            ))
+        }
+    }
+}
+
+pub(crate) fn remove_worktree_with_hooks(
+    client: PairedClient,
+    project: PathBuf,
+    path: PathBuf,
+    force: bool,
+    approved_hooks: Vec<String>,
+    skip_hooks: bool,
+) -> io::Result<WorktreeRemoveOutcome> {
     let mut link = Link::open(&client)?;
     if !link.directory.support.worktrees {
         return Err(io::Error::new(
@@ -769,18 +831,90 @@ pub(crate) fn remove_worktree(
             project,
             path,
             force,
+            approved_hooks,
+            skip_hooks,
         },
     )?;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         match read_frame_until(&mut link, deadline)? {
-            Server::WorktreeRemoved { id: got, .. } if got == id => return Ok(()),
+            Server::WorktreeRemoved { id: got, .. } if got == id => {
+                return Ok(WorktreeRemoveOutcome::Removed);
+            }
+            Server::WorktreeHookApprovalRequired { id: got, hooks, .. } if got == id => {
+                return Ok(WorktreeRemoveOutcome::ApprovalRequired(hooks));
+            }
             Server::Error { id: got, message } if got.as_deref().is_none_or(|got| got == id) => {
                 return Err(io::Error::other(message));
             }
             _ => {}
         }
     }
+}
+
+/// Run a repository action declared in `[actions.<name>]` on the paired host.
+pub(crate) fn run_project_action(
+    client: PairedClient,
+    project: PathBuf,
+    checkout: Option<PathBuf>,
+    action: String,
+    automatic: bool,
+    approved_sha256: Option<String>,
+) -> io::Result<ox_desk_core::host_protocol::ProjectActionOutcome> {
+    read_project(&client, &project, |link| {
+        if !link
+            .hello
+            .caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::PROJECT_ACTIONS_CAPABILITY)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Update OX on this host to run repository actions.",
+            ));
+        }
+        let id = request_id("mobile-project-action")?;
+        let frame = Client::RunProjectAction {
+            id: id.clone(),
+            project: project.clone(),
+            checkout: checkout.clone(),
+            action: action.clone(),
+            automatic,
+            approved_sha256: approved_sha256.clone(),
+        };
+        link.request_with_timeout(&frame, &id, Duration::from_secs(125), |frame| match frame {
+            Server::ProjectActionResult { outcome, .. } => Some(Ok(outcome)),
+            Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+            _ => None,
+        })
+    })
+}
+
+/// Query full-text session transcripts on the paired host.
+pub(crate) fn search_transcripts(
+    client: PairedClient,
+    query: ox_desk_core::transcript_search::TranscriptSearchQuery,
+) -> io::Result<Vec<ox_desk_core::transcript_search::TranscriptSearchHit>> {
+    read(&client, true, |link| {
+        if !link
+            .hello
+            .caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::TRANSCRIPT_SEARCH_CAPABILITY)
+        {
+            return Ok(Vec::new());
+        }
+        let id = request_id("mobile-transcript-search")?;
+        let frame = Client::SearchTranscripts {
+            id: id.clone(),
+            query: query.clone(),
+        };
+        link.request_with_timeout(&frame, &id, Duration::from_secs(15), |frame| match frame {
+            Server::TranscriptSearch { hits, .. } => Some(Ok(hits)),
+            Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+            _ => None,
+        })
+    })
 }
 
 /// Read a bounded preview of a workspace file or directory from the paired host.
@@ -1682,6 +1816,22 @@ fn subscribe_link_after_classified(
             .caps
             .iter()
             .any(|cap| cap == ox_desk_core::host_protocol::GIT_DIFF_SCOPES_CAPABILITY),
+        pr_watch: link
+            .caps
+            .iter()
+            .any(|cap| cap == ox_desk_core::host_protocol::PR_WATCH_CAPABILITY),
+        project_actions: link
+            .caps
+            .iter()
+            .any(|cap| cap == ox_desk_core::host_protocol::PROJECT_ACTIONS_CAPABILITY),
+        transcript_search: link
+            .caps
+            .iter()
+            .any(|cap| cap == ox_desk_core::host_protocol::TRANSCRIPT_SEARCH_CAPABILITY),
+        quota_resume: link
+            .caps
+            .iter()
+            .any(|cap| cap == ox_desk_core::host_protocol::QUOTA_RESUME_CAPABILITY),
         after,
         terminal: false,
     }

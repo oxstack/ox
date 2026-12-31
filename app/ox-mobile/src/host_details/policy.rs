@@ -702,6 +702,68 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
         .child(super::confirm_terminal_card(app, cx))
 }
 
+pub(crate) fn suggest_cache_ttl_compaction(app: &Mobile) -> bool {
+    app.details
+        .policy
+        .behavior
+        .map_or(true, |b| b.suggest_cache_ttl_compaction)
+}
+
+pub(crate) fn cache_compaction_settings_card(app: &Mobile, cx: &mut Context<Mobile>) -> gpui::Div {
+    use gpui_component::switch::Switch;
+    let palette = Palette::get(cx);
+    let state = &app.details.policy;
+    let busy = state.behavior_request.is_some();
+    let current = state.behavior;
+    let checked = current.map_or(true, |b| b.suggest_cache_ttl_compaction);
+    let mut card = arcade::card(palette)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .min_h(gpui::px(arcade::TOUCH_TARGET))
+                .child(
+                    Switch::new("prompt-cache-idle-compaction")
+                        .label("Prompt-cache idle compaction")
+                        .checked(checked)
+                        .disabled(busy || current.is_none())
+                        .on_change(cx.listener(|app, enabled: &bool, window, cx| {
+                            let Some(current) = app.details.policy.behavior else {
+                                return;
+                            };
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            save_behavior(
+                                app,
+                                current,
+                                Behavior {
+                                    suggest_cache_ttl_compaction: *enabled,
+                                    ..current
+                                },
+                                window,
+                                cx,
+                            );
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(palette.muted))
+                .child("Suggest compacting idle threads over 150k tokens before the prompt cache expires. Compaction never runs automatically."),
+        );
+    if current.is_none() && !busy && app.client.is_some() {
+        card = card.child(
+            button("refresh-cache-compaction-setting", "Load setting").on_click(cx.listener(
+                |app, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    read_behavior(app, window, cx);
+                },
+            )),
+        );
+    }
+    card
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

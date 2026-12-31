@@ -47,6 +47,10 @@ fn answers(frame: &Server) -> Option<&str> {
         | Server::Worktree { id, .. }
         | Server::Worktrees { id, .. }
         | Server::WorktreeRemoved { id, .. }
+        | Server::WorktreeHookApprovalRequired { id, .. }
+        | Server::ProjectActionResult { id, .. }
+        | Server::RepoHooksApproved { id, .. }
+        | Server::TranscriptSearch { id, .. }
         | Server::Projects { id, .. }
         | Server::Routines { id, .. }
         | Server::WorkspaceFile { id, .. }

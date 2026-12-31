@@ -17,9 +17,9 @@ use crate::{
     session_tree::{self, FoldState, ParentLookup, Role, TreeCounts, TreeInput, TreeRow},
 };
 use gpui::{
-    App, AppContext, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
-    div, prelude::FluentBuilder, px, rgb,
+    App, AppContext, Context, Entity, Focusable as _, FontWeight, HighlightStyle,
+    InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
+    Styled as _, StyledText, Subscription, Task, Window, div, prelude::FluentBuilder, px, rgb,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _,
@@ -103,6 +103,9 @@ pub(crate) struct Catalog {
     resuming: bool,
     pending: Option<PendingOpen>,
     dismissed_disconnect: Option<String>,
+    transcript_task: Option<Task<()>>,
+    transcript_query: String,
+    transcript_hits: Vec<ox_desk_core::transcript_search::TranscriptSearchHit>,
     _search: Subscription,
 }
 
@@ -161,6 +164,8 @@ impl Catalog {
             if matches!(event, gpui_component::input::InputEvent::Change) {
                 app.catalog.query = input.read(cx).value();
                 app.catalog.reset_query();
+                app.catalog
+                    .schedule_transcript_search(app.client.clone(), cx);
             }
             cx.notify();
         });
@@ -191,8 +196,74 @@ impl Catalog {
             resuming: false,
             pending: None,
             dismissed_disconnect: None,
+            transcript_task: None,
+            transcript_query: String::new(),
+            transcript_hits: Vec::new(),
             _search: subscription,
         }
+    }
+
+    fn schedule_transcript_search(
+        &mut self,
+        client: Option<PairedClient>,
+        cx: &mut Context<Mobile>,
+    ) {
+        self.transcript_task = None;
+        let trimmed = self.query.trim().to_owned();
+        if trimmed.is_empty() {
+            if !self.transcript_hits.is_empty() || !self.transcript_query.is_empty() {
+                self.transcript_query.clear();
+                self.transcript_hits.clear();
+                self.invalidate_rows();
+            }
+            return;
+        }
+        let Some(client) = client else {
+            return;
+        };
+        let token = self.token;
+        self.transcript_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(140))
+                .await;
+            let expected = trimmed.clone();
+            let bg = cx.background_spawn(async move {
+                remote::search_transcripts(
+                    client,
+                    ox_desk_core::transcript_search::TranscriptSearchQuery {
+                        query: trimmed,
+                        project: None,
+                        scope: None,
+                        include_all_projects: true,
+                        limit: Some(20),
+                    },
+                )
+            });
+            let result = bg.await;
+            let _ = this.update(cx, |app, cx| {
+                if app.catalog.token != token || app.catalog.query.trim() != expected {
+                    return;
+                }
+                app.catalog.transcript_query = expected.to_lowercase();
+                app.catalog.transcript_hits = result.unwrap_or_default();
+                app.catalog.invalidate_rows();
+                cx.notify();
+            });
+        }));
+    }
+
+    fn snippet_for(
+        &self,
+        scope: &Scope,
+        id: &str,
+    ) -> Option<&ox_desk_core::transcript_search::TranscriptSearchHit> {
+        let needle = self.query.trim().to_lowercase();
+        if needle.is_empty() || self.transcript_query != needle {
+            return None;
+        }
+        self.transcript_hits
+            .iter()
+            .find(|h| h.scope == *scope && h.thread_id == id && !h.snippet.trim().is_empty())
     }
 
     pub(crate) fn pending(&self) -> Option<&PendingOpen> {
@@ -649,6 +720,9 @@ impl Catalog {
         self.token = self.token.wrapping_add(1);
         let _ = self.startup.take();
         let _ = self.watch.take();
+        self.transcript_task = None;
+        self.transcript_query.clear();
+        self.transcript_hits.clear();
         self.backoff = Backoff::default();
         self.retry_timer = None;
         self.resuming = false;
@@ -982,6 +1056,12 @@ impl Catalog {
         self.reset_query();
     }
 
+    pub(crate) fn clear_transcript_hits(&mut self) {
+        self.transcript_task = None;
+        self.transcript_query.clear();
+        self.transcript_hits.clear();
+    }
+
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     pub(crate) fn fixture_search(
         &self,
@@ -996,6 +1076,7 @@ impl Catalog {
 
     pub(crate) fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Mobile>) {
         self.query = "".into();
+        self.clear_transcript_hits();
         self.search
             .update(cx, |input, cx| input.set_value("", window, cx));
     }
@@ -1429,6 +1510,10 @@ impl Catalog {
                                             .truncate()
                                             .text_color(rgb(palette.muted))
                                             .child(format!("{} · {}", row.project, row.route)),
+                                    )
+                                    .when_some(
+                                        self.snippet_for(&row.scope, &row.id),
+                                        |item, hit| item.child(render_snippet_line(palette, hit)),
                                     ),
                             )
                             .when(has_children, |col| {
@@ -1567,7 +1652,24 @@ impl Catalog {
                                 .truncate()
                                 .text_color(rgb(palette.muted))
                                 .child(format!("{} · {}", row.project, row.route)),
-                        ),
+                        )
+                        .when_some(self.snippet_for(&row.scope, &row.id), |item, hit| {
+                            item.child(
+                                div()
+                                    .pl(px(22.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .min_w_0()
+                                    .child(arcade::status_pill(
+                                        palette,
+                                        Tone::Accent,
+                                        row.scope.route.runtime.name().to_ascii_uppercase(),
+                                        cx,
+                                    ))
+                                    .child(render_snippet_text(palette, hit)),
+                            )
+                        }),
                 )
                 .when(has_children, |card| {
                     card.child(div().h(px(1.)).w_full().bg(rgb(palette.line)))
@@ -1720,10 +1822,16 @@ impl Catalog {
                     scope.route.runtime.name(),
                 ],
             );
+            let transcript_matched = !needle.is_empty()
+                && self.transcript_query == needle
+                && self
+                    .transcript_hits
+                    .iter()
+                    .any(|h| h.scope == *scope && h.thread_id == *id);
             // The filter reads the same signed status and waiting set the row
             // draws, never anything this screen inferred.
             let matched = (live || self.filter == Filter::All)
-                && text_matches
+                && (text_matches || transcript_matched)
                 && self.filter.keeps(&session.status, waiting);
             let (role, origin) = session_tree::classify_session(lineage);
             let parent = session_tree::parent_lookup(
@@ -1783,6 +1891,26 @@ impl Catalog {
                     })
                     .map(|((scope, _), row)| make_row(scope, row, row, false)),
             );
+            if !needle.is_empty() && self.transcript_query == needle {
+                let mut seen: HashSet<_> = inputs.iter().map(|i| i.key.clone()).collect();
+                for hit in &self.transcript_hits {
+                    if self.archived_id(&hit.scope, &hit.thread_id)
+                        || !seen.insert((hit.scope.clone(), hit.thread_id.clone()))
+                    {
+                        continue;
+                    }
+                    let synth = SessionView {
+                        id: hit.thread_id.clone(),
+                        title: hit.title.clone(),
+                        parent: hit.parent_thread_id.clone(),
+                        status: "idle".into(),
+                        updated_at: hit.updated_at,
+                        capabilities: vec!["open".into()],
+                        detail: serde_json::Value::Null,
+                    };
+                    inputs.push(make_row(&hit.scope, &synth, &synth, false));
+                }
+            }
         }
         session_tree::add_anchors(
             &mut inputs,
@@ -1795,6 +1923,49 @@ impl Catalog {
         );
         session_tree::build_tree(inputs, self.sort, filtering, &self.fold)
     }
+}
+
+fn render_snippet_text(
+    palette: Palette,
+    hit: &ox_desk_core::transcript_search::TranscriptSearchHit,
+) -> gpui::Div {
+    let hl: Vec<_> = hit
+        .highlights
+        .iter()
+        .filter(|sp| {
+            sp.start < sp.end
+                && sp.end <= hit.snippet.len()
+                && hit.snippet.is_char_boundary(sp.start)
+                && hit.snippet.is_char_boundary(sp.end)
+        })
+        .map(|sp| {
+            (
+                sp.start..sp.end,
+                HighlightStyle {
+                    color: Some(rgb(palette.accent).into()),
+                    font_weight: Some(FontWeight::SEMIBOLD),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    div()
+        .flex_1()
+        .min_w_0()
+        .truncate()
+        .text_xs()
+        .text_color(rgb(palette.muted))
+        .child(StyledText::new(hit.snippet.clone()).with_highlights(hl))
+}
+
+fn render_snippet_line(
+    palette: Palette,
+    hit: &ox_desk_core::transcript_search::TranscriptSearchHit,
+) -> gpui::Div {
+    div()
+        .pl(px(22.))
+        .min_w_0()
+        .child(render_snippet_text(palette, hit))
 }
 
 /// The border a project card or row takes for its live state.

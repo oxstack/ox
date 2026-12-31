@@ -283,6 +283,8 @@ fn project(
             workers,
             new_session,
             yolo_grant_folders: Vec::new(),
+            repo_actions: Vec::new(),
+            worktree_hooks: None,
         },
         extra: fields,
     })

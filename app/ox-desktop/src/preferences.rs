@@ -541,8 +541,10 @@ impl Preferences {
                 hosts.search = None;
             });
         }
-        if matches!(page, Page::NewThreads | Page::Sessions | Page::About)
-            && self.link.remote().is_some()
+        if matches!(
+            page,
+            Page::NewThreads | Page::Sessions | Page::About | Page::Accounts
+        ) && self.link.remote().is_some()
         {
             self.refresh_remote_behavior(cx);
         }
@@ -1683,6 +1685,41 @@ impl Preferences {
                     }),
                 ))),
             )
+            .child(self.target(
+                p,
+                rail::SearchField::CacheTtlCompaction,
+                card(
+                    "Prompt-cache TTL compaction",
+                    "Suggest compacting idle threads over 150k tokens before the prompt cache expires. Compaction never runs automatically.",
+                )
+                .child(match self.host_behavior(p, cx) {
+                    Ok(current) => self
+                        .host_choices(
+                            "Compaction prompt",
+                            &[
+                                (
+                                    "Show compaction chip",
+                                    behavior::Behavior {
+                                        suggest_cache_ttl_compaction: true,
+                                        ..current
+                                    },
+                                ),
+                                (
+                                    "Off",
+                                    behavior::Behavior {
+                                        suggest_cache_ttl_compaction: false,
+                                        ..current
+                                    },
+                                ),
+                            ],
+                            current,
+                            p,
+                            cx,
+                        )
+                        .into_any_element(),
+                    Err(loading) => loading,
+                }),
+            ))
     }
     fn detected_endpoint_card(&self, id: &str, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
         let probe = self.detected_endpoints.get(id)?;

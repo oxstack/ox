@@ -85,6 +85,19 @@ pub(crate) fn encode_for(
         Server::Processes { processes, .. } => {
             processes.retain(|process| supports_route(version, &process.scope.route));
         }
+        Server::WorktreeHookApprovalRequired { id, hooks, .. }
+            if !client_capabilities.is_some_and(|caps| {
+                caps.contains(ox_desk_core::host_protocol::PROJECT_ACTIONS_CAPABILITY)
+            }) =>
+        {
+            let first = hooks.first().map_or("worktree hook", |h| h.label.as_str());
+            frame = Server::Error {
+                id: Some(id.clone()),
+                message: format!(
+                    "This repository defines unapproved [worktrees] hooks ({first}). Update this OX app to approve their SHA-256 digests, or enable [host] trust_repo_worktree_hooks = true in codeox.toml."
+                ),
+            };
+        }
         Server::Opened { scope, .. }
         | Server::Discovered { scope, .. }
         | Server::Delta { scope, .. }

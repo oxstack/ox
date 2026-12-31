@@ -119,6 +119,10 @@ pub(crate) struct Access {
     hello: Option<u32>,
     client_capabilities: bool,
     git_diff_scopes: bool,
+    pr_watch: bool,
+    project_actions: bool,
+    transcript_search: bool,
+    quota_resume: bool,
     ready: bool,
     projects: HashSet<PathBuf>,
     routes: HashSet<Route>,
@@ -161,6 +165,18 @@ impl Access {
                     self.git_diff_scopes = capabilities
                         .iter()
                         .any(|c| c == ox_desk_core::host_protocol::GIT_DIFF_SCOPES_CAPABILITY);
+                    self.pr_watch = capabilities
+                        .iter()
+                        .any(|c| c == ox_desk_core::host_protocol::PR_WATCH_CAPABILITY);
+                    self.project_actions = capabilities
+                        .iter()
+                        .any(|c| c == ox_desk_core::host_protocol::PROJECT_ACTIONS_CAPABILITY);
+                    self.transcript_search = capabilities
+                        .iter()
+                        .any(|c| c == ox_desk_core::host_protocol::TRANSCRIPT_SEARCH_CAPABILITY);
+                    self.quota_resume = capabilities
+                        .iter()
+                        .any(|c| c == ox_desk_core::host_protocol::QUOTA_RESUME_CAPABILITY);
                     self.ready = true;
                     self.projects = projects.into_iter().collect();
                     self.routes = routes.into_iter().collect();
@@ -252,6 +268,36 @@ impl Access {
             && id.len() <= 96
         {
             return Some((Some(id.clone()), EDIT_PROJECT_SIGNED.into()));
+        }
+        if let Client::RunProjectAction { id, .. } | Client::ApproveRepoHook { id, .. } = req
+            && self.ready
+            && !id.is_empty()
+            && id.len() <= 96
+            && !self.project_actions
+        {
+            return Some((
+                Some(id.clone()),
+                "Update OX on this host to run repository actions or approve worktree hooks."
+                    .into(),
+            ));
+        }
+        if let Client::SearchTranscripts { id, query } = req
+            && self.ready
+            && !id.is_empty()
+            && id.len() <= 96
+        {
+            if !self.transcript_search {
+                return Some((
+                    Some(id.clone()),
+                    "Update OX on this host to search conversation transcripts.".into(),
+                ));
+            }
+            if !query.is_valid() {
+                return Some((
+                    Some(id.clone()),
+                    "Enter a valid transcript search query of up to 512 bytes.".into(),
+                ));
+            }
         }
         if let Client::ReadWorkspaceFile {
             id,
@@ -363,6 +409,23 @@ impl Access {
             {
                 "Enter a valid Git branch or worker ID without leading dashes or '..'.".into()
             }
+            Action::WatchPr(..) | Action::StopWatchingPr(..) | Action::InvestigatePr(_)
+                if !self.pr_watch =>
+            {
+                "Update OX on this host to watch GitHub pull requests.".into()
+            }
+            Action::WatchPr(thread, spec)
+                if thread.is_empty() || thread.len() > 256 || !spec.is_valid() =>
+            {
+                "Provide a valid pull request identifier and poll settings.".into()
+            }
+            Action::ArmQuotaResume(..)
+            | Action::CancelQuotaResume(_)
+            | Action::CompactThread(_)
+                if !self.quota_resume =>
+            {
+                "Update OX on this host to use quota auto-resume or idle compaction.".into()
+            }
             _ if self.class == crate::admin::DeviceClass::Desktop => {
                 "This action is unavailable over a remote desktop connection.".into()
             }
@@ -452,11 +515,18 @@ impl Access {
             // A worktree is a session's checkout, like a scratch folder: not configuration.
             // The host records the path before it answers, so the client's next
             // connection lists it in the Hello and may subscribe to it.
-            Client::NewWorktree { id, project, name }
-                if self.ready
-                    && !id.is_empty()
-                    && id.len() <= 96
-                    && name.as_ref().is_none_or(|n| n.len() <= 128) =>
+            Client::NewWorktree {
+                id,
+                project,
+                name,
+                approved_hooks,
+                ..
+            } if self.ready
+                && !id.is_empty()
+                && id.len() <= 96
+                && name.as_ref().is_none_or(|n| n.len() <= 128)
+                && approved_hooks.len() <= 32
+                && approved_hooks.iter().all(|h| h.len() <= 128) =>
             {
                 self.projects.contains(project)
                     || app
@@ -476,8 +546,18 @@ impl Access {
                         .any(|s| &s.project == project)
             }
             Client::RemoveWorktree {
-                id, project, path, ..
-            } if self.ready && !id.is_empty() && id.len() <= 96 && !path.as_os_str().is_empty() => {
+                id,
+                project,
+                path,
+                approved_hooks,
+                ..
+            } if self.ready
+                && !id.is_empty()
+                && id.len() <= 96
+                && !path.as_os_str().is_empty()
+                && approved_hooks.len() <= 32
+                && approved_hooks.iter().all(|h| h.len() <= 128) =>
+            {
                 self.projects.contains(project)
                     || app
                         .discovered
@@ -485,6 +565,57 @@ impl Access {
                         .unwrap()
                         .iter()
                         .any(|s| &s.project == project)
+            }
+            Client::RunProjectAction {
+                id,
+                project,
+                action,
+                approved_sha256,
+                ..
+            } if self.ready
+                && self.project_actions
+                && !id.is_empty()
+                && id.len() <= 96
+                && !action.is_empty()
+                && action.len() <= 64
+                && approved_sha256.as_ref().is_none_or(|s| s.len() <= 128) =>
+            {
+                self.projects.contains(project)
+                    || app
+                        .discovered
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|s| &s.project == project)
+            }
+            Client::ApproveRepoHook {
+                id,
+                project,
+                sha256,
+            } if self.ready
+                && self.project_actions
+                && !id.is_empty()
+                && id.len() <= 96
+                && !sha256.is_empty()
+                && sha256.len() <= 32
+                && sha256.iter().all(|h| h.len() <= 128) =>
+            {
+                self.projects.contains(project)
+                    || app
+                        .discovered
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|s| &s.project == project)
+            }
+            Client::SearchTranscripts { id, query }
+                if self.ready
+                    && self.transcript_search
+                    && !id.is_empty()
+                    && id.len() <= 96
+                    && query.is_valid() =>
+            {
+                true
             }
             Client::ReadWorkspaceFile {
                 id,
@@ -588,6 +719,27 @@ impl Access {
                                 .as_ref()
                                 .is_none_or(|t| !t.is_empty() && t.len() <= 256)
                             && request.is_valid()
+                    }
+                    Action::WatchPr(thread, spec) => {
+                        self.pr_watch
+                            && approval.is_none()
+                            && !thread.is_empty()
+                            && thread.len() <= 256
+                            && spec.is_valid()
+                    }
+                    Action::StopWatchingPr(thread, _) | Action::InvestigatePr(thread) => {
+                        self.pr_watch
+                            && approval.is_none()
+                            && !thread.is_empty()
+                            && thread.len() <= 256
+                    }
+                    Action::ArmQuotaResume(thread, _)
+                    | Action::CancelQuotaResume(thread)
+                    | Action::CompactThread(thread) => {
+                        self.quota_resume
+                            && approval.is_none()
+                            && !thread.is_empty()
+                            && thread.len() <= 256
                     }
                     Action::YoloGrant(id, _) | Action::LinkedShellGrant(id, _) => {
                         approval.is_none() && !id.is_empty() && id.len() <= 512
@@ -1105,6 +1257,8 @@ mod tests {
                 id: "w1".into(),
                 project: scope.project.clone(),
                 name: Some("fix".into()),
+                approved_hooks: Vec::new(),
+                skip_hooks: false,
             }
         ));
         assert!(a.permit(
@@ -1121,6 +1275,8 @@ mod tests {
                 project: scope.project.clone(),
                 path: scope.project.join(".worktrees/fix"),
                 force: false,
+                approved_hooks: Vec::new(),
+                skip_hooks: false,
             }
         ));
         assert!(!a.permit(
@@ -1129,6 +1285,8 @@ mod tests {
                 id: "w4".into(),
                 project: "/elsewhere".into(),
                 name: None,
+                approved_hooks: Vec::new(),
+                skip_hooks: false,
             }
         ));
         assert!(!a.permit(

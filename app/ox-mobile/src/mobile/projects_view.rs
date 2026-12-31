@@ -185,6 +185,31 @@ enum RulesRoutePicker {
     Allowed,
 }
 
+#[derive(Clone)]
+pub(super) enum PendingMobileHooks {
+    CreateWorktree {
+        name: Option<String>,
+        hooks: Vec<ox_desk_core::host_protocol::HookApprovalPrompt>,
+    },
+    RemoveWorktree {
+        path: PathBuf,
+        force: bool,
+        hooks: Vec<ox_desk_core::host_protocol::HookApprovalPrompt>,
+    },
+    StartWorktreeThread {
+        source: PathBuf,
+        chosen: Option<Route>,
+        report: Option<ox_desk_core::error_report::ErrorReport>,
+        hooks: Vec<ox_desk_core::host_protocol::HookApprovalPrompt>,
+    },
+    ProjectAction {
+        project_folder: PathBuf,
+        action_name: String,
+        action_label: String,
+        prompt: ox_desk_core::host_protocol::HookApprovalPrompt,
+    },
+}
+
 #[derive(Default)]
 pub(super) struct ProjectsUi {
     open: Option<String>,
@@ -241,6 +266,8 @@ pub(super) struct ProjectsUi {
     /// The worktree just made here, offered as the place for a new thread.
     worktree_created: Option<PathBuf>,
     confirming_worktree: Option<PathBuf>,
+    pub(super) pending_hooks: Option<PendingMobileHooks>,
+    action_notice: Option<(Tone, String)>,
     /// When the host last answered with the Home on screen, while that saved
     /// copy is shown in place of the host's own replies.
     saved_at: Option<i64>,
@@ -705,6 +732,24 @@ impl Mobile {
     }
 
     fn create_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self
+            .projects_ui
+            .worktree_name
+            .as_ref()
+            .map(|field| field.text(cx))
+            .unwrap_or_default();
+        let name = defined::normalize_worktree_name(&raw);
+        self.create_worktree_with_hooks(name, Vec::new(), false, window, cx);
+    }
+
+    fn create_worktree_with_hooks(
+        &mut self,
+        name: Option<String>,
+        approved_hooks: Vec<String>,
+        skip_hooks: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(client) = self.client.clone().filter(|_| !self.busy) else {
             return;
         };
@@ -717,29 +762,32 @@ impl Mobile {
         else {
             return;
         };
-        let raw = self
-            .projects_ui
-            .worktree_name
-            .as_ref()
-            .map(|field| field.text(cx))
-            .unwrap_or_default();
-        let name = defined::normalize_worktree_name(&raw);
         self.projects_ui.confirming_worktree = None;
+        self.projects_ui.pending_hooks = None;
         self.projects_ui.worktree_action_error = None;
         self.projects_ui.worktree_created = None;
         self.busy = true;
         window.blur(cx);
-        let task = cx.background_spawn(async move { remote::new_worktree(client, source, name) });
+        let retry_name = name.clone();
+        let task = cx.background_spawn(async move {
+            remote::new_worktree_with_hooks(client, source, name, approved_hooks, skip_hooks)
+        });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
                 match result {
-                    Ok(path) => {
+                    Ok(remote::WorktreeCreateOutcome::Created(path)) => {
                         app.projects_ui.worktree_created = Some(path);
                         if let Some(field) = app.projects_ui.worktree_name.as_ref() {
                             field.set(String::new(), window, cx);
                         }
+                    }
+                    Ok(remote::WorktreeCreateOutcome::ApprovalRequired(hooks)) => {
+                        app.projects_ui.pending_hooks = Some(PendingMobileHooks::CreateWorktree {
+                            name: retry_name,
+                            hooks,
+                        });
                     }
                     Err(error) => app.projects_ui.worktree_action_error = Some(error.to_string()),
                 }
@@ -757,6 +805,18 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.remove_worktree_with_hooks(path, force, Vec::new(), false, window, cx);
+    }
+
+    fn remove_worktree_with_hooks(
+        &mut self,
+        path: PathBuf,
+        force: bool,
+        approved_hooks: Vec<String>,
+        skip_hooks: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(client) = self.client.clone().filter(|_| !self.busy) else {
             return;
         };
@@ -770,19 +830,122 @@ impl Mobile {
             return;
         };
         self.projects_ui.confirming_worktree = None;
+        self.projects_ui.pending_hooks = None;
         self.projects_ui.worktree_action_error = None;
         self.projects_ui.worktree_created = None;
         self.busy = true;
-        let task = cx
-            .background_spawn(async move { remote::remove_worktree(client, source, path, force) });
+        let retry_path = path.clone();
+        let task = cx.background_spawn(async move {
+            remote::remove_worktree_with_hooks(
+                client,
+                source,
+                path,
+                force,
+                approved_hooks,
+                skip_hooks,
+            )
+        });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
-                if let Err(error) = result {
-                    app.projects_ui.worktree_action_error = Some(error.to_string());
+                match result {
+                    Ok(remote::WorktreeRemoveOutcome::Removed) => {}
+                    Ok(remote::WorktreeRemoveOutcome::ApprovalRequired(hooks)) => {
+                        app.projects_ui.pending_hooks = Some(PendingMobileHooks::RemoveWorktree {
+                            path: retry_path,
+                            force,
+                            hooks,
+                        });
+                    }
+                    Err(error) => app.projects_ui.worktree_action_error = Some(error.to_string()),
                 }
                 app.load_worktrees(project.clone(), window, cx);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn run_mobile_project_action(
+        &mut self,
+        project_folder: PathBuf,
+        action_name: String,
+        action_label: String,
+        approved_sha256: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        self.projects_ui.pending_hooks = None;
+        self.projects_ui.action_notice = None;
+        self.busy = true;
+        let retry_folder = project_folder.clone();
+        let retry_name = action_name.clone();
+        let retry_label = action_label.clone();
+        let task = cx.background_spawn(async move {
+            remote::run_project_action(
+                client,
+                project_folder.clone(),
+                Some(project_folder),
+                action_name,
+                false,
+                approved_sha256,
+            )
+        });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                app.busy = false;
+                match result {
+                    Ok(ox_desk_core::host_protocol::ProjectActionOutcome::Completed {
+                        exit_code,
+                        output,
+                        host,
+                        duration_ms,
+                    }) => {
+                        let where_str = host
+                            .as_deref()
+                            .map(|h| format!(" on {h}"))
+                            .unwrap_or_default();
+                        let snippet = output
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| format!(": {s}"))
+                            .unwrap_or_default();
+                        if exit_code == Some(0) {
+                            app.projects_ui.action_notice = Some((
+                                Tone::Success,
+                                format!(
+                                    "{retry_label}{where_str} finished in {duration_ms}ms{snippet}"
+                                ),
+                            ));
+                        } else {
+                            let code = exit_code.map_or("signal".into(), |c| c.to_string());
+                            app.projects_ui.action_notice = Some((
+                                Tone::Error,
+                                format!("{retry_label}{where_str} exited ({code}){snippet}"),
+                            ));
+                        }
+                    }
+                    Ok(ox_desk_core::host_protocol::ProjectActionOutcome::ApprovalRequired {
+                        prompt,
+                    }) => {
+                        app.projects_ui.pending_hooks = Some(PendingMobileHooks::ProjectAction {
+                            project_folder: retry_folder,
+                            action_name: retry_name,
+                            action_label: retry_label,
+                            prompt,
+                        });
+                    }
+                    Err(err) => {
+                        app.projects_ui.action_notice =
+                            Some((Tone::Error, format!("{retry_label} failed: {err}")));
+                    }
+                }
                 cx.notify();
             });
         }));
@@ -2777,15 +2940,43 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_worktree_thread_with_hooks(
+            source,
+            chosen,
+            report,
+            Vec::new(),
+            false,
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_worktree_thread_with_hooks(
+        &mut self,
+        source: PathBuf,
+        chosen: Option<Route>,
+        report: Option<ox_desk_core::error_report::ErrorReport>,
+        approved_hooks: Vec<String>,
+        skip_hooks: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(client) = self.client.clone().filter(|_| !self.busy) else {
             return;
         };
         let binding = client.local_pairing_id().to_owned();
         self.interrupt_tap();
+        self.projects_ui.pending_hooks = None;
         self.busy = true;
         self.error = None;
         let from = self.screen;
-        let task = cx.background_spawn(async move { remote::new_worktree(client, source, None) });
+        let retry_source = source.clone();
+        let retry_chosen = chosen.clone();
+        let retry_report = report.clone();
+        let task = cx.background_spawn(async move {
+            remote::new_worktree_with_hooks(client, source, None, approved_hooks, skip_hooks)
+        });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
@@ -2800,7 +2991,7 @@ impl Mobile {
                     return;
                 }
                 match result {
-                    Ok(path) => {
+                    Ok(remote::WorktreeCreateOutcome::Created(path)) => {
                         app.project = Some(path.clone());
                         app.start_thread_in = Some(path.clone());
                         app.route_pick = RoutePick::NewThread;
@@ -2828,6 +3019,15 @@ impl Mobile {
                                 app.navigate(Screen::Routes, window, cx)
                             }
                         }
+                    }
+                    Ok(remote::WorktreeCreateOutcome::ApprovalRequired(hooks)) => {
+                        app.projects_ui.pending_hooks =
+                            Some(PendingMobileHooks::StartWorktreeThread {
+                                source: retry_source,
+                                chosen: retry_chosen,
+                                report: retry_report,
+                                hooks,
+                            });
                     }
                     Err(error) => app.failure(error, cx),
                 }
@@ -3238,6 +3438,226 @@ impl Mobile {
         );
         if let Some(section) = self.worktrees_section(project, cx) {
             view = view.child(section);
+        }
+        if let Some(pending) = self.projects_ui.pending_hooks.clone() {
+            let prompts: Vec<ox_desk_core::host_protocol::HookApprovalPrompt> = match &pending {
+                PendingMobileHooks::CreateWorktree { hooks, .. }
+                | PendingMobileHooks::RemoveWorktree { hooks, .. }
+                | PendingMobileHooks::StartWorktreeThread { hooks, .. } => hooks.clone(),
+                PendingMobileHooks::ProjectAction { prompt, .. } => vec![prompt.clone()],
+            };
+            let is_worktree_op = !matches!(pending, PendingMobileHooks::ProjectAction { .. });
+            let sha256s: Vec<String> = prompts.iter().map(|p| p.sha256.clone()).collect();
+            let for_approve = pending.clone();
+            let for_skip = pending;
+            let mut sheet = arcade::card(palette)
+                .border_color(rgb(palette.warning))
+                .child(
+                    row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(arcade::eyebrow(
+                            palette,
+                            Tone::Warning,
+                            "REPOSITORY HOOK APPROVAL",
+                            cx,
+                        ))
+                        .child(
+                            button("hook-approval-close", "Close")
+                                .min_h(px(arcade::TOUCH_TARGET))
+                                .disabled(busy)
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.projects_ui.pending_hooks = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(note(
+                    "Approve the exact SHA-256 script content before running on this host.",
+                    palette,
+                ));
+            for pr in &prompts {
+                let mut well = arcade::mono_well(palette, cx)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(palette.fg))
+                            .child(format!("{} · {}", pr.label, pr.command_display)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(palette.muted))
+                            .child(format!("SHA-256: {}", pr.sha256)),
+                    );
+                if let Some(excerpt) = &pr.script_excerpt {
+                    well = well.child(
+                        div()
+                            .pt_1()
+                            .text_color(rgb(palette.muted))
+                            .child(excerpt.clone()),
+                    );
+                }
+                sheet = sheet.child(well);
+            }
+            let mut footer = row().flex_wrap().gap_2().child(
+                button("hook-approval-approve", "Approve SHA-256 & run")
+                    .min_h(px(48.))
+                    .disabled(busy)
+                    .on_click(cx.listener(move |app, _, window, cx| match &for_approve {
+                        PendingMobileHooks::CreateWorktree { name, .. } => {
+                            app.create_worktree_with_hooks(
+                                name.clone(),
+                                sha256s.clone(),
+                                false,
+                                window,
+                                cx,
+                            );
+                        }
+                        PendingMobileHooks::RemoveWorktree { path, force, .. } => {
+                            app.remove_worktree_with_hooks(
+                                path.clone(),
+                                *force,
+                                sha256s.clone(),
+                                false,
+                                window,
+                                cx,
+                            );
+                        }
+                        PendingMobileHooks::StartWorktreeThread {
+                            source,
+                            chosen,
+                            report,
+                            ..
+                        } => {
+                            app.start_worktree_thread_with_hooks(
+                                source.clone(),
+                                chosen.clone(),
+                                report.clone(),
+                                sha256s.clone(),
+                                false,
+                                window,
+                                cx,
+                            );
+                        }
+                        PendingMobileHooks::ProjectAction {
+                            project_folder,
+                            action_name,
+                            action_label,
+                            prompt,
+                        } => {
+                            app.run_mobile_project_action(
+                                project_folder.clone(),
+                                action_name.clone(),
+                                action_label.clone(),
+                                Some(prompt.sha256.clone()),
+                                window,
+                                cx,
+                            );
+                        }
+                    })),
+            );
+            if is_worktree_op {
+                footer = footer.child(
+                    button("hook-approval-skip", "Skip hooks")
+                        .min_h(px(48.))
+                        .disabled(busy)
+                        .on_click(cx.listener(move |app, _, window, cx| match &for_skip {
+                            PendingMobileHooks::CreateWorktree { name, .. } => {
+                                app.create_worktree_with_hooks(
+                                    name.clone(),
+                                    Vec::new(),
+                                    true,
+                                    window,
+                                    cx,
+                                );
+                            }
+                            PendingMobileHooks::RemoveWorktree { path, force, .. } => {
+                                app.remove_worktree_with_hooks(
+                                    path.clone(),
+                                    *force,
+                                    Vec::new(),
+                                    true,
+                                    window,
+                                    cx,
+                                );
+                            }
+                            PendingMobileHooks::StartWorktreeThread {
+                                source,
+                                chosen,
+                                report,
+                                ..
+                            } => {
+                                app.start_worktree_thread_with_hooks(
+                                    source.clone(),
+                                    chosen.clone(),
+                                    report.clone(),
+                                    Vec::new(),
+                                    true,
+                                    window,
+                                    cx,
+                                );
+                            }
+                            PendingMobileHooks::ProjectAction { .. } => {}
+                        })),
+                );
+            }
+            footer = footer.child(
+                button("hook-approval-cancel", "Cancel")
+                    .min_h(px(48.))
+                    .disabled(busy)
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.projects_ui.pending_hooks = None;
+                        cx.notify();
+                    })),
+            );
+            view = view.child(sheet.child(footer));
+        }
+        if !project.repo_actions.is_empty()
+            && let Some(primary_folder) = project.folders.first().cloned()
+        {
+            let mut actions_row = row().flex_wrap().gap_2();
+            for (idx, act) in project.repo_actions.iter().enumerate() {
+                let folder = primary_folder.clone();
+                let action_name = act.name.clone();
+                let action_label = act.label.clone();
+                actions_row = actions_row.child(
+                    button(("project-repo-action", idx), act.label.clone())
+                        .min_h(px(arcade::TOUCH_TARGET))
+                        .disabled(busy)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.run_mobile_project_action(
+                                folder.clone(),
+                                action_name.clone(),
+                                action_label.clone(),
+                                None,
+                                window,
+                                cx,
+                            );
+                        })),
+                );
+            }
+            view = view
+                .child(arcade::section_rule(palette, "ACTIONS", cx))
+                .child(actions_row);
+            if let Some((tone, msg)) = &self.projects_ui.action_notice {
+                view = view.child(arcade::banner_dismiss(
+                    palette,
+                    *tone,
+                    "ACTION",
+                    msg.clone(),
+                    "dismiss-project-action-notice",
+                    cx.listener(|app, _, _, cx| {
+                        app.projects_ui.action_notice = None;
+                        cx.notify();
+                    }),
+                    cx,
+                ));
+            }
         }
         if self.directory.routines {
             let routines_project = project.id.clone();

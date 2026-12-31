@@ -29,6 +29,10 @@ pub enum WorkerApprovals {
     /// Every request waits for a person.
     Operator,
 }
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Behavior {
@@ -39,6 +43,10 @@ pub struct Behavior {
     pub terminal_option_as_alt: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub terminal_confirm_multiline_paste: bool,
+    /// Show the opt-in "Compact before cache expires" chip on >150k-token idle threads.
+    /// Compaction itself never runs silently.
+    #[serde(skip_serializing_if = "is_true")]
+    pub suggest_cache_ttl_compaction: bool,
     pub theme: ThemeSource,
     pub font_size: u8,
     pub reduce_motion: bool,
@@ -75,6 +83,7 @@ impl Default for Behavior {
             enter_sends: true,
             terminal_option_as_alt: false,
             terminal_confirm_multiline_paste: false,
+            suggest_cache_ttl_compaction: true,
             theme: ThemeSource::System,
             font_size: 16,
             reduce_motion: false,
@@ -218,6 +227,9 @@ fn write_at(path: &Path, expected: &str, next: Behavior) -> io::Result<Outcome> 
     }
     if !next.terminal_confirm_multiline_paste {
         object.remove("terminal_confirm_multiline_paste");
+    }
+    if next.suggest_cache_ttl_compaction {
+        object.remove("suggest_cache_ttl_compaction");
     }
     if next.antigravity_start.is_none() {
         object.remove("antigravity_start");

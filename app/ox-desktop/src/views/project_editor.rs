@@ -102,6 +102,19 @@ impl Fields {
     }
 }
 
+#[derive(Clone)]
+enum PendingWorktreeHooks {
+    Create {
+        name: Option<String>,
+        prompts: Vec<ox_desk_core::host_protocol::HookApprovalPrompt>,
+    },
+    Remove {
+        path: PathBuf,
+        force: bool,
+        prompts: Vec<ox_desk_core::host_protocol::HookApprovalPrompt>,
+    },
+}
+
 struct Editor {
     title: String,
     target: Target,
@@ -128,6 +141,7 @@ struct Editor {
     confirming: Option<PathBuf>,
     /// Ask before such a removal; the setting that turns this off is in Settings.
     confirm_worktree_removal: bool,
+    pending_worktree_hooks: Option<PendingWorktreeHooks>,
     /// The folders as the editor opened them.
     opened_folders: Vec<PathBuf>,
     _escape: Option<Subscription>,
@@ -240,6 +254,7 @@ impl Editor {
             worktree_action_error: None,
             confirming: None,
             confirm_worktree_removal: crate::workspace_state::confirm_worktree_removal(),
+            pending_worktree_hooks: None,
             saved,
         };
         editor.reload_worktrees(w, cx);
@@ -326,27 +341,48 @@ impl Editor {
     }
 
     fn create_worktree(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.worktree_name.read(cx).value().to_string();
+        let name = normalize_worktree_name(&raw);
+        self.create_worktree_with_hooks(name, Vec::new(), false, w, cx);
+    }
+
+    fn create_worktree_with_hooks(
+        &mut self,
+        name: Option<String>,
+        approved_hooks: Vec<String>,
+        skip_hooks: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(source) = self.source() else {
             return;
         };
         if self.busy {
             return;
         }
-        let raw = self.worktree_name.read(cx).value().to_string();
-        let name = normalize_worktree_name(&raw);
         self.busy = true;
         self.confirming = None;
+        self.pending_worktree_hooks = None;
         self.worktree_action_error = None;
         let link = self.target.link.clone();
-        let task = cx.background_spawn(async move { link.new_worktree(&source, name.as_deref()) });
+        let retry_name = name.clone();
+        let task = cx.background_spawn(async move {
+            link.new_worktree_with_hooks(&source, name.as_deref(), approved_hooks, skip_hooks)
+        });
         cx.spawn_in(w, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |s, w, cx| {
                 s.busy = false;
                 match result {
-                    Ok(_) => {
+                    Ok(crate::platform::WorktreeCreateOutcome::Created(_)) => {
                         s.worktree_name
                             .update(cx, |input, cx| input.set_value("", w, cx));
+                    }
+                    Ok(crate::platform::WorktreeCreateOutcome::ApprovalRequired(prompts)) => {
+                        s.pending_worktree_hooks = Some(PendingWorktreeHooks::Create {
+                            name: retry_name,
+                            prompts,
+                        });
                     }
                     Err(e) => s.worktree_action_error = Some(e.to_string()),
                 }
@@ -365,6 +401,18 @@ impl Editor {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.remove_worktree_with_hooks(path, force, Vec::new(), false, w, cx);
+    }
+
+    fn remove_worktree_with_hooks(
+        &mut self,
+        path: PathBuf,
+        force: bool,
+        approved_hooks: Vec<String>,
+        skip_hooks: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(source) = self.source() else {
             return;
         };
@@ -373,21 +421,34 @@ impl Editor {
         }
         self.busy = true;
         self.confirming = None;
+        self.pending_worktree_hooks = None;
         self.worktree_action_error = None;
         let link = self.target.link.clone();
-        let task = cx.background_spawn(async move { link.remove_worktree(&source, &path, force) });
+        let retry_path = path.clone();
+        let task = cx.background_spawn(async move {
+            link.remove_worktree_with_hooks(&source, &path, force, approved_hooks, skip_hooks)
+        });
         cx.spawn_in(w, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |s, w, cx| {
                 s.busy = false;
-                if let Err(e) = result {
-                    s.worktree_action_error = Some(e.to_string());
+                match result {
+                    Ok(crate::platform::WorktreeRemoveOutcome::Removed) => {}
+                    Ok(crate::platform::WorktreeRemoveOutcome::ApprovalRequired(prompts)) => {
+                        s.pending_worktree_hooks = Some(PendingWorktreeHooks::Remove {
+                            path: retry_path,
+                            force,
+                            prompts,
+                        });
+                    }
+                    Err(e) => s.worktree_action_error = Some(e.to_string()),
                 }
                 s.reload_worktrees(w, cx);
                 cx.notify();
             });
         })
         .detach();
+        cx.notify();
     }
 
     /// The rules as the fields hold them now.
@@ -931,6 +992,122 @@ impl Render for Editor {
                     });
                 panel = panel.child(line);
             }
+        }
+        if let Some(pending) = self.pending_worktree_hooks.clone() {
+            let prompts = match &pending {
+                PendingWorktreeHooks::Create { prompts, .. }
+                | PendingWorktreeHooks::Remove { prompts, .. } => prompts,
+            };
+            let sha256s: Vec<String> = prompts.iter().map(|pr| pr.sha256.clone()).collect();
+            let for_approve = pending.clone();
+            let for_skip = pending.clone();
+            let mut sheet = crate::kit::inline_sheet(p, "worktree-hook-approval")
+                .border_color(rgb(p.warning))
+                .child(crate::kit::micro_label(p, "WORKTREE HOOK APPROVAL"))
+                .child(small(
+                    p,
+                    "Approve these exact SHA-256 script digests before running repository worktree hooks, or skip them once.",
+                ));
+            for pr in prompts {
+                sheet = sheet
+                    .child(
+                        div()
+                            .font_family(crate::appearance::LABEL_FONT)
+                            .text_size(p.text(crate::appearance::Step::Meta))
+                            .text_color(rgb(p.fg))
+                            .child(format!("{} · {}", pr.label, pr.command_display)),
+                    )
+                    .child(
+                        div()
+                            .font_family(crate::appearance::LABEL_FONT)
+                            .text_size(p.text(crate::appearance::Step::Meta))
+                            .text_color(rgb(p.muted))
+                            .truncate()
+                            .child(format!("SHA-256: {}", pr.sha256)),
+                    )
+                    .when_some(pr.script_excerpt.clone(), |s, excerpt| {
+                        s.child(
+                            div()
+                                .p_2()
+                                .rounded_sm()
+                                .bg(rgb(p.bg))
+                                .border_1()
+                                .border_color(rgb(p.line))
+                                .font_family(crate::appearance::LABEL_FONT)
+                                .text_size(p.text(crate::appearance::Step::Meta))
+                                .text_color(rgb(p.muted))
+                                .child(excerpt),
+                        )
+                    });
+            }
+            sheet = sheet.child(
+                row()
+                    .flex_wrap()
+                    .gap_2()
+                    .pt_1()
+                    .child(button(
+                        p,
+                        "approve-worktree-hooks",
+                        "Approve SHA-256 & run",
+                        false,
+                        !self.busy,
+                        cx.listener(move |s, _, w, cx| match &for_approve {
+                            PendingWorktreeHooks::Create { name, .. } => {
+                                s.create_worktree_with_hooks(
+                                    name.clone(),
+                                    sha256s.clone(),
+                                    false,
+                                    w,
+                                    cx,
+                                );
+                            }
+                            PendingWorktreeHooks::Remove { path, force, .. } => {
+                                s.remove_worktree_with_hooks(
+                                    path.clone(),
+                                    *force,
+                                    sha256s.clone(),
+                                    false,
+                                    w,
+                                    cx,
+                                );
+                            }
+                        }),
+                    ))
+                    .child(button(
+                        p,
+                        "skip-worktree-hooks",
+                        "Skip hooks",
+                        false,
+                        !self.busy,
+                        cx.listener(move |s, _, w, cx| match &for_skip {
+                            PendingWorktreeHooks::Create { name, .. } => {
+                                s.create_worktree_with_hooks(name.clone(), Vec::new(), true, w, cx);
+                            }
+                            PendingWorktreeHooks::Remove { path, force, .. } => {
+                                s.remove_worktree_with_hooks(
+                                    path.clone(),
+                                    *force,
+                                    Vec::new(),
+                                    true,
+                                    w,
+                                    cx,
+                                );
+                            }
+                        }),
+                    ))
+                    .child(button(
+                        p,
+                        "cancel-worktree-hooks",
+                        "Cancel",
+                        false,
+                        !self.busy,
+                        cx.listener(|s, _, _, cx| {
+                            s.pending_worktree_hooks = None;
+                            cx.notify();
+                        }),
+                    )),
+            );
+            panel = panel.child(sheet);
         }
         panel = panel.child(crate::preferences::layout::section(p, "Folders"));
         if self.session.folders.is_empty() {

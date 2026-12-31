@@ -83,7 +83,7 @@ pub(crate) const RAIL_GROUPS: &[(&str, &[RailEntry])] = &[
             rail(
                 Page::Hosts,
                 "Hosts",
-                "hosts fleet pairing computers headless background login service install file previews outside workspace name labels worker links push alerts sandbox revoke forget api keys send",
+                "hosts fleet pairing computers headless background login service install file previews outside workspace repository hooks codeox sha256 name labels worker links push alerts sandbox revoke forget api keys send",
             ),
             rail(
                 Page::Remote,
@@ -108,7 +108,7 @@ pub(crate) const RAIL_GROUPS: &[(&str, &[RailEntry])] = &[
             rail(
                 Page::Accounts,
                 "Accounts",
-                "accounts sign in chatgpt claude antigravity subscription",
+                "accounts sign in chatgpt claude antigravity subscription prompt cache ttl compaction",
             ),
             rail(
                 Page::Providers,
@@ -195,6 +195,7 @@ pub(crate) enum SearchField {
     PairingExpiry,
     WorkerLinks,
     FilePreviews,
+    WorktreeHooks,
     RemoteSshAlias,
     HostName,
     Startup,
@@ -207,10 +208,11 @@ pub(crate) enum SearchField {
     StartingMode,
     DefaultRoute,
     WorkerRequests,
+    CacheTtlCompaction,
 }
 
 impl SearchField {
-    pub(crate) const ALL: [Self; 29] = [
+    pub(crate) const ALL: [Self; 31] = [
         Self::SendMessages,
         Self::DuringTurn,
         Self::OptionKey,
@@ -228,6 +230,7 @@ impl SearchField {
         Self::PairingExpiry,
         Self::WorkerLinks,
         Self::FilePreviews,
+        Self::WorktreeHooks,
         Self::RemoteSshAlias,
         Self::HostName,
         Self::Startup,
@@ -240,6 +243,7 @@ impl SearchField {
         Self::StartingMode,
         Self::DefaultRoute,
         Self::WorkerRequests,
+        Self::CacheTtlCompaction,
     ];
 
     /// The name the page shows, the page, and other words that find it.
@@ -302,6 +306,11 @@ impl SearchField {
                 Page::Hosts,
                 "file image html",
             ),
+            Self::WorktreeHooks => (
+                "Repository hooks",
+                Page::Hosts,
+                "codeox trust automatic setup cleanup sha256 approve scripts",
+            ),
             Self::RemoteSshAlias => (
                 "Remote SSH alias",
                 Page::Hosts,
@@ -349,6 +358,11 @@ impl SearchField {
                 "Worker requests",
                 Page::NewThreads,
                 "parent agent answers approvals",
+            ),
+            Self::CacheTtlCompaction => (
+                "Prompt-cache TTL compaction",
+                Page::Accounts,
+                "tokens compact suggestion chip expiry",
             ),
         }
     }
@@ -603,6 +617,12 @@ mod tests {
             ("reduce motion", SearchField::Motion, Page::Behavior),
             ("zed", SearchField::ExternalEditor, Page::Behavior),
             ("ssh", SearchField::RemoteSshAlias, Page::Hosts),
+            ("repository hooks", SearchField::WorktreeHooks, Page::Hosts),
+            (
+                "ttl compaction",
+                SearchField::CacheTtlCompaction,
+                Page::Accounts,
+            ),
         ] {
             assert_eq!(
                 SearchField::ALL

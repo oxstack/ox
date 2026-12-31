@@ -15,6 +15,7 @@ mod search;
 enum Section {
     NeedsYou,
     Threads,
+    Transcripts,
     Projects,
     Settings,
     Commands,
@@ -22,9 +23,10 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::NeedsYou,
         Self::Threads,
+        Self::Transcripts,
         Self::Projects,
         Self::Settings,
         Self::Commands,
@@ -35,10 +37,11 @@ impl Section {
         match self {
             Self::NeedsYou => 0,
             Self::Threads => 1,
-            Self::Projects => 2,
-            Self::Settings => 3,
-            Self::Commands => 4,
-            Self::Detached => 5,
+            Self::Transcripts => 2,
+            Self::Projects => 3,
+            Self::Settings => 4,
+            Self::Commands => 5,
+            Self::Detached => 6,
         }
     }
 
@@ -46,6 +49,7 @@ impl Section {
         match self {
             Self::NeedsYou => "NEEDS YOU",
             Self::Threads => "THREADS",
+            Self::Transcripts => "TRANSCRIPTS",
             Self::Projects => "PROJECTS",
             Self::Settings => "SETTINGS",
             Self::Commands => "COMMANDS",
@@ -118,6 +122,19 @@ enum Target {
     /// Thread actions for the open thread.
     RenameThread,
     ArchiveThread,
+    /// Run a repository action declared in `[actions.<name>]`.
+    ProjectAction {
+        name: String,
+    },
+    /// Jump to a thread matched via host-side full-text transcript search.
+    TranscriptHit {
+        project: PathBuf,
+        route: Route,
+        thread_id: String,
+        title: String,
+        updated_at: i64,
+        query: String,
+    },
     /// A non-selectable arcade section header.
     Section(Section),
 }
@@ -126,6 +143,7 @@ impl Target {
     fn section(&self) -> Section {
         match self {
             Self::Fleet(_) | Self::Thread(..) | Self::Saved(..) => Section::Threads,
+            Self::TranscriptHit { .. } => Section::Transcripts,
             Self::Project(..) | Self::Route(..) | Self::NewProject => Section::Projects,
             Self::Settings | Self::SettingsPage(_) | Self::Setting(_) | Self::Memory => {
                 Section::Settings
@@ -137,9 +155,10 @@ impl Target {
 
     fn cartridge(&self) -> Option<Cartridge> {
         match self {
-            Self::Project(_, route) | Self::Route(_, route) | Self::NewThreadOn(route) => {
-                Some(cartridge_for_route(route))
-            }
+            Self::Project(_, route)
+            | Self::Route(_, route)
+            | Self::NewThreadOn(route)
+            | Self::TranscriptHit { route, .. } => Some(cartridge_for_route(route)),
             Self::Fleet(destination) => destination
                 .scope
                 .as_ref()
@@ -171,6 +190,7 @@ impl Target {
 struct Item {
     title: String,
     context: String,
+    highlights: Vec<ox_desk_core::transcript_search::TranscriptHighlightSpan>,
     /// More words that find this row, which it does not show.
     keywords: &'static str,
     target: Target,
@@ -229,6 +249,7 @@ impl Item {
         Self {
             title,
             context,
+            highlights: Vec::new(),
             keywords: "",
             target,
             online,
@@ -246,6 +267,7 @@ impl Item {
         Self {
             title: section.title().into(),
             context: String::new(),
+            highlights: Vec::new(),
             keywords: "",
             target: Target::Section(section),
             online: false,
@@ -438,6 +460,8 @@ struct Sources {
     discovery_revision: usize,
     fleet_revision: u64,
     discovering: bool,
+    transcript_gen: u64,
+    repo_actions_count: usize,
 }
 pub(super) struct State {
     sources: Option<Sources>,
@@ -447,6 +471,10 @@ pub(super) struct State {
     cursor: usize,
     scroll: UniformListScrollHandle,
     debounce: Option<Task<()>>,
+    transcript_task: Option<Task<()>>,
+    transcript_query: String,
+    transcript_hits: Vec<ox_desk_core::transcript_search::TranscriptSearchHit>,
+    transcript_gen: u64,
     dismissed_error: Option<String>,
     _input_events: Subscription,
     _command_updates: Subscription,
@@ -680,6 +708,10 @@ impl Host {
             cursor: 0,
             scroll: Default::default(),
             debounce: None,
+            transcript_task: None,
+            transcript_query: String::new(),
+            transcript_hits: Vec::new(),
+            transcript_gen: 0,
             dismissed_error: None,
             _input_events: events,
             _command_updates: updates,
@@ -689,6 +721,10 @@ impl Host {
     fn reset_palette_search(&mut self, cx: &mut Context<Self>) {
         if let Some(state) = &mut self.palette {
             state.debounce = None;
+            state.transcript_task = None;
+            state.transcript_query.clear();
+            state.transcript_hits.clear();
+            state.transcript_gen = state.transcript_gen.wrapping_add(1);
             state.requested = None;
         }
         for pane in &self.panes {
@@ -717,6 +753,33 @@ impl Host {
             return;
         }
         self.palette.as_mut().unwrap().requested = Some(query.into());
+        let search_link = self.link.clone();
+        let search_text = query.to_owned();
+        let bg = cx.background_spawn(async move {
+            search_link.search_transcripts(ox_desk_core::transcript_search::TranscriptSearchQuery {
+                query: search_text,
+                project: None,
+                scope: None,
+                include_all_projects: true,
+                limit: Some(16),
+            })
+        });
+        let expected_query = query.to_owned();
+        self.palette.as_mut().unwrap().transcript_task = Some(cx.spawn(async move |this, cx| {
+            let result = bg.await;
+            let _ = this.update(cx, |s, cx| {
+                let Some(state) = s.palette.as_mut() else {
+                    return;
+                };
+                if state.input.read(cx).value().trim() != expected_query {
+                    return;
+                }
+                state.transcript_query = expected_query;
+                state.transcript_hits = result.unwrap_or_default();
+                state.transcript_gen = state.transcript_gen.wrapping_add(1);
+                cx.notify();
+            });
+        }));
         let mut profiles = HashSet::new();
         for pane in &self.panes {
             let p = pane.read(cx);
@@ -839,6 +902,19 @@ impl Host {
                     Target::RepairProjects,
                 );
             }
+        }
+        for act in &active.repo_actions {
+            let desc = match &act.description {
+                Some(d) if !d.trim().is_empty() => format!("Repository action · {d}"),
+                _ => format!("Repository action · {}", act.command_display),
+            };
+            add(
+                format!("Run action: {}", act.label),
+                desc,
+                Target::ProjectAction {
+                    name: act.name.clone(),
+                },
+            );
         }
         add(
             "Toggle sidebar".into(),
@@ -1404,6 +1480,38 @@ impl Host {
             more.section = Section::Threads;
             matches.push((-5000, more));
         }
+        if let Some(state) = &self.palette
+            && !query.is_empty()
+            && state.transcript_query == query
+        {
+            for hit in &state.transcript_hits {
+                let proj_name = project_label(&hit.scope.project);
+                let context = if hit.snippet.trim().is_empty() {
+                    format!("{proj_name} · {}", hit.scope.route.label())
+                } else {
+                    hit.snippet.clone()
+                };
+                let mut item = Item::new(
+                    format!("{} · {proj_name}", hit.title),
+                    context,
+                    Target::TranscriptHit {
+                        project: hit.scope.project.clone(),
+                        route: hit.scope.route.clone(),
+                        thread_id: hit.thread_id.clone(),
+                        title: hit.title.clone(),
+                        updated_at: hit.updated_at,
+                        query: query.to_owned(),
+                    },
+                    true,
+                );
+                if !hit.snippet.trim().is_empty() {
+                    item.highlights.clone_from(&hit.highlights);
+                }
+                item.section = Section::Transcripts;
+                let score = 120 + (hit.score_millis as i64) / 25;
+                matches.push((score, item));
+            }
+        }
         let needs_you_first = query.is_empty() || selection.waiting;
         grouped(matches, context, !query.is_empty(), needs_you_first)
     }
@@ -1572,6 +1680,53 @@ impl Host {
                     self.panes[self.active].update(cx, |pane, cx| pane.request_archive(id, cx));
                 }
             }
+            Target::ProjectAction { name } => {
+                self.close_palette(window, cx);
+                self.panes[self.active]
+                    .update(cx, |pane, cx| pane.trigger_project_action(name, None, cx));
+            }
+            Target::TranscriptHit {
+                project,
+                route,
+                thread_id,
+                title,
+                updated_at,
+                query,
+            } => {
+                self.close_palette(window, cx);
+                let scope = Scope {
+                    runtime: route.runtime,
+                    api: route.is_api(),
+                };
+                let existing = self
+                    .discovery
+                    .all()
+                    .find(|s| s.scope == scope && s.row.cwd == project && s.row.id == thread_id)
+                    .map(|s| s.row.clone())
+                    .unwrap_or(ox_desk_core::store::ThreadRow {
+                        id: thread_id,
+                        preview: title,
+                        name: None,
+                        parent_thread_id: None,
+                        agent_nickname: None,
+                        model_provider: String::new(),
+                        model: None,
+                        generated_title: None,
+                        worker: false,
+                        updated_at,
+                        cwd: project.clone(),
+                        status: None,
+                        unread: false,
+                        activity_order: 0,
+                    });
+                self.activate_row(project, scope, existing, window, cx);
+                if !query.is_empty() {
+                    let active_idx = self.active;
+                    self.panes[active_idx].update(cx, |pane, cx| {
+                        pane.find_in_transcript_with_query(&query, window, cx);
+                    });
+                }
+            }
             Target::Thread(i, id) => {
                 let row = self.panes[i]
                     .read(cx)
@@ -1728,6 +1883,8 @@ impl Host {
                     .map_or(0, |w| w.read(cx).navigation_revision())
             },
             discovering: self.discovery.pending > 0,
+            transcript_gen: state.transcript_gen,
+            repo_actions_count: self.panes[self.active].read(cx).repo_actions.len(),
         };
         if state.sources.as_ref() != Some(&sources) {
             let rows = self.palette_items(&query, cx);
@@ -1916,6 +2073,49 @@ impl Host {
                                                     ));
                                                 }
                                                 let shortcut = item.shortcut;
+                                                let context_el = if item.highlights.is_empty() {
+                                                    small(p, item.context.clone())
+                                                        .truncate()
+                                                        .into_any_element()
+                                                } else {
+                                                    let hl: Vec<_> = item
+                                                        .highlights
+                                                        .iter()
+                                                        .filter(|sp| {
+                                                            sp.start < sp.end
+                                                                && sp.end <= item.context.len()
+                                                                && item
+                                                                    .context
+                                                                    .is_char_boundary(sp.start)
+                                                                && item
+                                                                    .context
+                                                                    .is_char_boundary(sp.end)
+                                                        })
+                                                        .map(|sp| {
+                                                            (
+                                                                sp.start..sp.end,
+                                                                HighlightStyle {
+                                                                    color: Some(
+                                                                        rgb(p.accent).into(),
+                                                                    ),
+                                                                    font_weight: Some(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    ),
+                                                                    ..Default::default()
+                                                                },
+                                                            )
+                                                        })
+                                                        .collect();
+                                                    div()
+                                                        .text_size(p.text(Step::Meta))
+                                                        .text_color(rgb(p.muted))
+                                                        .truncate()
+                                                        .child(
+                                                            StyledText::new(item.context.clone())
+                                                                .with_highlights(hl),
+                                                        )
+                                                        .into_any_element()
+                                                };
                                                 Some(
                                                     line.child(
                                                         col()
@@ -1927,10 +2127,7 @@ impl Host {
                                                                     .truncate()
                                                                     .child(item.title.clone()),
                                                             )
-                                                            .child(
-                                                                small(p, item.context.clone())
-                                                                    .truncate(),
-                                                            ),
+                                                            .child(context_el),
                                                     )
                                                     .when_some(shortcut, |row, key| {
                                                         row.child(crate::kit::keycap(

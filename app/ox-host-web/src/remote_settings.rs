@@ -1496,6 +1496,7 @@ async fn settings_request(
             &request,
             Request::ReadRows
                 | Request::WorkspacePreview { .. }
+                | Request::WorktreeHooks { .. }
                 | Request::ReadAdvanced
                 | Request::SaveAdvanced { .. }
                 | Request::Edit { .. }
@@ -1565,6 +1566,10 @@ fn helper(request: Request) -> Result<Value, String> {
         Request::WorkspacePreview { .. } => {
             let status: protocol::workspace_preview::Status =
                 ox::request(&companion, &path, request)?;
+            encode(serde_json::to_value(status))
+        }
+        Request::WorktreeHooks { .. } => {
+            let status: protocol::worktree_hooks::Status = ox::request(&companion, &path, request)?;
             encode(serde_json::to_value(status))
         }
         Request::ReadRows => encode(serde_json::to_value(ox::snapshot(&companion, &path)?)),
