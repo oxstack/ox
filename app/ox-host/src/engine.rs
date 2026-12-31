@@ -586,7 +586,7 @@ pub(crate) struct Engine {
     worker_results: HashMap<u64, linked::ResultState>,
     worker_result_seq: u64,
     receipts: Receipts,
-    reviews: HashMap<review_guide::Key, review_guide::Active>,
+    reviews: review_guide::Jobs,
     action_journal: crate::action_journal::Journal,
     notice_attempts: HashMap<u64, Instant>,
     notice_history: HashMap<u64, notices::HistoryPage>,
@@ -863,7 +863,9 @@ impl Engine {
                     self.settled_for_replacement()
                 } else {
                     // Rolling retirement also drains without an exec target.
-                    running == 0 && !self.running.values().any(Live::has_pending_promotion)
+                    running == 0
+                        && self.reviews.is_empty()
+                        && !self.running.values().any(Live::has_pending_promotion)
                 };
                 if settled || Instant::now() >= at {
                     crate::handover::record(&self.state_dir, "upgrade", running)?;
@@ -3065,6 +3067,7 @@ impl Engine {
                 self.host_id.to_string(),
                 &self.state_dir,
                 &self.config,
+                false,
                 move |event| into.push(event),
             )?
         } else if scope.route.runtime == Runtime::Oxa {
@@ -4859,7 +4862,7 @@ impl Engine {
     /// drain as soon as the turn finishes or starts, and an accepted send that
     /// has not become a turn needs the same room to become one.
     fn forced_grace(&self) -> Duration {
-        if self.running_turns() > 0 || self.pending_turns() > 0 {
+        if !self.reviews.is_empty() || self.running_turns() > 0 || self.pending_turns() > 0 {
             crate::control::DEFAULT_BOUND
         } else {
             Duration::from_secs(30)
@@ -8778,9 +8781,11 @@ mod tests {
                         .to_string(),
                     crate::handover::REFUSAL
                 );
-                engine
-                    .reviews
-                    .insert((scope.clone(), "lead".into(), side), Default::default());
+                engine.reviews.insert(
+                    ((scope.clone(), "lead".into(), side), uuid::Uuid::new_v4()),
+                    Default::default(),
+                );
+                assert!(engine.forced_grace() >= crate::control::DEFAULT_BOUND);
                 assert!(engine.work_blockers().is_some());
                 assert!(!engine.settled_for_replacement());
                 engine

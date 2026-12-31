@@ -6,8 +6,11 @@ use ox_desk_core::{
 };
 
 impl Workbench {
-    pub(in crate::views) fn watch_guide(&mut self, cx: &mut Context<Self>) {
-        let watching = self.review.open
+    pub(in crate::views) fn watch_guide(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let watching = self.front
+            && window.is_window_active()
+            && window.is_visible()
+            && self.review.open
             && self
                 .store
                 .as_ref()
@@ -52,11 +55,56 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(store) = self.store.as_ref()
+            && let Some(id) = store.selected()
+            && store.review_tools(id).and_then(|t| t.anchor.as_ref()) == Some(&anchor)
+            && let Some(editor) = self.review.chat_input.get(id)
+        {
+            editor.read(cx).focus_handle(cx).focus(window, cx);
+            return;
+        }
         self.review_change(|store, id| store.open_side_chat(id, anchor), cx);
         let editor = field("", "Ask a question…", false, window, cx);
+        cx.subscribe_in(&editor, window, |s, editor, event, w, cx| {
+            if matches!(
+                event,
+                gpui_component::input::InputEvent::PressEnter { shift: false, .. }
+            ) && let Some(id) = s.store.as_ref().and_then(|store| store.selected())
+                && s.review.chat_input.get(id) == Some(editor)
+                && s.store
+                    .as_ref()
+                    .and_then(|store| store.review_tools(id))
+                    .is_some_and(|t| {
+                        t.anchor.is_some()
+                            && !t
+                                .chat
+                                .as_ref()
+                                .is_some_and(|c| c.status == SideChatStatus::Generating)
+                    })
+            {
+                s.submit_question(w, cx);
+            }
+        })
+        .detach();
         editor.read(cx).focus_handle(cx).focus(window, cx);
         if let Some(owner) = self.store.as_ref().and_then(|s| s.selected()) {
             self.review.chat_input.insert(owner.to_owned(), editor);
+        }
+    }
+    fn submit_question(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = self
+            .store
+            .as_ref()
+            .and_then(|store| store.selected())
+            .and_then(|id| self.review.chat_input.get(id))
+            .cloned()
+        {
+            let question = editor.read(cx).value().to_string();
+            let mut sent = false;
+            self.review_change(|store, id| sent = store.ask_side_chat(id, question), cx);
+            if sent {
+                editor.update(cx, |ed, cx| ed.set_value("", w, cx));
+            }
         }
     }
     pub(in crate::views) fn side_toggle(&self, cx: &Context<Self>) -> Option<AnyElement> {
@@ -190,6 +238,14 @@ impl Workbench {
                         cx.listener(move |s, _, _, cx| {
                             s.review_change(
                                 |store, id| {
+                                    if store.contexts(Some(id)).len()
+                                        >= ox_desk_core::mentions::MAX_QUEUE_DEPTH
+                                    {
+                                        store.post_notice(
+                                            "Remove a draft attachment before adding another.",
+                                        );
+                                        return;
+                                    }
                                     store.contexts_mut(Some(id)).push(chip.clone());
                                     store.review_tools_mut(id).added = true
                                 },
@@ -313,23 +369,7 @@ impl Workbench {
                             );
                             return;
                         }
-                        if let Some(editor) = s
-                            .store
-                            .as_ref()
-                            .and_then(|store| store.selected())
-                            .and_then(|id| s.review.chat_input.get(id))
-                            .cloned()
-                        {
-                            let question = editor.read(cx).value().to_string();
-                            let mut sent = false;
-                            s.review_change(
-                                |store, id| sent = store.ask_side_chat(id, question),
-                                cx,
-                            );
-                            if sent {
-                                editor.update(cx, |ed, cx| ed.set_value("", w, cx));
-                            }
-                        }
+                        s.submit_question(w, cx);
                     }),
                 ))
                 .into_any_element(),
@@ -353,38 +393,45 @@ impl Workbench {
             .and_then(|t| t.guide.as_ref())
             .filter(|g| g.request.scope == scope && g.request.recorded_turn == recorded);
         let busy = guide.is_some_and(|g| g.status == ReviewGuideStatus::Generating);
-        let mut rail = col().min_w_0().gap_2().child(
-            row()
-                .flex_wrap()
-                .gap_2()
-                .child(button(
-                    p,
-                    "guide-me",
-                    if busy {
-                        "Cancel"
-                    } else if guide.is_some() {
-                        "Refresh"
-                    } else {
-                        "Guide me"
-                    },
-                    false,
-                    true,
-                    cx.listener(move |s, _, _, cx| {
-                        s.review.jump = None;
-                        s.review_change(
-                            |store, id| {
-                                if busy {
-                                    store.review_command(id, Action::CancelReviewGuide(id.into()));
-                                } else {
-                                    store.guide_me(id, scope.clone(), recorded)
-                                }
-                            },
-                            cx,
-                        )
-                    }),
-                ))
-                .child(self.model_options(p, owner, cx)),
-        );
+        let mut rail = col()
+            .min_w_0()
+            .gap_2()
+            .child(micro_label(p, "GUIDED TOUR").text_color(rgb(p.accent)))
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(button(
+                        p,
+                        "guide-me",
+                        if busy {
+                            "Cancel"
+                        } else if guide.is_some() {
+                            "Refresh tour"
+                        } else {
+                            "Guide me"
+                        },
+                        false,
+                        true,
+                        cx.listener(move |s, _, _, cx| {
+                            s.review.jump = None;
+                            s.review_change(
+                                |store, id| {
+                                    if busy {
+                                        store.review_command(
+                                            id,
+                                            Action::CancelReviewGuide(id.into()),
+                                        );
+                                    } else {
+                                        store.guide_me(id, scope.clone(), recorded)
+                                    }
+                                },
+                                cx,
+                            )
+                        }),
+                    ))
+                    .child(self.model_options(p, owner, cx)),
+            );
         if let Some(g) = guide {
             rail = rail.p_3().bg(rgb(p.nav)).rounded_md();
             if busy {
@@ -394,11 +441,12 @@ impl Workbench {
                 rail = rail.child(small(p, e.clone()))
             }
             if g.stale {
-                rail = rail.child(
-                    div()
-                        .text_color(rgb(p.warning))
-                        .child("Stale · Changes since this tour"),
-                )
+                rail = rail.child(crate::kit::banner_tone(
+                    p,
+                    "guide-stale",
+                    p.warning,
+                    "Stale · Changes since this tour",
+                ))
             }
             let i = t.unwrap().step;
             if let Some(step) = g.steps.get(i) {
@@ -422,18 +470,15 @@ impl Workbench {
                     ))
                 }
                 if let Some(risk) = step.risk_label() {
-                    nav = nav.child(
-                        div()
-                            .rounded_md()
-                            .px_2()
-                            .bg(rgb(p.raised))
-                            .text_color(rgb(match risk {
-                                "High" => p.error,
-                                "Med" => p.warning,
-                                _ => p.success,
-                            }))
-                            .child(risk),
-                    )
+                    nav = nav.child(crate::kit::status_badge(
+                        p,
+                        match risk {
+                            "High" => p.error,
+                            "Med" => p.warning,
+                            _ => p.success,
+                        },
+                        risk,
+                    ))
                 }
                 let anchor = SideChatAnchor::step(g, step);
                 let target = step.clone();
@@ -514,7 +559,11 @@ impl Workbench {
                     ) == i))
         {
             row = row
-                .child(div().id("guided-hunk").anchor_scroll(Some(anchor.clone())))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("guided-hunk-{}-{i}", key.2)))
+                        .anchor_scroll(Some(anchor.clone())),
+                )
                 .bg(rgb(p.raised))
                 .border_l_2()
                 .border_color(rgb(p.accent))

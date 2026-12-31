@@ -24,7 +24,77 @@ pub enum SideChatAnchor {
     },
     General,
 }
+pub fn valid_model(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 256
+        && !model.starts_with('-')
+        && !model.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+pub fn valid_route(route: &Route, listed: bool) -> bool {
+    use crate::runtime::Billing;
+    match &route.billing {
+        Billing::Subscription => listed && !route.runtime.api_only(),
+        Billing::Api(alias) => {
+            route.runtime.supports_api()
+                && valid_model(alias)
+                && !alias.starts_with('/')
+                && !alias.contains(['"', '\\'])
+                && (listed
+                    || alias.split_once('/').is_some_and(|(provider, model)| {
+                        !provider.is_empty() && valid_model(model)
+                    }))
+        }
+    }
+}
+
+impl SideChatRequest {
+    pub fn valid(&self) -> bool {
+        let id = |s: &str| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control);
+        let excerpt_ok =
+            |s: &str| s.len() <= crate::review_guide::limit("OX_SIDE_CHAT_ANCHOR_BYTES", 16384);
+        !self.question.trim().is_empty()
+            && self.question.len()
+                <= crate::review_guide::limit("OX_SIDE_CHAT_MESSAGE_BYTES", 32768)
+            && self.session_id.as_deref().is_none_or(id)
+            && match &self.anchor {
+                SideChatAnchor::General => true,
+                SideChatAnchor::Message { turn_id, excerpt } => id(turn_id) && excerpt_ok(excerpt),
+                SideChatAnchor::GuideStep {
+                    guide_id,
+                    title,
+                    excerpt,
+                    ..
+                } => id(guide_id) && title.len() <= 4096 && excerpt_ok(excerpt),
+                SideChatAnchor::DiffHunk {
+                    scope,
+                    file,
+                    hunk_header,
+                    excerpt,
+                    ..
+                } => {
+                    scope.is_valid()
+                        && !file.is_empty()
+                        && file.len() <= 4096
+                        && hunk_header.len() <= 4096
+                        && excerpt_ok(excerpt)
+                }
+            }
+    }
+}
 impl SideChatAnchor {
+    pub(crate) fn bound_excerpt(&mut self) {
+        match self {
+            Self::Message { excerpt, .. }
+            | Self::GuideStep { excerpt, .. }
+            | Self::DiffHunk { excerpt, .. } => {
+                let max = crate::review_guide::limit("OX_SIDE_CHAT_ANCHOR_BYTES", 16384);
+                excerpt.truncate(excerpt.floor_char_boundary(max.min(excerpt.len())));
+            }
+            Self::General => {}
+        }
+    }
+
     pub fn label(&self) -> String {
         match self {
             Self::General => "Current conversation".into(),

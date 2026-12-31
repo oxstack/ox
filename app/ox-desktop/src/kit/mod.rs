@@ -352,6 +352,17 @@ pub fn page_column() -> gpui::Div {
         .gap(px(SPACE_M))
 }
 
+pub fn status_badge(p: Palette, color: u32, label: &'static str) -> gpui::Div {
+    micro_label(p, label)
+        .px(px(SPACE_S))
+        .py(px(2.))
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(rgb(color))
+        .bg(rgb(p.panel))
+        .text_color(rgb(color))
+}
+
 pub fn small(p: Palette, label: impl Into<SharedString>) -> gpui::Div {
     gpui::div()
         .text_size(p.text(Step::Meta))

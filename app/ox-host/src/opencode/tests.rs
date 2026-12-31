@@ -166,6 +166,29 @@ fn startup(profile: &Profile) -> Vec<Exchange> {
 }
 
 #[test]
+fn ephemeral_profile_never_grants_tools() {
+    let tmp = private_tempdir();
+    let scope = owner(tmp.path(), "host", "provider/model");
+    let profile = Profile::prepare(tmp.path(), scope.clone())
+        .unwrap()
+        .tool_free();
+    assert!(bootstrap::tools_credential(&profile).unwrap().is_none());
+    let mut script = startup(&profile);
+    script.last_mut().unwrap().request = Some(
+        json!({"title":"test","permission":[{"permission":"*","pattern":"*","action":"deny"}]}),
+    );
+    let (address, server) = listen(scope.clone(), script);
+    let mut adapter = Adapter::connect(profile, address, "secret".into()).unwrap();
+    adapter.create(&scope, "test", None).unwrap();
+    adapter.contract = Contract::Api;
+    assert_eq!(
+        adapter.rules(Access::Yolo).unwrap(),
+        json!([{"action":"*","resource":"*","effect":"deny"}])
+    );
+    server.join().unwrap();
+}
+
+#[test]
 fn accepts_a_different_version_with_the_same_scoped_session_contract() {
     let tmp = private_tempdir();
     let project = tmp.path().join("project #1");

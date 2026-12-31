@@ -61,6 +61,7 @@ impl Owner {
 /// An OX-managed partition for a single owner. It never opens the user's
 /// unwrapped OpenCode database or another billing route's data.
 pub struct Profile {
+    pub(super) ephemeral: bool,
     owner: Owner,
     root: PathBuf,
 }
@@ -73,7 +74,11 @@ impl Profile {
         create_private(&base)?;
         let root = base.join(owner.profile_key());
         create_private(&root)?;
-        let profile = Self { owner, root };
+        let profile = Self {
+            owner,
+            root,
+            ephemeral: false,
+        };
         for path in [
             profile.cache_home(),
             profile.config_home(),
@@ -83,6 +88,11 @@ impl Profile {
             create_private(&path)?;
         }
         Ok(profile)
+    }
+
+    pub fn tool_free(mut self) -> Self {
+        self.ephemeral = true;
+        self
     }
 
     pub fn owner(&self) -> &Owner {

@@ -152,31 +152,38 @@ pub fn hunk_start(line: &str) -> usize {
 pub fn parse_review_guide_output(text: &str) -> Result<Vec<ReviewGuideStep>, String> {
     let text = bounded(text, "OX_REVIEW_GUIDE_OUTPUT_BYTES", 512 * 1024);
     let invalid = "Expected a JSON array of review steps";
-    let mut values = None;
-    for (i, _) in text
-        .match_indices(['[', '{'])
-        .take(limit("OX_REVIEW_GUIDE_PARSE_ATTEMPTS", 16))
-    {
-        if let Some(Ok(mut value)) = serde_json::Deserializer::from_str(&text[i..])
-            .into_iter::<serde_json::Value>()
-            .next()
-        {
-            if value.is_object() {
-                value = value["steps"].take()
-            }
-            if let serde_json::Value::Array(array) = value {
-                values = Some(array);
-                break;
-            }
+    fn steps(mut value: serde_json::Value) -> Option<Vec<ReviewGuideStep>> {
+        if value.is_object() {
+            value = value["steps"].take();
         }
+        serde_json::from_value::<Vec<ReviewGuideStep>>(value)
+            .ok()
+            .filter(|v| !v.is_empty())
     }
+    let parse = |raw: &str| serde_json::from_str(raw.trim()).ok().and_then(steps);
+    let attempts = limit("OX_REVIEW_GUIDE_PARSE_ATTEMPTS", 16);
+    let values = parse(&text)
+        .or_else(|| {
+            text.split("```")
+                .skip(1)
+                .step_by(2)
+                .take(attempts)
+                .find_map(|block| parse(block.strip_prefix("json").unwrap_or(block)))
+        })
+        .or_else(|| {
+            text.match_indices(['[', '{'])
+                .take(attempts)
+                .find_map(|(i, _)| {
+                    serde_json::Deserializer::from_str(&text[i..])
+                        .into_iter()
+                        .next()?
+                        .ok()
+                        .and_then(steps)
+                })
+        })
+        .ok_or(invalid)?;
     let mut steps = Vec::new();
-    for value in values
-        .ok_or(invalid)?
-        .into_iter()
-        .take(limit("OX_REVIEW_GUIDE_STEPS", 32))
-    {
-        let mut step: ReviewGuideStep = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    for mut step in values.into_iter().take(limit("OX_REVIEW_GUIDE_STEPS", 32)) {
         let path = &step.file;
         if path.is_empty()
             || path.starts_with(['/', '\\'])
@@ -231,6 +238,7 @@ mod tests {
         let raw = r#"[{"file":"a.rs","line_start":5,"title":"Foo","explanation":"Bar","risk":{"level":"High","note":"IO"}}]"#;
         for text in [
             raw.to_owned(),
+            format!("Reviewing files [1] and [2]:\n{raw}"),
             format!("Here\n```json\n{{\"steps\":{raw}}}\n```"),
         ] {
             let s = parse_review_guide_output(&text).unwrap();

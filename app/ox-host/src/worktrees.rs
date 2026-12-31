@@ -982,7 +982,19 @@ fn append_untracked_files(
         }
         let mut probe = Vec::new();
         let read_cap = (MAX_UNTRACKED_INLINE_BYTES + 1) as usize;
-        let _ = file.take(read_cap as u64).read_to_end(&mut probe);
+        let _ = (&file).take(read_cap as u64).read_to_end(&mut probe);
+        // Keep polling bounded even for multi-gigabyte untracked artifacts.
+        // Fingerprint the probe and the metadata of the same no-follow descriptor.
+        use sha2::Digest;
+        let mut digest = sha2::Sha256::new();
+        digest.update(&probe);
+        digest.update(len.to_le_bytes());
+        if let Ok(modified) = file.metadata().and_then(|m| m.modified())
+            && let Ok(time) = modified.duration_since(std::time::UNIX_EPOCH)
+        {
+            digest.update(time.as_nanos().to_le_bytes());
+        }
+        view.snapshot_refs.push(format!("{:x}", digest.finalize()));
         let actual_len = len.max(probe.len() as u64);
         let is_binary = probe.contains(&0);
         if is_binary {
@@ -1164,6 +1176,14 @@ mod tests {
         assert_eq!(large.status, "untracked");
         assert!(large.diff.is_empty());
         assert!(large.truncated);
+        let fingerprint =
+            |v| ox_desk_core::review_guide::snapshot_fingerprint(&GitDiffScope::Uncommitted, v);
+        fs::write(p.join("blob.bin"), [0u8, 159, 146, 151, 0]).unwrap();
+        let changed = read_git_diff(p, &GitDiffScope::Uncommitted, Vec::new(), &policy);
+        assert_ne!(fingerprint(&view), fingerprint(&changed));
+        fs::write(p.join("large.txt"), "b\n".repeat(10_000)).unwrap();
+        let last = read_git_diff(p, &GitDiffScope::Uncommitted, Vec::new(), &policy);
+        assert_ne!(fingerprint(&changed), fingerprint(&last));
     }
 
     #[test]

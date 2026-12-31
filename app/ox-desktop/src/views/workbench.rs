@@ -619,6 +619,7 @@ impl Workbench {
         let front = active.is_some();
         let first_frame = active.flatten();
         cx.observe_window_activation(window, |s, window, cx| {
+            s.watch_guide(window, cx);
             if window.is_window_active()
                 && let Some(waiter) = s.waiting_frame.take()
             {
@@ -633,6 +634,7 @@ impl Workbench {
         })
         .detach();
         cx.observe_window_visibility(window, |s, _, window, cx| {
+            s.watch_guide(window, cx);
             if s.store.is_some() {
                 let _ = s.wake.try_send(());
             }
@@ -1777,6 +1779,9 @@ impl Workbench {
         if front && !self.front {
             self.refresh_worker_hosts();
         }
+        if !front {
+            self.review.watch = None;
+        }
         self.front = front;
         if let Some(store) = &mut self.store {
             store.set_front(front);
@@ -1866,6 +1871,7 @@ impl Workbench {
             self.visible_inline_terminal = None;
             self.focus_editor_for = None;
             self.clear_browser_preview(Some(window), cx);
+            self.review.watch = None;
         }
         if front && !self.front {
             self.refresh_worker_hosts();
@@ -1895,7 +1901,7 @@ impl Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.watch_guide(cx);
+        self.watch_guide(window, cx);
         crate::app::guard(cx, |cx| self.draw(window, cx).into_any_element())
     }
 }

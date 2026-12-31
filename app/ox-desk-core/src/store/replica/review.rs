@@ -152,6 +152,18 @@ impl Store {
                     text: r.question,
                 });
             }
+            Action::CancelSideChat(_) => {
+                t.pending_chat = None;
+                if let Some(chat) = &mut t.chat {
+                    chat.status = SideChatStatus::Cancelled;
+                }
+            }
+            Action::CancelReviewGuide(_) => {
+                t.pending_guide = None;
+                if let Some(guide) = &mut t.guide {
+                    guide.status = ReviewGuideStatus::Cancelled;
+                }
+            }
             Action::ClearSideChat(_) | Action::CloseSideChat(_) => {
                 t.pending_chat = None;
                 t.chat = None;
@@ -182,7 +194,8 @@ impl Store {
             Action::GenerateReviewGuide(owner.into(), Box::new(request)),
         );
     }
-    pub fn open_side_chat(&mut self, owner: &str, anchor: SideChatAnchor) {
+    pub fn open_side_chat(&mut self, owner: &str, mut anchor: SideChatAnchor) {
+        anchor.bound_excerpt();
         if self
             .review_tools(owner)
             .and_then(|t| t.anchor.as_ref())

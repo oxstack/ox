@@ -43,7 +43,7 @@ result or checkpoint, then choose **Guide me**. Desktop shows the tour above
 the patch. Mobile opens a sheet. **Prev** and **Next** move between steps.
 **Jump to hunk** opens the file at the relevant patch. When the host reports a
 different snapshot, **Stale** means the explanation describes an earlier
-version. **Refresh** asks the selected model for a new tour.
+version. **Refresh tour** asks the selected model for a new tour.
 
 Choose **Ask in side chat** on a message, hunk or guide step. Desktop also
 offers **Side chat** in the session tools. The thread model is the default.
@@ -55,9 +55,11 @@ before sending. **Clear** removes the side history and keeps the anchor.
 
 The owning host advertises `review_guide` and `side_chat` independently.
 Both use protocol 13 with the existing minimum of 12. Codex and Claude use
-isolated tool-free turns. Hosted OpenCode and Oxa use read-only sessions in
-a temporary project. Antigravity uses its native Plan mode there. The host
-does not approve tools during these requests. A harness may retain its own
+isolated tool-free turns. Codex needs an explicit model, a saved start model
+or an API alias. OpenCode uses a temporary profile with every tool denied.
+Oxa sends a text-only request to its configured API alias. Antigravity runs
+in strict print mode with a separate server. These turns have no OX worker
+gateway. A target route must support the parent’s sensitivity level. A harness may retain its own
 account activity. OX keeps results in private `review-guides-v1.json` and
 `side-chats-v1.json` files outside the conversation catalog.
 
@@ -75,7 +77,9 @@ Git viewer and transport bounds still apply.
 | `OX_SIDE_CHAT_ANCHOR_BYTES` | 16384 | Selected excerpt |
 | `OX_SIDE_CHAT_MESSAGE_BYTES` | 32768 | Bytes per question or reply |
 | `OX_SIDE_CHAT_MESSAGES` | 40 | Messages per conversation |
-| `OX_SIDE_CHAT_SESSIONS` | 64 | Retained chats, with active requests kept until completion |
+| `OX_SIDE_CHAT_SESSIONS` | 64 | Retained side chats |
+| `OX_REVIEW_GUIDE_SESSIONS` | 64 | Retained guides |
+| `OX_REVIEW_TIMEOUT_SECS` | 180 | Inference time per guide or question |
 
 ## Checkpoints and the mobile outbox
 

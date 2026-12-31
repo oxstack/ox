@@ -364,6 +364,15 @@ impl Access {
             {
                 "Update this host to use review tools.".into()
             }
+            Action::GenerateReviewGuide(..) | Action::AskSideChat(..)
+                if !action.valid_review_request(
+                    |r| self.routes.contains(r),
+                    self.git_diff_scopes,
+                    self.checkpoints,
+                ) =>
+            {
+                "Check the review route, model, Git scope and question size.".into()
+            }
             Action::Checkpoint(..)
             | Action::ReadGitDiff(
                 _,
@@ -607,6 +616,11 @@ impl Access {
                         approval.is_none()
                             && !id.is_empty()
                             && id.len() <= 256
+                            && action.valid_review_request(
+                                |r| self.routes.contains(r),
+                                self.git_diff_scopes,
+                                self.checkpoints,
+                            )
                             && action
                                 .review_capability()
                                 .is_some_and(|c| self.review_caps.iter().any(|s| s == c))

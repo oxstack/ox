@@ -40,6 +40,7 @@ pub(super) fn open(
     host_id: String,
     state: &Path,
     config: &crate::runtime::RuntimeConfig,
+    ephemeral: bool,
     receive: impl Fn(LinkEvent) + Send + 'static,
 ) -> io::Result<Store> {
     let Billing::Api(alias) = &scope.route.billing else {
@@ -55,9 +56,18 @@ pub(super) fn open(
     }
     let owner = Owner::new(host_id, &scope.project, alias.clone()).map_err(io::Error::other)?;
     let profile = Profile::prepare(state, owner.clone()).map_err(io::Error::other)?;
+    let profile = if ephemeral {
+        profile.tool_free()
+    } else {
+        profile
+    };
     let ox = config.ox.clone();
     let path = config.path.clone();
-    let stock_clients = config.stock_clients.clone();
+    let stock_clients = if ephemeral {
+        None
+    } else {
+        config.stock_clients.clone()
+    };
     let (tx, rx) = sync_channel(32);
     thread::Builder::new()
         .name("ox-opencode-route".into())

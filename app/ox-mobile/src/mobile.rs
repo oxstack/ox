@@ -1469,6 +1469,7 @@ impl Mobile {
         let appearance_changed =
             cx.observe_window_appearance(window, |app, _, cx| app.sync_platform_appearance(cx));
         let scene_activated = cx.observe_window_activation(window, |app, window, cx| {
+            app.watch_guide(window, cx);
             if window.is_window_active() {
                 #[cfg(target_os = "android")]
                 {
@@ -6055,6 +6056,25 @@ impl Mobile {
         cx.notify();
     }
 
+    fn bring_answer(
+        &mut self,
+        chip: ox_desk_core::mentions::ComposerContext,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(store) = self.store() else {
+            return false;
+        };
+        if store.contexts(self.owner()).len() >= ox_desk_core::mentions::MAX_QUEUE_DEPTH {
+            self.failure(
+                io::Error::other("Remove a draft attachment before adding another."),
+                cx,
+            );
+            return false;
+        }
+        self.add_context(chip, cx);
+        self.flush_drafts();
+        true
+    }
     fn add_context(
         &mut self,
         context: ox_desk_core::mentions::ComposerContext,
@@ -7633,7 +7653,7 @@ async fn send_review(
 
 impl Render for Mobile {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.watch_guide(cx);
+        self.watch_guide(window, cx);
         self.sync_inline_terminal(window, cx);
         self.drive_recovery(window, cx);
         self.drive_catalog(window, cx);
@@ -9163,6 +9183,7 @@ impl Mobile {
     fn back_step(&self, cx: &App) -> Option<back::Step> {
         let conversation = self.screen == Screen::Conversation;
         let layers = back::Layers {
+            review_sheet: self.showing_review_sheet(),
             cabinet: self.cabinet.is_some(),
             session_actions: conversation && self.session_actions.thread().is_some(),
             access_picker: conversation && self.access_picker.belongs_to(self.owner()),
@@ -9209,10 +9230,6 @@ impl Mobile {
     /// Back, from the header button, the iOS edge swipe or Android's system
     /// Back. Returns whether anything changed.
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.showing_review_sheet() {
-            self.close_review_sheet(cx);
-            return true;
-        }
         use back::Step;
 
         let Some(step) = self.back_step(cx) else {
@@ -9220,6 +9237,7 @@ impl Mobile {
         };
         match step {
             Step::Held => return false,
+            Step::ReviewSheet => self.close_review_sheet(cx),
             // The same as the cabinet's Close: an unfinished run is kept.
             Step::Cabinet => self.leave_pocket_cabinet(cx),
             Step::SessionActions => self.session_actions.close(),

@@ -14,8 +14,13 @@ pub(super) struct Sheet {
     pub(super) jump: Option<(String, gpui::ScrollAnchor)>,
 }
 impl Mobile {
-    pub(super) fn watch_guide(&mut self, cx: &mut Context<Self>) {
-        let watching = self.screen == Screen::TurnReview
+    pub(super) fn watch_guide(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.review_sheet.binding.is_some() && !self.showing_review_sheet() {
+            self.review_sheet.binding = None;
+            self.review_sheet.chat = None;
+        }
+        let watching = window.is_window_active()
+            && self.screen == Screen::TurnReview
             && self
                 .owner()
                 .and_then(|id| self.store()?.review_tools(id)?.guide.as_ref())
@@ -96,6 +101,7 @@ impl Mobile {
             }) {
                 row = row.child(button("guide-me", "Guide me").on_click(cx.listener(
                     move |app, _, _, cx| {
+                        app.review_sheet.chat = None;
                         app.review_sheet.binding = app.turn_review_binding(None);
                         app.review_edit(cx, |store, id| {
                             if !store
@@ -160,7 +166,7 @@ impl Mobile {
         let p = Palette::get(cx);
         let chat = self.review_sheet.chat.as_ref();
         let mut view = scroll("review-overlay");
-        let header = div()
+        let header = scroll_rows::across_gutters(div())
             .flex()
             .items_center()
             .justify_between()
@@ -241,18 +247,24 @@ impl Mobile {
                                     "You".into()
                                 },
                             ))
-                            .child(m.text.clone());
+                            .child(conversation_rows::selectable(
+                                format!("chat-{}-{i}", session.id),
+                                m.text.clone(),
+                            ));
                         if m.assistant {
                             let chip = m.chip();
-                            let b = button(("bring-answer", i), "Bring answer back").min_h(px(48.));
+                            let b = button(("bring-answer", i), "Bring answer back").min_h(px(44.));
                             let b = if i + 1 == session.messages.len() {
                                 arcade::primary_keycap(b, p)
                             } else {
                                 b
                             };
                             card = card.child(b.on_click(cx.listener(move |a, _, w, cx| {
-                                a.add_context(chip.clone(), cx);
-                                a.close_review_sheet(cx);
+                                if !a.bring_answer(chip.clone(), cx) {
+                                    return;
+                                }
+                                a.review_sheet.chat = None;
+                                a.review_sheet.binding = None;
                                 a.navigate(Screen::Conversation, w, cx)
                             })))
                         }
@@ -319,13 +331,13 @@ impl Mobile {
                         view =
                             view.child(arcade::banner(p, Tone::Error, "GUIDED TOUR", e.clone(), cx))
                     }
-                    view = view.child(button("refresh-tour", "Refresh").on_click(cx.listener(
-                        move |a, _, _, cx| {
+                    view = view.child(button("refresh-tour", "Refresh tour").on_click(
+                        cx.listener(move |a, _, _, cx| {
                             a.review_edit(cx, |s, id| {
                                 s.guide_me(id, req.scope.clone(), req.recorded_turn)
                             })
-                        },
-                    )));
+                        }),
+                    ));
                     if let Some(step) = g.steps.get(t.step) {
                         let i = t.step;
                         let mut nav = div()
@@ -348,7 +360,10 @@ impl Mobile {
                             .gap_2()
                             .child(nav)
                             .child(step.title.clone())
-                            .child(step.explanation.clone());
+                            .child(conversation_rows::selectable(
+                                format!("guide-{}-{i}", g.id),
+                                step.explanation.clone(),
+                            ));
                         if let Some(r) = &step.risk {
                             card = card
                                 .child(arcade::status_pill(
@@ -361,7 +376,7 @@ impl Mobile {
                                     step.risk_label().unwrap(),
                                     cx,
                                 ))
-                                .child(r.note.clone())
+                                .when(!r.note.is_empty(), |card| card.child(r.note.clone()))
                         }
                         let target = step.clone();
                         let anchor = SideChatAnchor::step(g, step);

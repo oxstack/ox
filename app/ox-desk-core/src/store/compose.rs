@@ -1904,7 +1904,20 @@ impl Store {
         }
         let mut actions = vec![];
         for (i, c) in self.contexts(owner).iter().enumerate() {
-            actions.push((c.label().chars().take(38).collect(), Preview(i)));
+            let mut label = c.label();
+            if let Some((end, _)) = label.char_indices().nth(38) {
+                let end = if matches!(c, ComposerContext::SideChatAnswer { .. }) {
+                    label[..end]
+                        .rfind(' ')
+                        .filter(|&n| n > "Side chat · ".len())
+                        .unwrap_or(end)
+                } else {
+                    end
+                };
+                label.truncate(end);
+                label.push('…');
+            }
+            actions.push((label, Preview(i)));
             actions.push(("x".into(), Remove(i)));
             if self.preview_context == Some(i) {
                 let mut preview = c.excerpt().to_string();
