@@ -134,6 +134,8 @@ impl Relay {
         let (status, signal) = match state {
             "completed" => ("COMPLETED", Success),
             "changes_ready" => ("CHANGES READY", Success),
+            "declined" => ("DECLINED", Failure),
+            "detached" => ("DETACHED", Attention),
             "failed" => ("FAILED", Failure),
             "waiting_for_operator" => ("NEEDS YOU", Attention),
             "waiting" => ("WAITING", Attention),
@@ -184,12 +186,28 @@ fn native(text: &str) -> Option<Relay> {
     {
         let data: serde_json::Value = serde_json::from_str(inner).ok()?;
         let id = data["agent_id"].as_str()?;
-        let status = data["status"].as_object()?;
-        let (state, result) = status.iter().next()?;
-        if status.len() != 1 || id.is_empty() {
+        if id.trim().is_empty() {
             return None;
         }
-        return Relay::new(format!("Subagent {id}"), state, result.as_str()?);
+        let (state, result) = match &data["status"] {
+            serde_json::Value::String(state) => (state.as_str(), None),
+            serde_json::Value::Object(fields) if fields.len() == 1 => {
+                let (state, value) = fields.iter().next()?;
+                (state.as_str(), value.as_str())
+            }
+            _ => return None,
+        };
+        let body = result
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| data["summary"].as_str().filter(|s| !s.trim().is_empty()))
+            .unwrap_or(state);
+        let state = match state {
+            "errored" => "failed",
+            "shutdown" => "stopped",
+            "not_found" => "failed",
+            other => other,
+        };
+        return Relay::new(format!("Subagent {id}"), state, body);
     }
     if let Some(inner) = text
         .strip_prefix("<teammate-message teammate_id=\"")
@@ -204,7 +222,8 @@ fn native(text: &str) -> Option<Relay> {
     }
     let inner = text
         .strip_prefix("<task-notification>")?
-        .strip_suffix("</task-notification>")?;
+        .split_once("</task-notification>")?
+        .0;
     let field = |tag: &str| {
         inner
             .split_once(&format!("<{tag}>"))?
@@ -219,7 +238,10 @@ fn native(text: &str) -> Option<Relay> {
     Relay::new(
         format!("Task {id}"),
         field("status")?,
-        field("result").or_else(|| field("summary"))?,
+        field("result")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| field("summary"))?,
     )
 }
 
@@ -235,7 +257,8 @@ pub fn relay(source: Option<Source>, text: &str) -> Option<Relay> {
                 return Relay::new(peer.from, "message", &peer.text);
             }
             if text.starts_with("[OX PR Watch · #")
-                && text.ends_with("Advisory notification only: watching never grants git push or PR merge permission.") {
+                && (text.ends_with("Advisory notification only: watching never grants git push or PR merge permission.")
+                    || text.ends_with("Note: PR watching is advisory only and never grants git push or PR merge permission.")) {
                 return Relay::new("PR Watch", "update", text);
             }
             if source.is_some() {
@@ -334,6 +357,101 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn worker_outcomes_survive_legacy_and_tagged_replay() {
+        for source in [None, Some(Source::Worker)] {
+            for (state, status, signal) in [
+                ("declined", "DECLINED", Signal::Failure),
+                ("detached", "DETACHED", Signal::Attention),
+            ] {
+                let text = format!("OX worker #7: {state} (update 3).\nDetails");
+                let card = relay(source, &text).unwrap();
+                assert_eq!((card.status, card.signal), (status, signal));
+                assert_eq!(card.sender, "Worker #7 · Update 3");
+                assert_eq!(card.text, "Details");
+            }
+        }
+    }
+
+    #[test]
+    fn pr_watch_wake_and_investigate_are_updates() {
+        for source in [None, Some(Source::Peer)] {
+            for suffix in [
+                "Advisory notification only: watching never grants git push or PR merge permission.",
+                "Note: PR watching is advisory only and never grants git push or PR merge permission.",
+            ] {
+                let text = format!("[OX PR Watch · #42]\n{suffix}");
+                let card = relay(source, &text).unwrap();
+                assert_eq!((card.sender.as_str(), card.status), ("PR Watch", "UPDATE"));
+            }
+        }
+    }
+
+    #[test]
+    fn task_result_is_trimmed_and_metadata_stays_outside_the_card() {
+        for (result, expected) in [("  done\n", "done"), (" \n ", "fallback"), ("", "fallback")] {
+            let start = format!(
+                "<task-notification><task-id>42</task-id><status>completed</status><summary>fallback</summary><result>{result}</result>"
+            );
+            assert!(relay(None, &start).is_none());
+            let text = format!("{start}</task-notification>\nRead the output file: /tmp/out");
+            assert_eq!(relay(None, &text).unwrap().text, expected);
+            assert!(relay(None, &format!("Example: {text}")).is_none());
+        }
+    }
+
+    #[test]
+    fn native_subagent_outcomes_can_omit_result_text() {
+        for (status, summary, label, signal, body) in [
+            (
+                json!({"errored":"oops"}),
+                None,
+                "FAILED",
+                Signal::Failure,
+                "oops",
+            ),
+            (
+                json!({"completed":null}),
+                Some("done"),
+                "COMPLETED",
+                Signal::Success,
+                "done",
+            ),
+            (
+                json!({"completed":null}),
+                None,
+                "COMPLETED",
+                Signal::Success,
+                "completed",
+            ),
+            (
+                json!("shutdown"),
+                None,
+                "STOPPED",
+                Signal::Attention,
+                "shutdown",
+            ),
+            (
+                json!("not_found"),
+                None,
+                "FAILED",
+                Signal::Failure,
+                "not_found",
+            ),
+        ] {
+            let data = json!({"agent_id":"abc","status":status,"summary":summary});
+            let card = relay(
+                None,
+                &format!("<subagent_notification>{data}</subagent_notification>"),
+            )
+            .unwrap();
+            assert_eq!(
+                (card.status, card.signal, card.text.as_str()),
+                (label, signal, body)
+            );
+        }
     }
 
     #[test]

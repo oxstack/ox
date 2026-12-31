@@ -1037,8 +1037,12 @@ impl Store {
                 && let Some((_, request)) = crate::handoff::split_claude_turn(&update.text)
             {
                 let request = request.to_owned();
+                let source = update
+                    .detail
+                    .pointer("/UserMessage/source")
+                    .and_then(|value| serde_json::from_value(value.clone()).ok());
                 update.detail = json!(crate::transcript::item::Item::UserMessage {
-                    source: None,
+                    source,
                     content: vec![crate::transcript::item::Content {
                         text: Some(request.clone()),
                         path: None,
@@ -1600,12 +1604,16 @@ mod tests {
         // history above it already shows.
         store.show_moved_history("target", Vec::new(), None);
         let turn = "<ox-handoff>\ncarried\n</ox-handoff>\n\ncontinue here";
-        store
-            .opencode_event(idle("target", vec![user(turn)]))
-            .unwrap();
+        let mut input = user(turn);
+        input.detail["UserMessage"]["source"] = json!("person");
+        store.opencode_event(idle("target", vec![input])).unwrap();
         assert!(!store.opencode_is_blank("target"));
         let shown = &store.host_snapshot(&scope).transcripts["target"];
         assert_eq!(shown.items.last().unwrap().text, "continue here");
+        assert_eq!(
+            shown.items.last().unwrap().detail["UserMessage"]["source"],
+            "person"
+        );
     }
 
     #[test]

@@ -2441,6 +2441,7 @@ impl Stream {
     }
 
     fn flush_user(&mut self, t: &mut Transcript) {
+        self.next_source = None;
         if let Some((turn, item, input)) = self.take_pending_user() {
             t.observe_item(turn, item, input, true, None);
         }
@@ -2463,11 +2464,12 @@ impl Stream {
             Update::UserContent { message_id, text } if replay => {
                 if !matches!(&self.chunk, Some((Chunk::User, id)) if message_id.as_ref().is_none_or(|message| id.strip_prefix("User:") == Some(message.as_str())))
                 {
+                    let source = self.next_source.take();
                     self.flush_user(t);
                     self.turn += 1;
                     self.user.clear();
                     self.user_images = 0;
-                    self.user_source = self.next_source.take();
+                    self.user_source = source;
                     self.tools.clear();
                 }
                 let (turn, item) = self.chunk(Chunk::User, message_id);
@@ -2924,6 +2926,31 @@ mod image_tests {
             super::super::opencode::PROVIDER
         );
         assert_eq!(oc.command_caps(None).model, "openrouter/fast");
+    }
+
+    #[test]
+    fn replay_discards_an_unpaired_sender_before_an_agent_reply() {
+        let mut stream = Stream::default();
+        let mut transcript = Transcript::default();
+        for update in [
+            wire::Update::Sender(Source::Worker),
+            wire::Update::AgentText {
+                message_id: None,
+                text: "reply".into(),
+            },
+            wire::Update::UserContent {
+                message_id: None,
+                text: Some("later".into()),
+            },
+        ] {
+            stream.observe(&mut transcript, update, true, true);
+        }
+        stream.flush_user(&mut transcript);
+        let key = transcript.last_key().unwrap();
+        assert_eq!(
+            transcript.entry(&key).unwrap().item,
+            user_item("later".into(), 0, None)
+        );
     }
 
     #[test]

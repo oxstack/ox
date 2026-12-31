@@ -15734,7 +15734,7 @@ impl Mobile {
                                     palette,
                                     &format!("sent-{index}"),
                                     message.sent(),
-                                    div(),
+                                    None,
                                     cx,
                                 )
                             })),
@@ -17239,7 +17239,7 @@ impl Mobile {
                     div()
                         .py(px(6.))
                         .child(if let Some(message) = relay {
-                            conversation_rows::relay_card(palette, &id, message, actions, cx)
+                            conversation_rows::relay_card(palette, &id, message, Some(actions), cx)
                         } else {
                             conversation_rows::prompt_card(
                                 palette,

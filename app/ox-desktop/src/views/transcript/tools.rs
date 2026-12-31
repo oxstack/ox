@@ -181,13 +181,25 @@ fn message_text(content: &[Content], picture: Option<&str>) -> String {
         .join("\n")
 }
 
+fn relay_text(
+    text: String,
+    source: Option<ox_desk_core::session_message::Source>,
+    searching: bool,
+) -> String {
+    ox_desk_core::session_message::relay(source, &text).map_or(text, |m| {
+        if searching && m.status == "MESSAGE" {
+            format!("{}\n{}", m.sender, m.text)
+        } else {
+            m.excerpt()
+        }
+    })
+}
+
 fn text_of<'a>(entry: &'a Entry, picture: Option<&str>) -> Cow<'a, str> {
     match &entry.item {
         Item::UserMessage { content, source } => {
             let text = message_text(content, picture);
-            ox_desk_core::session_message::relay(*source, &text)
-                .map_or(text, |m| m.excerpt())
-                .into()
+            relay_text(text, *source, picture.is_some()).into()
         }
         Item::Reasoning { summary } => summary.join("\n\n").into(),
         Item::Plan { text } | Item::AgentMessage { text, .. } => text.as_str().into(),
@@ -678,6 +690,19 @@ mod tests {
         assert_eq!(found("İİ Build İ build", "build"), ["Build", "build"]);
         assert_eq!(found("STRASSE Ünder", "ünder"), ["Ünder"]);
         assert!(found("anything", "").is_empty());
+    }
+
+    #[test]
+    fn find_matches_a_relay_sender_while_copy_keeps_only_the_body() {
+        use ox_desk_core::session_message::{GUIDANCE, PREFIX};
+        let text = format!(
+            "{PREFIX}from CLI #1\n{GUIDANCE}\n\n{}",
+            r#"{"from":"Auditor","to":"Lead","text":"Done"}"#
+        );
+        let searched = super::relay_text(text.clone(), None, true);
+        assert_eq!(searched, "Auditor\nDone");
+        assert_eq!(occurrences(&searched, "auditor").len(), 1);
+        assert_eq!(super::relay_text(text, None, false), "Done");
     }
 
     #[test]

@@ -1,4 +1,5 @@
 //! Data displayed by a transcript, independent of the CLI that produced it.
+use crate::session_message::{self, Source};
 use serde::Deserialize;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -70,7 +71,7 @@ fn patch_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::sync::Arc<s
 pub enum Item {
     UserMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        source: Option<crate::session_message::Source>,
+        source: Option<Source>,
         content: Vec<Content>,
     },
     AgentMessage {
@@ -125,14 +126,27 @@ impl Item {
     }
 
     pub(crate) fn user_prompt_line(&self) -> Option<&str> {
-        let Self::UserMessage { content, .. } = self else {
+        let Self::UserMessage { content, source } = self else {
             return None;
         };
+        match source {
+            Some(Source::Worker | Source::Peer | Source::Parent) => return None,
+            None if session_message::relay(None, &joined_text(content)).is_some() => return None,
+            _ => {}
+        }
         content
             .iter()
             .filter_map(|part| part.text.as_deref())
             .find_map(first_line)
     }
+}
+
+pub(crate) fn joined_text(content: &[Content]) -> String {
+    content
+        .iter()
+        .filter_map(|part| part.text.as_deref())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub fn reasoning_parts(summary: &[String]) -> impl Iterator<Item = &str> {
@@ -150,6 +164,48 @@ pub(crate) fn nonblank(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::{FileChange, changes_diff_stats, diff_line_counts};
+
+    #[test]
+    fn sidebar_skips_arrivals_but_keeps_tasks_and_person_prompts() {
+        use super::{Content, Item, Source};
+        let input = |source| Item::UserMessage {
+            source,
+            content: vec![Content {
+                text: Some("OX worker #7: failed (update 3).".into()),
+                path: None,
+            }],
+        };
+        for source in [
+            None,
+            Some(Source::Worker),
+            Some(Source::Peer),
+            Some(Source::Parent),
+        ] {
+            assert_eq!(input(source).user_prompt_line(), None);
+        }
+        for source in [Source::Person, Source::Assignment, Source::Routine] {
+            assert_eq!(
+                input(Some(source)).user_prompt_line(),
+                Some("OX worker #7: failed (update 3).")
+            );
+        }
+        let peer = Item::UserMessage {
+            source: None,
+            content: [
+                "OX session message from CLI #1",
+                crate::session_message::GUIDANCE,
+                "",
+                r#"{"from":"CLI","to":"OX","text":"hello"}"#,
+            ]
+            .into_iter()
+            .map(|text| Content {
+                text: Some(text.into()),
+                path: None,
+            })
+            .collect(),
+        };
+        assert_eq!(peer.user_prompt_line(), None);
+    }
 
     #[test]
     fn file_change_caches_diff_stats_and_ignores_cache_in_equality() {

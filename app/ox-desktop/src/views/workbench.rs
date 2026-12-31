@@ -3122,7 +3122,7 @@ impl Workbench {
                                         .map(|message| {
                                             let message = message.sent();
                                             super::transcript::relay_card(p, &message, div())
-                                                .child(div().child(message.text))
+                                                .child(div().w_full().min_w_0().child(message.text))
                                         }),
                                 ),
                         )

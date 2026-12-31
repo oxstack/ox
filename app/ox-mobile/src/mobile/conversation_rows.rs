@@ -64,7 +64,7 @@ pub(crate) fn relay_card(
     p: Palette,
     id: &str,
     message: ox_desk_core::session_message::Relay,
-    actions: gpui::Div,
+    actions: Option<gpui::Div>,
     cx: &App,
 ) -> gpui::Div {
     use ox_desk_core::{cartridge::RELAY_PIXELS, session_message::Signal};
@@ -105,7 +105,7 @@ pub(crate) fn relay_card(
                 .text_color(rgb(p.fg))
                 .child(selectable(format!("prompt-text-{id}"), message.text)),
         )
-        .child(actions)
+        .children(actions)
 }
 
 pub(crate) fn message_actions(quote: Button, side: Option<Button>, copy: Button) -> gpui::Div {

@@ -533,7 +533,9 @@ pub(super) fn timeline(page: &HistoryPage) -> Timeline {
                         .as_str()
                         .and_then(|s| s.strip_prefix("<ox-context>\n"))
                 {
-                    source = ox_desk_core::session_message::Source::context(context);
+                    if let Some(parsed) = ox_desk_core::session_message::Source::context(context) {
+                        source = Some(parsed);
+                    }
                     if entry.parts.iter().all(|p| p["synthetic"] == true) {
                         pending = source;
                     }
@@ -806,12 +808,21 @@ mod tests {
     #[test]
     fn both_opencode_generations_keep_the_sender_without_showing_context() {
         let context = json!({"type":"text","synthetic":true,"text":"<ox-context>\nOX generated this worker status update.\nsecret\n</ox-context>"});
+        let memory = json!({"type":"text","synthetic":true,"text":"<ox-context>\nExtra memory\n</ox-context>"});
         let prompt = json!({"id":"visible","type":"text","text":"hello"});
         let entry = |id: &str, parts| HistoryEntry {
             info: json!({"role":"user","id":id}),
             parts,
         };
         for mut entries in [
+            vec![entry(
+                "first",
+                vec![context.clone(), memory.clone(), prompt.clone()],
+            )],
+            vec![
+                entry("synthetic", vec![context.clone()]),
+                entry("first", vec![memory, prompt.clone()]),
+            ],
             vec![entry("first", vec![context.clone(), prompt.clone()])],
             vec![
                 entry("synthetic", vec![context.clone()]),
