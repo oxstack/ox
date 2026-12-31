@@ -26,7 +26,7 @@ use std::{
 
 const INDEX_FILE: &str = "transcript-index-v2.json";
 const LEGACY_INDEX_FILE: &str = "transcript-index-v1.json";
-const INDEX_VERSION: u32 = 5;
+const INDEX_VERSION: u32 = 6;
 
 const MAX_DISCOVERED_CANDIDATES: usize = 16_384;
 const MAX_INDEXED_DOCS: usize = 2048;
@@ -5188,6 +5188,48 @@ mod tests {
         };
         let parent_key = format!("claude:subscription:{parent_uuid}");
 
+        // Seed a stale v5 cache carrying a truncated child entry with matching mtime/composite
+        // fingerprint so we verify the `INDEX_VERSION` bump discards it and rebuilds full content.
+        let tiny_path = subagents.join("agent-tiny1.jsonl");
+        let tiny_meta = fs::metadata(&tiny_path).unwrap();
+        let parent_meta = fs::metadata(&parent_path).unwrap();
+        let stale_fingerprint = tiny_meta.len().saturating_add(parent_meta.len());
+        let stale_mtime_sec = tiny_meta.mtime().max(parent_meta.mtime());
+        let stale_mtime_nsec = if parent_meta.mtime() > tiny_meta.mtime() {
+            parent_meta.mtime_nsec()
+        } else if parent_meta.mtime() == tiny_meta.mtime() {
+            tiny_meta.mtime_nsec().max(parent_meta.mtime_nsec())
+        } else {
+            tiny_meta.mtime_nsec()
+        };
+        let stale_cache = CachedIndexOnDisk {
+            version: INDEX_VERSION - 1,
+            docs: vec![IndexedDoc {
+                source_key: format!("claude-sub:{}", tiny_path.display()),
+                source_path: Some(tiny_path.clone()),
+                thread_id: format!("{parent_key}/toolu_tiny_child"),
+                project: proj.clone(),
+                route: Route {
+                    runtime: Runtime::Claude,
+                    billing: Billing::Subscription,
+                },
+                title: "Stale truncated child".into(),
+                updated_at: stale_mtime_sec,
+                parent_thread_id: Some(parent_key.clone()),
+                worker: true,
+                mtime_sec: stale_mtime_sec,
+                mtime_nsec: stale_mtime_nsec,
+                file_size: stale_fingerprint,
+                text: "truncated_stale_v5_content".into(),
+                model_hints: Vec::new(),
+            }],
+        };
+        fs::write(
+            sources.cache_dir.join(INDEX_FILE),
+            serde_json::to_vec(&stale_cache).unwrap(),
+        )
+        .unwrap();
+
         for (needle, expected_tool) in [
             ("unique_tiny_subagent_token_alpha", "toolu_tiny_child"),
             ("unique_mid_subagent_token_bravo", "toolu_mid_child"),
@@ -5217,5 +5259,25 @@ mod tests {
             );
             assert!(hits[0].worker);
         }
+
+        let rebuilt: CachedIndexOnDisk =
+            serde_json::from_slice(&fs::read(sources.cache_dir.join(INDEX_FILE)).unwrap()).unwrap();
+        assert_eq!(rebuilt.version, INDEX_VERSION);
+        assert!(
+            search(
+                &sources,
+                &[],
+                &TranscriptSearchQuery {
+                    query: "truncated_stale_v5_content".into(),
+                    project: Some(proj.clone()),
+                    limit: Some(10),
+                    ..Default::default()
+                },
+                Some(std::slice::from_ref(&proj)),
+                std::slice::from_ref(&proj),
+            )
+            .is_empty(),
+            "stale v5 truncated cache entry must be discarded after version bump"
+        );
     }
 }
