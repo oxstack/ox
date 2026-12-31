@@ -12,6 +12,8 @@ use ox_host_web::{
 
 struct AgentScope {
     level: Option<Level>,
+    verified_level: Option<Level>,
+    may_author_gate: bool,
     project: Option<Project>,
     folder: PathBuf,
 }
@@ -40,6 +42,25 @@ impl AgentScope {
             })
     }
 
+    fn may_write_gate(&self) -> Result<Level, String> {
+        if !self.may_author_gate {
+            return Err(
+                "Saving or modifying a routine gate_command over a host link requires command access (may_run_commands) on this host."
+                    .into(),
+            );
+        }
+        self.verified_level
+            .filter(|level| *level >= Level::Yolo)
+            .ok_or_else(|| {
+                "Routine gate commands run on the host outside the workspace sandbox and require a verified YOLO session (Level::Yolo), or saving from OX Desktop, ox routine, or a paired device with terminal access."
+                    .into()
+            })
+    }
+
+    fn has_gate_authority(&self) -> bool {
+        self.may_write_gate().is_ok()
+    }
+
     fn check_routes(&self, definition: &RoutineDefinition) -> Result<(), String> {
         let ceiling = self.may_write()?;
         for target in std::iter::once(&definition.primary).chain(&definition.backup) {
@@ -56,9 +77,11 @@ impl AgentScope {
         current: Option<&RoutineDefinition>,
     ) -> Result<(), String> {
         if (!definition.enabled || definition.archived)
+            && !crate::routines::requires_gate_command_authority(definition, current)
             && current.is_some_and(|current| {
                 current.folder == definition.folder
                     && current.project == definition.project
+                    && current.checkout == definition.checkout
                     && current.instructions == definition.instructions
                     && current.primary == definition.primary
                     && current.backup == definition.backup
@@ -66,7 +89,14 @@ impl AgentScope {
         {
             // A routine can be paused while its working directory is unavailable.
             self.may_write()?;
+            crate::routines::validate(definition)?;
             return Ok(());
+        }
+        // Any agent-created, modified, removed, or re-targeted gate_command (or
+        // gate_timeout_seconds change) runs outside the workspace sandbox and
+        // requires verified Level::Yolo (plus command authority on linked hosts).
+        if crate::routines::requires_gate_command_authority(definition, current) {
+            self.may_write_gate()?;
         }
         self.check_routes(definition)?;
         let folder = definition.folder.get_or_insert_with(|| self.folder.clone());
@@ -87,6 +117,10 @@ impl AgentScope {
         if !allowed {
             return Err("Choose a working folder in this session's project.".into());
         }
+        if crate::routines::requires_gate_command_authority(definition, current) {
+            self.may_write_gate()?;
+        }
+        crate::routines::validate(definition)?;
         Ok(())
     }
 }
@@ -100,17 +134,21 @@ impl Engine {
         key: String,
         request: RoutineRequest,
         level: Option<Level>,
+        unverified_terminal: bool,
+        routine_gates: bool,
         project: Option<Box<Project>>,
         folder: PathBuf,
         identity: String,
     ) -> io::Result<()> {
         let scope = AgentScope {
             level,
+            verified_level: (!unverified_terminal).then_some(level).flatten(),
+            may_author_gate: true,
             project: project.map(|p| *p),
             folder,
         };
         let result = self
-            .scoped_routine(request, &scope, &identity)
+            .scoped_routine(request, &scope, &identity, routine_gates)
             .and_then(serialize);
         self.answer(Replier::Client(client, key), result)
     }
@@ -120,13 +158,35 @@ impl Engine {
         client: u64,
         key: String,
         host: Option<String>,
-        request: RoutineRequest,
+        mut request: RoutineRequest,
     ) -> io::Result<()> {
+        let client_supports_gates = self
+            .clients
+            .get(&client)
+            .and_then(|c| c.peer.capabilities.as_ref())
+            .is_some_and(|caps| caps.contains(ox_desk_core::routines::ROUTINE_GATES_CAPABILITY));
         if self.owns_routines(host.as_deref()) {
-            let response = self.routine_request(request, &format!("local-client-{client}"));
+            if let RoutineRequest::Save { definition } = &mut request {
+                let current = (!definition.id.is_empty())
+                    .then(|| self.ledger.data.routines.definitions.get(&definition.id))
+                    .flatten();
+                crate::routines::preserve_legacy_omissions(
+                    definition,
+                    current,
+                    client_supports_gates,
+                );
+            }
+            let caller = format!("local-client-{client}");
+            let response =
+                self.routine_request_with_gate_authorizer(request, &caller, Some(caller.as_str()));
             return self.reply(client, Server::Routines { id: key, response });
         }
-        let result = self.remote_routine(host.as_deref().unwrap(), request, None);
+        let result = self.remote_routine(
+            host.as_deref().unwrap(),
+            request,
+            None,
+            client_supports_gates,
+        );
         let tx = self.tx.clone();
         thread::spawn(move || {
             let response = match result.and_then(send) {
@@ -152,6 +212,19 @@ impl Engine {
         request: RoutineRequest,
         reply: Replier,
     ) -> io::Result<()> {
+        let client_supports_gates = match (&reply, caller) {
+            (Replier::Client(client_id, _), Caller::External(ext)) => {
+                ext.verified_level.is_some()
+                    || self
+                        .clients
+                        .get(client_id)
+                        .and_then(|c| c.peer.capabilities.as_ref())
+                        .is_some_and(|caps| {
+                            caps.contains(ox_desk_core::routines::ROUTINE_GATES_CAPABILITY)
+                        })
+            }
+            _ => true,
+        };
         let read_only = matches!(
             request,
             RoutineRequest::List { .. }
@@ -169,19 +242,24 @@ impl Engine {
             // One engine keeps the schedule, so a routine never runs twice.
             let tx = self.tx.clone();
             thread::spawn(move || {
-                let result = forward_routine(&owner, request, scope, identity);
+                let result =
+                    forward_routine(&owner, request, scope, identity, client_supports_gates);
                 let _ = tx.send(Message::RoutineAgentReply(reply, result));
             });
             return Ok(());
         }
         if self.owns_routines(host.as_deref()) {
             let result = self
-                .scoped_routine(request, &scope, &identity)
+                .scoped_routine(request, &scope, &identity, client_supports_gates)
                 .and_then(serialize);
             return self.answer(reply, result);
         }
-        let result =
-            self.remote_routine(host.as_deref().unwrap(), request, Some((scope, identity)));
+        let result = self.remote_routine(
+            host.as_deref().unwrap(),
+            request,
+            Some((scope, identity)),
+            client_supports_gates,
+        );
         let tx = self.tx.clone();
         thread::spawn(move || {
             let result = result.and_then(send).and_then(serialize);
@@ -204,12 +282,13 @@ impl Engine {
                 return self.routine_scope(
                     scope.project.clone(),
                     Some(Level::Read),
+                    Some(Level::Read),
                     "hosted-agent".into(),
                 );
             }
             caller => self.resolve(caller)?,
         };
-        let (folder, level, identity) = match resolved {
+        let (folder, level, verified_level, identity) = match resolved {
             Resolved::Hosted { scope, session } => {
                 let store = &self.running[&scope].store;
                 let origin = self
@@ -218,17 +297,26 @@ impl Engine {
                     .map(|entry| &entry.origin);
                 let ceiling =
                     crate::workers::source_level(store.applied_ceiling(Some(&session)), origin);
-                (scope.project, ceiling, format!("agent:{session}"))
+                (scope.project, ceiling, ceiling, format!("agent:{session}"))
             }
             Resolved::Terminal {
                 project,
                 launch,
                 session,
+                verified_level,
             } => {
                 let identity = session.unwrap_or(launch);
+                let terminal_ceiling = self.terminal_ceiling();
+                let capped_verified = if terminal_ceiling < Level::Write {
+                    verified_level.map(|v| v.min(terminal_ceiling))
+                } else {
+                    verified_level
+                };
+                let effective = Some(capped_verified.unwrap_or(terminal_ceiling));
                 (
                     project,
-                    Some(self.terminal_ceiling()),
+                    effective,
+                    capped_verified,
                     format!("terminal-agent:{identity}"),
                 )
             }
@@ -236,19 +324,22 @@ impl Engine {
                 return Err("Linked routine access must use the paired owner connection.".into());
             }
         };
-        self.routine_scope(folder, level, identity)
+        self.routine_scope(folder, level, verified_level, identity)
     }
 
     fn routine_scope(
         &self,
         folder: PathBuf,
         level: Option<Level>,
+        verified_level: Option<Level>,
         identity: String,
     ) -> Result<(AgentScope, String), String> {
         let projects = crate::projects::read(&self.host_dir).map_err(|error| error.to_string())?;
         Ok((
             AgentScope {
                 level,
+                verified_level,
+                may_author_gate: true,
                 project: ox_desk_core::projects::owner(&projects, &folder).cloned(),
                 folder,
             },
@@ -261,6 +352,7 @@ impl Engine {
         mut request: RoutineRequest,
         scope: &AgentScope,
         identity: &str,
+        client_supports_gates: bool,
     ) -> Result<RoutineResponse, String> {
         let routines = &self.ledger.data.routines;
         let existing = |id: &str| {
@@ -286,9 +378,20 @@ impl Engine {
                 let current = (!definition.id.is_empty())
                     .then(|| existing(&definition.id))
                     .transpose()?;
+                crate::routines::preserve_legacy_omissions(
+                    definition,
+                    current,
+                    client_supports_gates,
+                );
                 scope.bind_definition(definition, current)?;
             }
-            RoutineRequest::Run { routine } => scope.check_routes(existing(routine)?)?,
+            RoutineRequest::Run { routine } => {
+                let def = existing(routine)?;
+                if crate::routines::normalize_gate(def.gate_command.as_deref()).is_some() {
+                    scope.may_write_gate()?;
+                }
+                scope.check_routes(def)?;
+            }
             RoutineRequest::Cancel { run } => {
                 scope.may_write()?;
                 if !routines
@@ -303,7 +406,11 @@ impl Engine {
                     .get(run)
                     .filter(|execution| scope.may_see(&execution.definition))
                     .ok_or("Unknown run in this project.")?;
-                scope.check_routes(existing(&execution.run.routine)?)?;
+                let def = existing(&execution.run.routine)?;
+                if crate::routines::normalize_gate(def.gate_command.as_deref()).is_some() {
+                    scope.may_write_gate()?;
+                }
+                scope.check_routes(def)?;
             }
             RoutineRequest::Preview { .. } => {}
             RoutineRequest::Emit { .. } | RoutineRequest::GithubWebhook { .. } => {
@@ -312,7 +419,14 @@ impl Engine {
                 );
             }
         }
-        let mut response = self.routine_request(request, identity);
+        let gate_authorizer = scope
+            .has_gate_authority()
+            .then(|| crate::routines::agent_gate_authorizer(identity));
+        let mut response = self.routine_request_with_gate_authorizer(
+            request,
+            identity,
+            gate_authorizer.as_deref(),
+        );
         let routines = &self.ledger.data.routines;
         response
             .definitions
@@ -328,6 +442,9 @@ impl Engine {
                 .get(routine)
                 .is_some_and(|definition| scope.may_see(definition))
         });
+        if !client_supports_gates {
+            response.project_for_legacy_gates();
+        }
         Ok(response)
     }
 
@@ -344,6 +461,7 @@ impl Engine {
         target: &str,
         request: RoutineRequest,
         agent: Option<(AgentScope, String)>,
+        caller_supports_gates: bool,
     ) -> Result<(SavedHost, JobRequest), String> {
         let hosts = paired_hosts::worker_links(&self.host_dir.join("worker-links.json"))
             .map_err(|e| e.to_string())?;
@@ -361,16 +479,29 @@ impl Engine {
             }
             host.clone()
         };
-        let (repository, level, agent) = if let Some((scope, identity)) = agent {
-            let repository = scope.project.and_then(|project| project.repository_id)
-                .ok_or("Register the calling repository as an OX project before editing routines on a linked host.")?;
+        let (repository, level, unverified_level, agent) = if let Some((scope, identity)) = agent {
+            if request.uses_gates_or_worktree()
+                && let RoutineRequest::Save { definition } = &request
+                && definition.id.is_empty()
+                && (crate::routines::normalize_gate(definition.gate_command.as_deref()).is_some()
+                    || definition.gate_timeout_seconds.is_some())
+            {
+                scope.may_write_gate()?;
+            }
+            let repository = scope
+                .project
+                .and_then(|project| project.repository_id)
+                .ok_or(
+                    "Register the calling repository as an OX project before editing routines on a linked host.",
+                )?;
             (
                 Some(repository),
                 scope.level.unwrap_or(Level::Read),
+                scope.verified_level.is_none(),
                 identity,
             )
         } else {
-            (None, Level::Yolo, "local-operator".into())
+            (None, Level::Yolo, false, "local-operator".into())
         };
         let request = JobRequest {
             source: self.host_id.to_string(),
@@ -383,6 +514,8 @@ impl Engine {
                 level,
                 agent,
                 request,
+                routine_gates: caller_supports_gates,
+                unverified_level,
             },
         };
         Ok((host, request))
@@ -394,6 +527,8 @@ impl Engine {
             level,
             agent,
             request,
+            routine_gates,
+            unverified_level,
         } = &job.request.operation
         else {
             return Err("Invalid linked routine operation.".into());
@@ -403,12 +538,45 @@ impl Engine {
             return Err("This owner has not granted routine access to the worker link.".into());
         }
         let level = grant.ceiling.min(*level);
+        let mut request = request.clone();
         let Some(repository) = repository else {
-            // An authorized operator using a linked host still obeys the link's
-            // permission ceiling, even when the operation isn't project-scoped.
-            self.check_linked_routine_authority(request, level)?;
+            if let RoutineRequest::Save { definition } = &mut request {
+                let current = (!definition.id.is_empty())
+                    .then(|| self.ledger.data.routines.definitions.get(&definition.id))
+                    .flatten();
+                crate::routines::preserve_legacy_omissions(definition, current, *routine_gates);
+            }
             let identity = linked_routine_identity(&job.request.source, &job.device, agent, false);
-            return serialize(self.routine_request(request.clone(), &identity));
+            let is_operator =
+                crate::routines::is_linked_operator_caller(&identity) && !*unverified_level;
+            // An authorized operator using a linked host still obeys the link's
+            // permission ceiling and command grant, even when unscoped.
+            self.check_linked_routine_authority(
+                &request,
+                level,
+                grant.may_run_commands,
+                is_operator,
+            )?;
+            let gate_authorizer = if grant.may_manage_routines && grant.may_run_commands {
+                if is_operator {
+                    Some(identity.clone())
+                } else if !*unverified_level && level >= Level::Yolo {
+                    Some(crate::routines::agent_gate_authorizer(&identity))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let mut response = self.routine_request_with_gate_authorizer(
+                request,
+                &identity,
+                gate_authorizer.as_deref(),
+            );
+            if !*routine_gates {
+                response.project_for_legacy_gates();
+            }
+            return serialize(response);
         };
         let identity = linked_routine_identity(&job.request.source, &job.device, agent, true);
         let projects = crate::projects::read(&self.host_dir).map_err(|e| e.to_string())?;
@@ -430,18 +598,43 @@ impl Engine {
             .ok_or("The owner's project has no working folder.")?;
         let scope = AgentScope {
             level: Some(level),
+            verified_level: (!*unverified_level).then_some(level),
+            may_author_gate: grant.may_manage_routines && grant.may_run_commands,
             project: Some(project),
             folder,
         };
-        self.scoped_routine(request.clone(), &scope, &identity)
-            .and_then(serialize)
+        let mut response = self.scoped_routine(request, &scope, &identity, *routine_gates)?;
+        if !*routine_gates {
+            response.project_for_legacy_gates();
+        }
+        serialize(response)
     }
 
     fn check_linked_routine_authority(
         &self,
         request: &RoutineRequest,
         level: Level,
+        may_run_commands: bool,
+        is_operator: bool,
     ) -> Result<(), String> {
+        let require_gate_authority = |needs_gate: bool| -> Result<(), String> {
+            if !needs_gate {
+                return Ok(());
+            }
+            if !may_run_commands {
+                return Err(
+                    "Saving or modifying a routine gate_command over a host link requires command access (may_run_commands) on this host."
+                        .into(),
+                );
+            }
+            if !is_operator && level < Level::Yolo {
+                return Err(
+                    "Routine gate commands run on the host outside the workspace sandbox and require a verified YOLO session (Level::Yolo), or saving from OX Desktop, ox routine, or a paired device with terminal access."
+                        .into(),
+                );
+            }
+            Ok(())
+        };
         let definition = match request {
             RoutineRequest::List { .. }
             | RoutineRequest::Get { .. }
@@ -452,13 +645,47 @@ impl Engine {
             RoutineRequest::Cancel { .. } => None,
             RoutineRequest::Recover { run } => {
                 let routines = &self.ledger.data.routines;
-                routines
+                let def = routines
                     .get(run)
-                    .and_then(|execution| routines.definitions.get(&execution.run.routine))
+                    .and_then(|execution| routines.definitions.get(&execution.run.routine));
+                if def.is_some_and(|d| {
+                    crate::routines::normalize_gate(d.gate_command.as_deref()).is_some()
+                }) {
+                    if !may_run_commands {
+                        return Err(
+                            "Running or recovering a routine with a gate_command over a host link requires command access (may_run_commands) on this host."
+                                .into(),
+                        );
+                    }
+                    require_gate_authority(true)?;
+                }
+                def
             }
 
-            RoutineRequest::Save { definition } => Some(definition.as_ref()),
-            RoutineRequest::Run { routine } => self.ledger.data.routines.definitions.get(routine),
+            RoutineRequest::Save { definition } => {
+                let current = (!definition.id.is_empty())
+                    .then(|| self.ledger.data.routines.definitions.get(&definition.id))
+                    .flatten();
+                require_gate_authority(crate::routines::requires_gate_command_authority(
+                    definition, current,
+                ))?;
+                Some(definition.as_ref())
+            }
+            RoutineRequest::Run { routine } => {
+                let def = self.ledger.data.routines.definitions.get(routine);
+                if def.is_some_and(|d| {
+                    crate::routines::normalize_gate(d.gate_command.as_deref()).is_some()
+                }) {
+                    if !may_run_commands {
+                        return Err(
+                            "Running or recovering a routine with a gate_command over a host link requires command access (may_run_commands) on this host."
+                                .into(),
+                        );
+                    }
+                    require_gate_authority(true)?;
+                }
+                def
+            }
         };
         if level < Level::Write {
             return Err(
@@ -493,6 +720,7 @@ fn forward_routine(
     request: RoutineRequest,
     scope: AgentScope,
     identity: String,
+    caller_supports_gates: bool,
 ) -> Result<Value, String> {
     use std::io::{BufRead, Write};
     let exchange = || -> io::Result<Result<Value, String>> {
@@ -500,24 +728,45 @@ fn forward_routine(
         crate::transport::same_user(&stream)?;
         stream.set_read_timeout(Some(Duration::from_secs(60)))?;
         let id = uuid::Uuid::new_v4().to_string();
-        for frame in [
-            Client::Hello {
-                version: wire::VERSION,
-            },
-            Client::EngineRoutine {
-                id: id.clone(),
-                request,
-                level: scope.level,
-                project: scope.project.map(Box::new),
-                folder: scope.folder,
-                identity,
-            },
-        ] {
-            let mut bytes = serde_json::to_vec(&frame)?;
-            bytes.push(b'\n');
-            stream.write_all(&bytes)?;
+        let mut hello_bytes = serde_json::to_vec(&Client::Hello {
+            version: wire::VERSION,
+        })?;
+        hello_bytes.push(b'\n');
+        stream.write_all(&hello_bytes)?;
+        let mut lines = io::BufReader::new(stream.try_clone()?).split(b'\n');
+        let mut owner_supports_gates = false;
+        if let Some(first) = lines.next().transpose()? {
+            match serde_json::from_slice::<Server>(&first) {
+                Ok(Server::Hello { capabilities, .. }) => {
+                    owner_supports_gates = capabilities
+                        .iter()
+                        .any(|c| c == ox_desk_core::routines::ROUTINE_GATES_CAPABILITY);
+                }
+                Ok(Server::Error { message, .. }) => return Ok(Err(message)),
+                _ => (),
+            }
         }
-        let mut lines = io::BufReader::new(stream).split(b'\n');
+        if !owner_supports_gates && request.uses_gates_or_worktree() {
+            return Ok(Err(
+                "Finish the OX host update before saving routine gate commands or per-run worktrees."
+                    .into(),
+            ));
+        }
+        let unverified_terminal =
+            owner_supports_gates && scope.level.is_some() && scope.verified_level.is_none();
+        let routine_gates = owner_supports_gates && caller_supports_gates;
+        let mut req_bytes = serde_json::to_vec(&Client::EngineRoutine {
+            id: id.clone(),
+            request,
+            level: scope.level,
+            unverified_terminal,
+            routine_gates,
+            project: scope.project.map(Box::new),
+            folder: scope.folder,
+            identity,
+        })?;
+        req_bytes.push(b'\n');
+        stream.write_all(&req_bytes)?;
         while let Some(line) = lines.next().transpose()? {
             match serde_json::from_slice::<Server>(&line) {
                 Ok(Server::WorkerReply {
@@ -543,7 +792,28 @@ fn serialize(response: RoutineResponse) -> Result<Value, String> {
     serde_json::to_value(response).map_err(|error| error.to_string())
 }
 
-fn send((host, request): (SavedHost, JobRequest)) -> Result<RoutineResponse, String> {
+fn send((host, mut request): (SavedHost, JobRequest)) -> Result<RoutineResponse, String> {
+    if let Operation::Routine {
+        request: inner,
+        routine_gates,
+        unverified_level,
+        ..
+    } = &mut request.operation
+    {
+        let peer_supports_gates =
+            ox_host_web::inventory::peer_supports_routine_gates(&host, &request.source)
+                .unwrap_or(false);
+        if !peer_supports_gates && inner.uses_gates_or_worktree() {
+            return Err(
+                "Update the linked routine owner to use routine gate commands or per-run worktrees."
+                    .into(),
+            );
+        }
+        *routine_gates &= peer_supports_gates;
+        if !peer_supports_gates {
+            *unverified_level = false;
+        }
+    }
     let payload = linked_jobs::send(&host, &request).map_err(|error| error.to_string())??;
     serde_json::from_value(payload).map_err(|error| error.to_string())
 }
@@ -572,6 +842,8 @@ mod tests {
         let folder = dir.path().canonicalize().unwrap();
         let scope = AgentScope {
             level: Some(Level::Read),
+            verified_level: Some(Level::Read),
+            may_author_gate: true,
             project: None,
             folder: folder.clone(),
         };
@@ -584,12 +856,116 @@ mod tests {
     }
 
     #[test]
+    fn non_yolo_sessions_cannot_save_or_retime_gate_commands_while_verified_yolo_sessions_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+        let existing = definition(folder.clone());
+
+        for (level, verified_level) in [
+            (None, None),
+            (Some(Level::Read), Some(Level::Read)),
+            // Unverified terminal launch where effective `level` defaults to Write ceiling,
+            // while `verified_level` is None!
+            (Some(Level::Write), None),
+            // Verified Write (workspace-write / acceptEdits) and Classifier (auto) sessions
+            // are sandboxed/bounded and must NOT authorize unsandboxed host gate_command!
+            (Some(Level::Write), Some(Level::Write)),
+            (Some(Level::Classifier), Some(Level::Classifier)),
+            // Unverified terminal even when effective level is Yolo.
+            (Some(Level::Yolo), None),
+        ] {
+            let scope = AgentScope {
+                level,
+                verified_level,
+                may_author_gate: true,
+                project: None,
+                folder: folder.clone(),
+            };
+            let mut with_gate = existing.clone();
+            with_gate.gate_command = Some("echo pwn".into());
+            with_gate.enabled = false;
+            let err = scope
+                .bind_definition(&mut with_gate, Some(&existing))
+                .unwrap_err();
+            assert!(
+                err.contains("YOLO") || err.contains("Level::Yolo") || err.contains("write"),
+                "unexpected error for ({level:?}, {verified_level:?}): {err}"
+            );
+        }
+
+        let no_cmd_link = AgentScope {
+            level: Some(Level::Yolo),
+            verified_level: Some(Level::Yolo),
+            may_author_gate: false,
+            project: None,
+            folder: folder.clone(),
+        };
+        let mut with_gate = existing.clone();
+        with_gate.gate_command = Some("echo pwn".into());
+        assert!(
+            no_cmd_link
+                .bind_definition(&mut with_gate, Some(&existing))
+                .unwrap_err()
+                .contains("may_run_commands")
+        );
+
+        let yolo = AgentScope {
+            level: Some(Level::Yolo),
+            verified_level: Some(Level::Yolo),
+            may_author_gate: true,
+            project: None,
+            folder: folder.clone(),
+        };
+        let mut allowed = existing.clone();
+        allowed.gate_command = Some("git status --porcelain | grep -q .".into());
+        allowed.gate_timeout_seconds = Some(120);
+        allowed.gate_authorized_by = Some("agent:yolo:sess-1".into());
+        assert!(yolo.bind_definition(&mut allowed, Some(&existing)).is_ok());
+
+        // A verified Write session can pause an existing gated routine if it leaves the
+        // gate command, timeout, and execution context untouched, but CANNOT modify
+        // `gate_timeout_seconds` (even while pausing!).
+        let writer = AgentScope {
+            level: Some(Level::Write),
+            verified_level: Some(Level::Write),
+            may_author_gate: true,
+            project: None,
+            folder: folder.clone(),
+        };
+        let mut pause_only = allowed.clone();
+        pause_only.enabled = false;
+        assert!(
+            writer
+                .bind_definition(&mut pause_only, Some(&allowed))
+                .is_ok()
+        );
+
+        let mut sneak_timeout = allowed.clone();
+        sneak_timeout.enabled = false;
+        sneak_timeout.gate_timeout_seconds = Some(0);
+        let timeout_err = writer
+            .bind_definition(&mut sneak_timeout, Some(&allowed))
+            .unwrap_err();
+        assert!(
+            timeout_err.contains("YOLO") || timeout_err.contains("Level::Yolo"),
+            "unexpected timeout modification error: {timeout_err}"
+        );
+
+        assert!(
+            yolo.bind_definition(&mut sneak_timeout, Some(&allowed))
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn a_writer_cannot_schedule_a_privileged_backup_or_a_different_workspace() {
         let dir = tempfile::tempdir().unwrap();
         let sibling = tempfile::tempdir().unwrap();
         let folder = dir.path().canonicalize().unwrap();
         let scope = AgentScope {
             level: Some(Level::Write),
+            verified_level: Some(Level::Write),
+            may_author_gate: true,
             project: None,
             folder: folder.clone(),
         };
@@ -613,6 +989,8 @@ mod tests {
         let folder = dir.path().canonicalize().unwrap();
         let scope = AgentScope {
             level: Some(Level::Write),
+            verified_level: Some(Level::Write),
+            may_author_gate: true,
             project: None,
             folder: folder.clone(),
         };
@@ -637,6 +1015,285 @@ mod tests {
         assert_eq!(
             linked_routine_identity("host-a", "dev-1", "local-operator", true),
             "linked:host-a:dev-1:agent:linked"
+        );
+    }
+
+    #[test]
+    fn forward_routine_omits_new_fields_for_legacy_owner_with_deny_unknown_fields() {
+        use serde::Deserialize;
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        // Exact `Client::EngineRoutine` variant from `ff7978a4` with `deny_unknown_fields`.
+        #[allow(dead_code)]
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+        enum LegacyFf7978a4Client {
+            Hello {
+                version: u32,
+            },
+            EngineRoutine {
+                id: String,
+                request: Box<RoutineRequest>,
+                level: Option<Level>,
+                project: Option<Box<Project>>,
+                folder: PathBuf,
+                identity: String,
+            },
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("legacy-owner.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let hello: LegacyFf7978a4Client = serde_json::from_str(line.trim()).unwrap();
+            assert!(matches!(hello, LegacyFf7978a4Client::Hello { .. }));
+
+            // Reply WITHOUT `routine_gates` capability, mimicking `ff7978a4`.
+            let server_hello = serde_json::to_vec(&Server::Hello {
+                version: 12,
+                capabilities: vec![ox_desk_core::routines::CAPABILITY.into()],
+                routes: vec![],
+                projects: vec![],
+                host: None,
+            })
+            .unwrap();
+            stream.write_all(&server_hello).unwrap();
+            stream.write_all(b"\n").unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let parsed: LegacyFf7978a4Client = serde_json::from_str(line.trim())
+                .expect("legacy owner with deny_unknown_fields must decode forwarded frame");
+            let req_id = match parsed {
+                LegacyFf7978a4Client::EngineRoutine { id, .. } => id,
+                other => panic!("unexpected frame: {other:?}"),
+            };
+            let reply = serde_json::to_vec(&Server::WorkerReply {
+                id: req_id,
+                result: Some(json!({"owner": "legacy-host"})),
+                error: None,
+            })
+            .unwrap();
+            stream.write_all(&reply).unwrap();
+            stream.write_all(b"\n").unwrap();
+        });
+
+        // Even when caller_supports_gates is true and terminal is unverified,
+        // forwarding to a legacy owner must omit both `routine_gates` and `unverified_terminal`.
+        let scope = AgentScope {
+            level: Some(Level::Write),
+            verified_level: None,
+            may_author_gate: true,
+            project: None,
+            folder: folder.clone(),
+        };
+        let result = forward_routine(
+            &sock,
+            RoutineRequest::Save {
+                definition: Box::new(definition(folder)),
+            },
+            scope,
+            "terminal-agent:test".into(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(result["owner"], "legacy-host");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn non_yolo_agent_editing_gated_routine_with_noncanonical_folder_is_rejected_and_cannot_mint_yolo_stamp()
+     {
+        use ox_desk_core::{origin::ExternalCaller, runtime::Runtime};
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap().join("workspace");
+        let real_folder = workspace.join("real");
+        let symlink_folder = workspace.join("symlink-to-real");
+        std::fs::create_dir_all(&real_folder).unwrap();
+        std::os::unix::fs::symlink(&real_folder, &symlink_folder).unwrap();
+
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let cfg = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: root.path().into(),
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let mut engine = Engine::open(cfg, root.path(), tx).unwrap();
+        let (peer, out) = crate::transport::test_peer();
+        engine.clients.insert(
+            1,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: Some(wire::VERSION),
+                prepared: None,
+                subscription: None,
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        engine
+            .request(
+                1,
+                Client::Capabilities {
+                    capabilities: std::collections::BTreeSet::from([
+                        ox_desk_core::routines::ROUTINE_GATES_CAPABILITY.into(),
+                    ]),
+                },
+            )
+            .unwrap();
+
+        // Save a gated routine whose persisted `folder` is the noncanonical symlink path.
+        let mut initial = definition(symlink_folder.clone());
+        initial.gate_command = Some("test -d .".into());
+        let saved = engine.routine_request(
+            RoutineRequest::Save {
+                definition: Box::new(initial),
+            },
+            "local-operator",
+        );
+        assert!(saved.error.is_none(), "{saved:?}");
+        let existing = saved.definitions[0].clone();
+        assert_eq!(existing.folder.as_ref(), Some(&symlink_folder));
+        assert_eq!(
+            existing.gate_authorized_by.as_deref(),
+            Some("local-operator")
+        );
+
+        let call_agent_save = |engine: &mut Engine,
+                               req_id: &str,
+                               verified_level: Option<Level>,
+                               def: RoutineDefinition| {
+            engine
+                .request(
+                    1,
+                    Client::WorkerCall {
+                        id: req_id.into(),
+                        caller: ExternalCaller {
+                            project: workspace.clone(),
+                            runtime: Runtime::Codex,
+                            session: Some("write-sess-1".into()),
+                            launch: "write-launch-1".into(),
+                            verified_level,
+                        },
+                        call: ParentCall::Routine {
+                            host: None,
+                            request: RoutineRequest::Save {
+                                definition: Box::new(def),
+                            },
+                        },
+                    },
+                )
+                .unwrap();
+            serde_json::from_slice::<Server>(&out.try_recv().unwrap()).unwrap()
+        };
+
+        // 1. Non-YOLO callers (Write, Classifier, and unverified terminal) editing only the
+        //    title of the noncanonical-folder gated routine are rejected and never mint a
+        //    YOLO-qualified `gate_authorized_by` stamp.
+        for (req_id, verified_level) in [
+            ("write-title-edit", Some(Level::Write)),
+            ("classifier-title-edit", Some(Level::Classifier)),
+            ("unverified-title-edit", None),
+        ] {
+            let mut title_edit = existing.clone();
+            title_edit.title = "Innocent title rename".into();
+            let reply = call_agent_save(&mut engine, req_id, verified_level, title_edit);
+            assert!(
+                matches!(&reply, Server::WorkerReply { error: Some(err), .. } if err.contains("YOLO")),
+                "expected YOLO refusal for {verified_level:?} on noncanonical folder edit, got {reply:?}"
+            );
+            let stored = &engine.ledger.data.routines.definitions[&existing.id];
+            assert_eq!(stored.revision, 1);
+            assert_eq!(stored.title, "Review notes");
+            assert_eq!(stored.folder.as_ref(), Some(&symlink_folder));
+            assert_eq!(stored.gate_authorized_by.as_deref(), Some("local-operator"));
+        }
+
+        // 2. Even if an existing gated routine has a canonical folder, an invalid legacy
+        //    non-YOLO `gate_authorized_by` stamp cannot be laundered or preserved as active by
+        //    a non-YOLO title edit; and `Routines::save_with_gate_authorizer` refuses `None`
+        //    whenever post-canonicalization `folder` or existing stamp requires gate authority.
+        let mut canon_existing = existing.clone();
+        canon_existing.folder = Some(real_folder.clone());
+        assert!(
+            engine
+                .ledger
+                .data
+                .routines
+                .clone()
+                .save_with_gate_authorizer(
+                    canon_existing,
+                    "host-1",
+                    "terminal-agent:write-sess-1",
+                    None,
+                    999,
+                )
+                .unwrap_err()
+                .contains("YOLO")
+        );
+
+        engine
+            .ledger
+            .change(|data| {
+                let stored = data.routines.definitions.get_mut(&existing.id).unwrap();
+                stored.gate_authorized_by = Some("terminal-agent:legacy-write".into());
+            })
+            .unwrap();
+        let mut launder_attempt = engine.ledger.data.routines.definitions[&existing.id].clone();
+        launder_attempt.title = "Attempt to launder legacy stamp".into();
+        let launder_reply = call_agent_save(
+            &mut engine,
+            "write-launder",
+            Some(Level::Write),
+            launder_attempt,
+        );
+        assert!(
+            matches!(&launder_reply, Server::WorkerReply { error: Some(err), .. } if err.contains("YOLO")),
+            "expected YOLO refusal when existing gate_authorized_by is invalid, got {launder_reply:?}"
+        );
+        assert_eq!(
+            engine.ledger.data.routines.definitions[&existing.id]
+                .gate_authorized_by
+                .as_deref(),
+            Some("terminal-agent:legacy-write")
+        );
+
+        // 3. A verified YOLO caller CAN perform the edit, canonicalizing `folder` and
+        //    stamping a genuine YOLO-qualified `gate_authorized_by`.
+        let mut yolo_edit = engine.ledger.data.routines.definitions[&existing.id].clone();
+        yolo_edit.title = "Authorized YOLO rename".into();
+        let yolo_reply =
+            call_agent_save(&mut engine, "yolo-title-edit", Some(Level::Yolo), yolo_edit);
+        let Server::WorkerReply {
+            result: Some(val),
+            error: None,
+            ..
+        } = yolo_reply
+        else {
+            panic!("expected verified YOLO edit to succeed");
+        };
+        let resp: RoutineResponse = serde_json::from_value(val).unwrap();
+        let updated = &resp.definitions[0];
+        assert_eq!(updated.revision, 2);
+        assert_eq!(updated.title, "Authorized YOLO rename");
+        assert_eq!(updated.folder.as_ref(), Some(&real_folder));
+        assert_eq!(
+            updated.gate_authorized_by.as_deref(),
+            Some("terminal-agent:yolo:write-sess-1")
         );
     }
 }

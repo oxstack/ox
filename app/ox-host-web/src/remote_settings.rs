@@ -1373,13 +1373,15 @@ async fn settings_request(
     }
     // Project definitions, worker rules included, are host configuration: the
     // signature above covers this exact edit, and the session host applies it.
-    if let Ok(super::project_edits::RoutineRequest::Routine { request }) =
-        serde_json::from_str(text)
+    if let Ok(super::project_edits::RoutineRequest::Routine {
+        request,
+        capabilities,
+    }) = serde_json::from_str(text)
     {
         let _slot = HELPERS
             .try_acquire()
             .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-        return super::project_edits::routine(&app, &id, request).await;
+        return super::project_edits::routine(&app, &id, request, capabilities).await;
     }
     if let Ok(request) = serde_json::from_str::<super::project_edits::ProjectRequest>(text) {
         let _slot = HELPERS

@@ -412,6 +412,7 @@ impl Workspace {
                 .map_or_else(Vec::new, |d| d.projects.clone()),
             routes,
             current_route,
+            routine_gates: inv.defined.as_ref().is_some_and(|d| d.routine_gates),
         };
         let owner = cx.weak_entity();
         let handle = w.window_handle();

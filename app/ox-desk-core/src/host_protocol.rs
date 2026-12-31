@@ -77,10 +77,17 @@ pub fn declare_capabilities(
     caps: &[String],
 ) -> std::io::Result<()> {
     if accepts_client_capabilities(version, caps) {
+        let mut declared = BTreeSet::from(["merge_patch".into()]);
+        if caps
+            .iter()
+            .any(|c| c == crate::routines::ROUTINE_GATES_CAPABILITY)
+        {
+            declared.insert(crate::routines::ROUTINE_GATES_CAPABILITY.into());
+        }
         write_frame(
             out,
             &Client::Capabilities {
-                capabilities: BTreeSet::from(["merge_patch".into()]),
+                capabilities: declared,
             },
         )?;
     }
@@ -163,6 +170,8 @@ pub enum Client {
         id: String,
         request: crate::routines::RoutineRequest,
         device: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        routine_gates: bool,
     },
     /// Read a phase from an already-running scope. No subscription or launch.
     ReadLiveActivity {
@@ -363,6 +372,10 @@ pub enum Client {
         id: String,
         request: crate::routines::RoutineRequest,
         level: Option<crate::modes::Level>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unverified_terminal: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        routine_gates: bool,
         project: Option<Box<Project>>,
         folder: PathBuf,
         identity: String,
@@ -618,6 +631,9 @@ pub const WORKSPACE_FILE_LITERALS: &str = "workspace_file_literals";
 
 /// Hosts that accept the optional PNG flag on workspace file reads.
 pub const WORKSPACE_FILE_PNG: &str = "workspace_file_png";
+
+/// Hosts that accept `Action::ReadGitDiff` and reply with `Server::GitDiff`.
+pub const GIT_DIFF_SCOPES_CAPABILITY: &str = "git_diff_scopes";
 
 /// Hosts that store defined projects and accept `Client::EditProject`.
 pub const PROJECTS: &str = "projects";
@@ -1044,10 +1060,128 @@ pub enum Server {
         id: String,
         file: WorkspaceFile,
     },
+    /// A bounded Git diff computed on the host for the checkout or linked worker
+    /// results of a subscribed scope. Answers `Action::ReadGitDiff`.
+    GitDiff {
+        id: String,
+        scope: Scope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<String>,
+        request: GitDiffScope,
+        view: GitDiffView,
+    },
     Error {
         id: Option<String>,
         message: String,
     },
+}
+
+/// Which Git diff a client requests from the host for the subscribed checkout or lead.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GitDiffScope {
+    /// Working tree + staged changes vs `HEAD`, plus bounded untracked file summaries.
+    Uncommitted,
+    /// Three-dot `base...HEAD` merge-base diff (`None` auto-detects the repository's default base branch).
+    Branch {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+    },
+    /// Diffs worker result refs, branches, or isolated checkouts linked to the active lead session.
+    WorkerResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job_id: Option<String>,
+    },
+}
+
+impl GitDiffScope {
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Uncommitted => true,
+            Self::Branch { base } => base.as_ref().is_none_or(|b| valid_git_diff_ref(b)),
+            Self::WorkerResult { job_id } => job_id.as_ref().is_none_or(|id| {
+                let trimmed = id.trim();
+                !trimmed.is_empty()
+                    && trimmed.len() <= 128
+                    && !trimmed.chars().any(char::is_control)
+            }),
+        }
+    }
+}
+
+pub fn valid_git_diff_ref(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 256
+        && !trimmed.starts_with('-')
+        && !trimmed.contains("..")
+        && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// One worker choice available under the `Workers` diff scope for the active lead.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct GitDiffWorkerOption {
+    pub job_id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+}
+
+/// One changed or untracked file entry in a host-generated [`GitDiffView`].
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct GitDiffFile {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub diff: String,
+    /// `"modified"`, `"added"`, `"deleted"`, `"renamed"`, `"untracked"`, or `"binary"`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub additions: usize,
+    #[serde(default)]
+    pub deletions: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// Host-generated Git diff payload with explicit provenance, base/worker metadata, and bounded patches.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct GitDiffView {
+    /// Human-readable provenance label (e.g. `"Host Git · working tree vs HEAD"`).
+    #[serde(default)]
+    pub source_label: String,
+    /// Canonical checkout directory on the host that `files` are relative to when
+    /// inspecting an isolated worker worktree or result checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base_candidates: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_worker: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workers: Vec<GitDiffWorkerOption>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<GitDiffFile>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub omitted_files: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 /// A bounded, read-only preview of a file or directory inside a workspace.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

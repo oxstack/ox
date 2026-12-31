@@ -3,6 +3,7 @@ pub(crate) mod browser;
 pub(crate) mod cli_path;
 mod host_client;
 pub(crate) mod hosts;
+pub(crate) mod ide;
 #[cfg(test)]
 pub(crate) use host_client::open_store;
 pub(crate) use host_client::{

@@ -67,7 +67,8 @@ pub fn target(action: &Action) -> Target<'_> {
         | NativeCommand(id, _)
         | PaletteCommand(id, _)
         | Terminal(id)
-        | TerminalText(id, _) => id.as_deref().map_or(Target::Draft, Target::Conversation),
+        | TerminalText(id, _)
+        | ReadGitDiff(id, _) => id.as_deref().map_or(Target::Draft, Target::Conversation),
         NewDraft | SetNextAccess(_) => Target::Draft,
         PaletteSearch(_) | PaletteMore | SearchThreads(_) | MoreThreads | DismissNotice
         | ReadAccountLimits => Target::Scope,

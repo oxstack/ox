@@ -109,7 +109,7 @@ impl Subscription {
 /// OpenCode keeps one controller per project partition, shared by both engines'
 /// host ID, so its routes stay with the primary during an update: the second
 /// engine never opens one, and has no OpenCode state to hand over.
-fn primary_only(scope: &Scope) -> bool {
+pub(super) fn primary_only(scope: &Scope) -> bool {
     scope.route.runtime == ox_desk_core::runtime::Runtime::OpenCode
 }
 
@@ -156,12 +156,15 @@ pub(super) fn attach(
     Ok(())
 }
 
+struct RemoteGreeting {
+    stream: UnixStream,
+    hello: Vec<u8>,
+    capabilities: Vec<String>,
+    accepts_capabilities: bool,
+}
+
 /// Say hello to the selected release. `None` when it refuses this protocol version.
-fn greet(
-    pool: &Pool,
-    backend: &Backend,
-    version: u32,
-) -> io::Result<Option<(UnixStream, Vec<u8>)>> {
+fn greet(pool: &Pool, backend: &Backend, version: u32) -> io::Result<Option<RemoteGreeting>> {
     let mut remote = match backend.connect() {
         Ok(remote) => remote,
         Err(e)
@@ -180,7 +183,19 @@ fn greet(
     let hello = read_first_line(&mut remote)?;
     remote.set_read_timeout(None)?;
     match serde_json::from_slice::<Server>(&hello) {
-        Ok(Server::Hello { .. }) => Ok(Some((remote, hello))),
+        Ok(Server::Hello {
+            version: selected,
+            capabilities,
+            ..
+        }) => {
+            let accepts_capabilities = wire::accepts_client_capabilities(selected, &capabilities);
+            Ok(Some(RemoteGreeting {
+                stream: remote,
+                hello,
+                capabilities,
+                accepts_capabilities,
+            }))
+        }
         Ok(Server::Error { .. }) => Ok(None),
         _ => Err(io::Error::other("The selected host release did not answer")),
     }
@@ -212,6 +227,8 @@ struct Connection {
     streams: Streams,
     mode: Mode,
     version: Option<u32>,
+    client_capabilities: Option<Client>,
+    remote_accepts_capabilities: bool,
     surface: Option<Surface>,
     /// The relay registration for handoff history reads, sent to both engines.
     handoff_reads: Option<Client>,
@@ -244,6 +261,8 @@ pub(super) fn serve(pool: Arc<Pool>, streams: Streams) -> io::Result<()> {
         streams,
         mode: Mode::Waiting,
         version: None,
+        client_capabilities: None,
+        remote_accepts_capabilities: false,
         surface: None,
         handoff_reads: None,
         subscription: None,
@@ -283,6 +302,7 @@ impl Connection {
                     Mode::Merged(backend) => {
                         let backend = backend.clone();
                         self.streams.remote = None;
+                        self.remote_accepts_capabilities = false;
                         let (frames, resubscribe_local) =
                             self.views.drop_remote(&self.pool, &backend)?;
                         for frame in frames {
@@ -326,7 +346,14 @@ impl Connection {
     fn connect(&mut self, backend: &Backend) -> io::Result<Option<UnixStream>> {
         let version = self.version.unwrap_or(wire::VERSION);
         match greet(&self.pool, backend, version) {
-            Ok(Some((remote, _))) => {
+            Ok(Some(RemoteGreeting {
+                stream: remote,
+                capabilities,
+                accepts_capabilities,
+                ..
+            })) => {
+                self.remote_accepts_capabilities = accepts_capabilities;
+                self.views.set_engine_capabilities(true, &capabilities);
                 self.epoch += 1;
                 let epoch = self.epoch;
                 reader(&remote, self.tx.clone(), Peer::Remote(epoch), move |r| {
@@ -351,6 +378,11 @@ impl Connection {
 
     /// Start merging `backend`: both engines send this client's view again.
     fn merge(&mut self, backend: Arc<Backend>, mut remote: UnixStream) -> io::Result<()> {
+        if self.remote_accepts_capabilities
+            && let Some(caps) = &self.client_capabilities
+        {
+            write_frame(&mut remote, caps)?;
+        }
         if let Some(surface) = self.surface {
             write_frame(&mut remote, &Client::Surface { surface })?;
         }
@@ -428,7 +460,16 @@ impl Connection {
         let backend = self.seen.clone();
         let remote = match &backend {
             Some(backend) => match greet(&self.pool, backend, v) {
-                Ok(Some((remote, hello))) => Some((remote, hello)),
+                Ok(Some(RemoteGreeting {
+                    stream: remote,
+                    hello,
+                    capabilities,
+                    accepts_capabilities,
+                })) => {
+                    self.remote_accepts_capabilities = accepts_capabilities;
+                    self.views.set_engine_capabilities(true, &capabilities);
+                    Some((remote, hello))
+                }
                 Ok(None) => {
                     self.refused = true;
                     None
@@ -485,9 +526,17 @@ impl Connection {
             Client::Hello { version: v } if self.version.is_none() => {
                 return self.hello(*v, &bytes);
             }
-            // The public Hello came from the primary. A secondary may still
-            // speak v12 and never offered to accept this declaration.
-            Client::Capabilities { .. } => return write_raw(&mut self.streams.local, &bytes),
+            // The public Hello came from the primary. Forward the declaration to
+            // a secondary only when its own Hello offered `client_capabilities`.
+            Client::Capabilities { capabilities } => {
+                self.client_capabilities = Some(Client::Capabilities {
+                    capabilities: capabilities.clone(),
+                });
+                if matches!(self.mode, Mode::Merged(_)) && self.remote_accepts_capabilities {
+                    self.send_remote(&request);
+                }
+                return write_raw(&mut self.streams.local, &bytes);
+            }
             Client::Surface { surface: s } => self.surface = Some(*s),
             Client::WatchHandoffReads { proof } => {
                 self.handoff_reads = Some(Client::WatchHandoffReads {
@@ -587,16 +636,23 @@ impl Connection {
             }
             _ if remote => Ok(()),
             _ => {
-                // Only an opening needs reading here, and it is small: a path, a
-                // route and two IDs. Snapshots and timelines pass unparsed.
-                if self.pool.tracking()
-                    && bytes.len() <= 16 * 1024
-                    && let Ok(Server::Opened { scope, thread, .. }) =
-                        serde_json::from_slice::<Server>(&bytes)
+                // Only an opening or the initial hello needs reading here, and both are
+                // small. Snapshots and timelines pass unparsed.
+                if (!self.views.hello_seen(Slot::Primary) || self.pool.tracking())
+                    && bytes.len() <= 64 * 1024
+                    && let Ok(frame) = serde_json::from_slice::<Server>(&bytes)
                 {
-                    self.pool
-                        .owners
-                        .bind(&scope, "native", &thread, Slot::Primary)?;
+                    match frame {
+                        Server::Hello { capabilities, .. } => {
+                            self.views.set_engine_capabilities(false, &capabilities);
+                        }
+                        Server::Opened { scope, thread, .. } if self.pool.tracking() => {
+                            self.pool
+                                .owners
+                                .bind(&scope, "native", &thread, Slot::Primary)?;
+                        }
+                        _ => (),
+                    }
                 }
                 write_raw(&mut self.streams.public, &bytes)
             }
@@ -628,7 +684,22 @@ pub(super) fn route(
         // to a different worker there.
         return Ok(match owner(pool, Slot::Primary, request)? {
             Some(Slot::Secondary) => refusal(request).map_or(Route::Unchanged, Route::Refuse),
-            _ => Route::Unchanged,
+            _ => {
+                if let Client::Act {
+                    id,
+                    action: Action::ReadGitDiff(..),
+                    ..
+                } = &*request
+                    && views.hello_seen(Slot::Primary)
+                    && !views.supports_git_diff_scopes(Slot::Primary)
+                {
+                    return Ok(Route::Refuse(Box::new(Server::Error {
+                        id: Some(id.clone()),
+                        message: UNSUPPORTED_GIT_DIFF_SCOPES.into(),
+                    })));
+                }
+                Route::Unchanged
+            }
         });
     };
     let either = if connected { Route::Both } else { Route::Local };
@@ -704,7 +775,22 @@ pub(super) fn route(
     if let Some(reply) = refused(pool, request)? {
         return Ok(Route::Refuse(reply));
     }
-    Ok(match owner(pool, new, request)?.unwrap_or(Slot::Primary) {
+    let slot = owner(pool, new, request)?.unwrap_or(Slot::Primary);
+    if let Client::Act {
+        id,
+        action: Action::ReadGitDiff(..),
+        ..
+    } = &*request
+    {
+        let reachable = slot == Slot::Primary || connected;
+        if reachable && views.hello_seen(slot) && !views.supports_git_diff_scopes(slot) {
+            return Ok(Route::Refuse(Box::new(Server::Error {
+                id: Some(id.clone()),
+                message: UNSUPPORTED_GIT_DIFF_SCOPES.into(),
+            })));
+        }
+    }
+    Ok(match slot {
         Slot::Primary => Route::Local,
         Slot::Secondary if connected => Route::Remote,
         Slot::Secondary => refusal(request).map_or(Route::Local, Route::Refuse),
@@ -924,6 +1010,8 @@ fn caller_owner(
 }
 
 const RECONNECTING: &str = "The OX host release that runs this work is reconnecting. Try again.";
+const UNSUPPORTED_GIT_DIFF_SCOPES: &str =
+    "The OX host release that owns this session does not support Git diff scopes yet.";
 
 fn must_pin(action: &Action) -> bool {
     matches!(

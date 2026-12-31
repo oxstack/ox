@@ -39,6 +39,11 @@ pub(crate) fn encode_for(
             if version < ox_desk_core::host_protocol::OXA_VERSION {
                 response.omit_unsupported_routes(version);
             }
+            if !client_capabilities
+                .is_some_and(|caps| caps.contains(ox_desk_core::routines::ROUTINE_GATES_CAPABILITY))
+            {
+                response.project_for_legacy_gates();
+            }
         }
         Server::Hello {
             routes,
@@ -85,6 +90,7 @@ pub(crate) fn encode_for(
         | Server::Delta { scope, .. }
         | Server::TerminalPreview { scope, .. }
         | Server::Handoff { scope, .. }
+        | Server::GitDiff { scope, .. }
             if !supports_route(version, &scope.route) =>
         {
             return Ok(None);

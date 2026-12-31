@@ -1003,6 +1003,9 @@ impl HostLink {
             )));
         }
         let placement = caps.iter().any(|c| c == "worker_placement");
+        let git_diff_scopes = caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::GIT_DIFF_SCOPES_CAPABILITY);
         let after = resume
             .filter(|(at, _)| {
                 *at == scope && version >= ox_desk_core::host_protocol::SUBSCRIBE_RESUME_VERSION
@@ -1023,6 +1026,7 @@ impl HostLink {
             local: matches!(self, Self::Local),
             native_commands: self.remote().is_some(),
             worker_placement: placement,
+            git_diff_scopes,
             after,
             terminal,
         }
@@ -1284,12 +1288,32 @@ impl HostLink {
         request: ox_desk_core::routines::RoutineRequest,
     ) -> io::Result<ox_desk_core::routines::RoutineResponse> {
         if let Some(host) = self.remote() {
-            let reply = host
-                .settings(serde_json::json!({
+            let supports_gates = remote_read(host, true, |link| {
+                Ok(link
+                    .hello
+                    .caps
+                    .iter()
+                    .any(|c| c == ox_desk_core::routines::ROUTINE_GATES_CAPABILITY))
+            })
+            .unwrap_or(false);
+            if !supports_gates && request.uses_gates_or_worktree() {
+                return Err(io::Error::other(
+                    "Update this host to use routine gate commands or per-run worktrees.",
+                ));
+            }
+            let payload = if supports_gates {
+                serde_json::json!({
                     "action": "routine",
                     "request": request,
-                }))
-                .map_err(io::Error::other)?;
+                    "capabilities": [ox_desk_core::routines::ROUTINE_GATES_CAPABILITY],
+                })
+            } else {
+                serde_json::json!({
+                    "action": "routine",
+                    "request": request,
+                })
+            };
+            let reply = host.settings(payload).map_err(io::Error::other)?;
             return serde_json::from_value(reply).map_err(io::Error::other);
         }
         let (mut input, mut stream, caps, _) = self.handshake()?;
@@ -1298,6 +1322,15 @@ impl HostLink {
             .any(|cap| cap == ox_desk_core::routines::CAPABILITY)
         {
             return Err(io::Error::other("Update this host to use Routines."));
+        }
+        if request.uses_gates_or_worktree()
+            && !caps
+                .iter()
+                .any(|cap| cap == ox_desk_core::routines::ROUTINE_GATES_CAPABILITY)
+        {
+            return Err(io::Error::other(
+                "Update this host to use routine gate commands or per-run worktrees.",
+            ));
         }
         if matches!(
             request,

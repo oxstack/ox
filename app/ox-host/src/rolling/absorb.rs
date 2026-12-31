@@ -114,7 +114,7 @@ pub(crate) fn merge(state: &Path, other: &Path) -> io::Result<()> {
     let before = worktrees.len();
     worktrees.extend(crate::worktrees::load(other));
     if worktrees.len() != before {
-        crate::worktrees::save(state, &worktrees);
+        crate::worktrees::save(state, &worktrees)?;
     }
     merge_moves(state, other)
 }

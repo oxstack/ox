@@ -32,6 +32,12 @@ pub enum Operation {
         level: Level,
         agent: String,
         request: ox_desk_core::routines::RoutineRequest,
+        /// Sent only when the target host advertised `routine_gates` in inventory.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        routine_gates: bool,
+        /// True when a terminal agent's launch permission on the sending host was unverified.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unverified_level: bool,
     },
     Start {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -99,6 +105,22 @@ impl VerifiedJob {
             .filter(|g| g.source == self.request.source)
             .cloned()
             .ok_or_else(|| "Worker link was revoked.".into())
+    }
+
+    #[doc(hidden)]
+    pub fn inspect_for_test(
+        dir: &std::path::Path,
+        device: String,
+        request: JobRequest,
+    ) -> io::Result<Self> {
+        let state = State::inspect(dir)?;
+        Ok(Self {
+            request,
+            device,
+            project: PathBuf::new(),
+            directory: PathBuf::new(),
+            state: Arc::new(Mutex::new(state)),
+        })
     }
 }
 #[derive(Deserialize)]

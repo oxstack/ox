@@ -137,6 +137,8 @@ async fn forward(
 pub(super) enum RoutineRequest {
     Routine {
         request: ox_desk_core::routines::RoutineRequest,
+        #[serde(default)]
+        capabilities: std::collections::BTreeSet<String>,
     },
 }
 
@@ -144,6 +146,7 @@ pub(super) async fn routine(
     app: &App,
     device: &str,
     request: ox_desk_core::routines::RoutineRequest,
+    capabilities: std::collections::BTreeSet<String>,
 ) -> Result<Json<Value>, ErrCode> {
     {
         let state = app.state.lock().unwrap();
@@ -160,7 +163,12 @@ pub(super) async fn routine(
         "settings-routine-{:016x}",
         getrandom::u64().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     );
-    let reply = match timeout(EDIT_TIMEOUT, forward_routine(app, &id, device, request)).await {
+    let reply = match timeout(
+        EDIT_TIMEOUT,
+        forward_routine(app, &id, device, request, capabilities),
+    )
+    .await
+    {
         Ok(Ok(reply)) => reply,
         Ok(Err(_)) | Err(_) => json!({"error": OFFLINE}),
     };
@@ -175,21 +183,51 @@ async fn forward_routine(
     id: &str,
     device: &str,
     request: ox_desk_core::routines::RoutineRequest,
+    client_capabilities: std::collections::BTreeSet<String>,
 ) -> std::io::Result<Value> {
     let conn = bridge::connect(&app.host).await?;
     let (reader, mut writer) = conn.into_split();
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::new();
     bridge::write(&mut writer, &Client::Hello { version: VERSION }).await?;
-    match serde_json::from_slice::<Server>(&bridge::line(&mut reader, &mut buf).await?)? {
-        Server::Hello { capabilities, .. }
-            if capabilities
+    let (host_version, host_capabilities) =
+        match serde_json::from_slice::<Server>(&bridge::line(&mut reader, &mut buf).await?)? {
+            Server::Hello {
+                version,
+                capabilities,
+                ..
+            } if capabilities
                 .iter()
-                .any(|value| value == ox_desk_core::routines::CAPABILITY) => {}
-        Server::Hello { .. } => {
-            return Ok(json!({"error": "Update OX on this host to use routines."}));
-        }
-        _ => return Err(std::io::Error::other("Incompatible session host")),
+                .any(|value| value == ox_desk_core::routines::CAPABILITY) =>
+            {
+                (version, capabilities)
+            }
+            Server::Hello { .. } => {
+                return Ok(json!({"error": "Update OX on this host to use routines."}));
+            }
+            _ => return Err(std::io::Error::other("Incompatible session host")),
+        };
+    let host_supports_gates = host_capabilities
+        .iter()
+        .any(|value| value == ox_desk_core::routines::ROUTINE_GATES_CAPABILITY);
+    let client_supports_gates =
+        client_capabilities.contains(ox_desk_core::routines::ROUTINE_GATES_CAPABILITY);
+    if !host_supports_gates && request.uses_gates_or_worktree() {
+        return Ok(
+            json!({"error": "Update OX on this host to use routine gate commands or per-run worktrees."}),
+        );
+    }
+    if ox_desk_core::host_protocol::accepts_client_capabilities(host_version, &host_capabilities)
+        && ox_desk_core::host_protocol::valid_client_capabilities(&client_capabilities)
+        && !client_capabilities.is_empty()
+    {
+        bridge::write(
+            &mut writer,
+            &Client::Capabilities {
+                capabilities: client_capabilities,
+            },
+        )
+        .await?;
     }
     bridge::write(
         &mut writer,
@@ -197,6 +235,7 @@ async fn forward_routine(
             id: id.into(),
             request,
             device: device.into(),
+            routine_gates: host_supports_gates && client_supports_gates,
         },
     )
     .await?;

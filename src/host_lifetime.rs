@@ -342,8 +342,9 @@ impl HostLink {
                     .write_all(format!("{hello}\n").as_bytes())
                     .map_err(|e| e.to_string())?;
                 let mut buf = Vec::new();
+                let has_verified_level = caller.get("verified_level").is_some();
                 let mut frame = frame;
-                if placement || explicit_parent || routine {
+                if placement || explicit_parent || routine || has_verified_level {
                     let hello = read_bounded_line(&mut reader, &mut buf, deadline)
                         .map_err(|e| e.to_string())?;
                     if !hello {
@@ -356,11 +357,45 @@ impl HostLink {
                             .unwrap_or("The session host did not return a hello.")
                             .to_owned());
                     }
-                    let supports = |capability| hello["capabilities"]
-                        .as_array()
-                        .is_some_and(|caps| caps.iter().any(|c| c == capability));
+                    let supports = |capability| {
+                        hello["capabilities"]
+                            .as_array()
+                            .is_some_and(|caps| caps.iter().any(|c| c == capability))
+                    };
                     if routine && !supports("routines") {
                         return Err("Update the OX session host to manage routines.".into());
+                    }
+                    let supports_gates = supports("routine_gates");
+                    if routine && !supports_gates {
+                        let req = &frame["call"]["request"];
+                        if req["op"] == "save"
+                            && (req["definition"]["checkout"] == "worktree"
+                                || req["definition"]["gate_command"]
+                                    .as_str()
+                                    .is_some_and(|s| !s.trim().is_empty())
+                                || !req["definition"]["gate_timeout_seconds"].is_null())
+                        {
+                            return Err(
+                                "Update the OX session host to use routine gate commands or per-run worktrees."
+                                    .into(),
+                            );
+                        }
+                    }
+                    if !supports_gates
+                        && let Some(caller_obj) = frame["caller"].as_object_mut()
+                    {
+                        caller_obj.remove("verified_level");
+                    }
+                    if supports_gates
+                        && hello["version"].as_u64().is_some_and(|v| v >= 13)
+                        && supports("client_capabilities")
+                    {
+                        let declare =
+                            json!({"type": "capabilities", "capabilities": ["routine_gates"]});
+                        reader
+                            .get_mut()
+                            .write_all(format!("{declare}\n").as_bytes())
+                            .map_err(|e| e.to_string())?;
                     }
                     if (placement || explicit_parent) && !supports("worker_placement") {
                         if placement {

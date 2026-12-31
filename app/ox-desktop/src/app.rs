@@ -1,5 +1,6 @@
 //! Release the session tree if a desktop view fails while building a frame.
 pub(crate) mod fleet;
+pub(crate) mod ide;
 mod navigation;
 pub(crate) mod notifications;
 pub(crate) mod overview;

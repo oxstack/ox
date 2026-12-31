@@ -39,6 +39,8 @@ pub(crate) struct Inventory {
     #[serde(default)]
     memory_brief: bool,
     #[serde(default)]
+    routine_gates: bool,
+    #[serde(default)]
     supports_session_moves: bool,
     has_project: Option<bool>,
 }
@@ -172,6 +174,7 @@ async fn sample(app: &App) -> io::Result<(Inventory, HashSet<String>)> {
             linked_read: supports("linked_read_workers"),
             linked_write: supports("linked_write_workers"),
             memory_brief: supports("worker_memory_brief"),
+            routine_gates: supports(ox_desk_core::routines::ROUTINE_GATES_CAPABILITY),
             supports_session_moves: app.moves.is_some(),
         },
         projects,
@@ -251,6 +254,15 @@ pub fn check_launch(
         linked_write: peer.inventory.linked_write,
         memory_brief: peer.inventory.memory_brief,
     })
+}
+
+/// Check whether a linked routine owner supports [`ox_desk_core::routines::ROUTINE_GATES_CAPABILITY`].
+pub fn peer_supports_routine_gates(
+    host: &paired_hosts::SavedHost,
+    source: &str,
+) -> io::Result<bool> {
+    let peer = client::runtime()?.block_on(query_peer(host, source, None, false))?;
+    Ok(peer.inventory.routine_gates)
 }
 fn check_peer(
     peer: &Peer,

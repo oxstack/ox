@@ -8,7 +8,7 @@ use crate::{
 };
 use editor::{Draft, default_access};
 use gpui::{prelude::*, *};
-use gpui_component::{Root, WindowExt};
+use gpui_component::{ActiveTheme, Root, WindowExt};
 use ox_desk_core::{
     host_protocol::{Project, Scope},
     routines::{
@@ -26,6 +26,7 @@ pub(crate) struct Target {
     pub projects: Vec<Project>,
     pub routes: Vec<Route>,
     pub current_route: Route,
+    pub routine_gates: bool,
 }
 
 type CachedThread = Box<dyn Fn(&Scope, &str, &App) -> Option<ThreadRow>>;
@@ -470,6 +471,7 @@ fn status_label(status: RoutineStatus) -> &'static str {
         RoutineStatus::Running => "Running",
         RoutineStatus::Waiting => "Needs you",
         RoutineStatus::Completed => "Completed",
+        RoutineStatus::SkippedByGate => "Skipped by gate",
         RoutineStatus::Failed => "Failed",
         RoutineStatus::Cancelled => "Cancelled",
         RoutineStatus::Interrupted => "Interrupted",
@@ -516,6 +518,10 @@ impl Library {
                     .as_ref()
                     .and_then(|p| p.folders.first())
                     .cloned(),
+                checkout: ox_desk_core::routines::RoutineCheckout::Folder,
+                gate_command: None,
+                gate_timeout_seconds: None,
+                gate_authorized_by: None,
                 schedule: None,
                 event: None,
                 primary: RoutineRoute {
@@ -800,6 +806,19 @@ impl Library {
                         } else {
                             "Fresh for each run"
                         }),
+                    ))
+                    .child(label(
+                        p,
+                        "Checkout",
+                        div().child(
+                            if definition.checkout
+                                == ox_desk_core::routines::RoutineCheckout::Worktree
+                            {
+                                "Isolated worktree per run"
+                            } else {
+                                "Working folder"
+                            },
+                        ),
                     )),
             )
             .when_some(definition.folder.as_ref(), |panel, folder| {
@@ -808,6 +827,27 @@ impl Library {
                     "Working folder",
                     div().child(folder.display().to_string()),
                 ))
+            })
+            .when_some(definition.gate_command.as_ref(), |panel, gate| {
+                panel
+                    .child(label(
+                        p,
+                        "Gate command",
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(gate.clone()),
+                    ))
+                    .when_some(definition.gate_timeout_seconds, |panel, secs| {
+                        panel.child(label(
+                            p,
+                            "Gate timeout",
+                            div().child(if secs == 0 {
+                                "No limit".to_owned()
+                            } else {
+                                format!("{secs}s")
+                            }),
+                        ))
+                    })
             })
             .when(!definition.updated_by.is_empty(), |panel| {
                 panel.child(small(
@@ -908,10 +948,23 @@ impl Library {
                             .child(status_label(run.status)),
                     )
                     .child(small(p, datetime(run.scheduled_at)))
-                    .child(small(p, format!("Revision {}", run.revision))),
+                    .child(small(p, format!("Revision {}", run.revision)))
+                    .when_some(run.gate_exit_code, |r, code| {
+                        r.child(small(p, format!("Gate exit {code}")))
+                    }),
             );
         if let Some(error) = &run.error {
-            card = card.child(small(p, error.clone()).text_color(rgb(p.error)));
+            let err_color = if run.status == RoutineStatus::SkippedByGate {
+                p.muted
+            } else {
+                p.error
+            };
+            card = card.child(small(p, error.clone()).text_color(rgb(err_color)));
+        }
+        if let Some(run_folder) = &run.folder
+            && Some(run_folder) != definition.folder.as_ref()
+        {
+            card = card.child(small(p, format!("Worktree · {}", run_folder.display())));
         }
         if let Some(event) = &run.event {
             card = card.child(small(

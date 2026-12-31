@@ -49,6 +49,7 @@ impl Routines {
                 event,
                 error: None,
                 output: None,
+                gate_exit_code: None,
                 previous_thread: None,
                 can_recover: false,
                 recovered_from: None,
@@ -60,15 +61,31 @@ impl Routines {
             checkpoint: None,
             recovery_checkpoint: None,
             last_action: None,
+            preflight_phase: None,
+            preflight_attempt: None,
+            preflight_completed_folder: None,
         });
         Some(id)
     }
 
+    #[cfg(test)]
     pub(crate) fn save(
+        &mut self,
+        definition: RoutineDefinition,
+        owner: &str,
+        caller: &str,
+        now: i64,
+    ) -> Result<String, String> {
+        let gate_authorizer = is_valid_gate_authorizer(Some(caller)).then_some(caller);
+        self.save_with_gate_authorizer(definition, owner, caller, gate_authorizer, now)
+    }
+
+    pub(crate) fn save_with_gate_authorizer(
         &mut self,
         mut definition: RoutineDefinition,
         owner: &str,
         caller: &str,
+        gate_authorizer: Option<&str>,
         now: i64,
     ) -> Result<String, String> {
         let old = self.definitions.get(&definition.id);
@@ -80,7 +97,33 @@ impl Routines {
                     .into(),
             );
         }
+        let needs_gate_authority = requires_gate_command_authority(&definition, old);
+        let verified_authorizer = if needs_gate_authority {
+            Some(
+                gate_authorizer
+                    .filter(|authorizer| is_valid_gate_authorizer(Some(authorizer)))
+                    .ok_or_else(|| missing_gate_authority_error(caller))?,
+            )
+        } else {
+            None
+        };
+        definition.gate_command = normalize_gate(definition.gate_command.as_deref());
         validate(&definition)?;
+        if definition.gate_command.is_none() {
+            definition.gate_timeout_seconds = None;
+            definition.gate_authorized_by = None;
+        } else if let Some(authorizer) = verified_authorizer {
+            definition.gate_authorized_by = Some(authorizer.to_owned());
+        } else {
+            let preserved = old.and_then(|o| o.gate_authorized_by.clone());
+            if definition.enabled
+                && !definition.archived
+                && !is_valid_gate_authorizer(preserved.as_deref())
+            {
+                return Err(missing_gate_authority_error(caller));
+            }
+            definition.gate_authorized_by = preserved;
+        }
         if old.is_none_or(|old| old.schedule != definition.schedule || !old.enabled || old.archived)
             || !definition.enabled
             || definition.archived
@@ -95,6 +138,9 @@ impl Routines {
             {
                 if execution.run.status == RoutineStatus::Queued {
                     execution.run.status = RoutineStatus::Cancelled;
+                    execution.preflight_phase = None;
+                    execution.preflight_attempt = None;
+                    execution.preflight_completed_folder = None;
                 }
             }
         }
@@ -154,6 +200,9 @@ impl Routines {
                 {
                     execution.run.status = RoutineStatus::Cancelled;
                     execution.run.error = Some("Superseded by a newer scheduled wake.".into());
+                    execution.preflight_phase = None;
+                    execution.preflight_attempt = None;
+                    execution.preflight_completed_folder = None;
                 }
             }
             self.claim(definition, format!("time:{due}"), due, None);
@@ -206,9 +255,158 @@ impl Routines {
     }
 }
 
+pub(crate) fn normalize_gate(cmd: Option<&str>) -> Option<String> {
+    cmd.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Build the YOLO-qualified `gate_authorized_by` stamp for an agent caller that
+/// passed `AgentScope::may_write_gate` (`verified_level == Some(Level::Yolo)`),
+/// keeping `updated_by` unchanged while distinguishing verified YOLO gate
+/// authorizations from legacy non-YOLO agent stamps during pre-spawn revalidation.
+pub(crate) fn agent_gate_authorizer(caller: &str) -> String {
+    if let Some(id) = caller.strip_prefix("terminal-agent:") {
+        return format!("terminal-agent:yolo:{id}");
+    }
+    if let Some(id) = caller.strip_prefix("agent:") {
+        return format!("agent:yolo:{id}");
+    }
+    if let Some(rest) = caller.strip_prefix("linked:")
+        && let Some((source, rest)) = rest.split_once(':')
+        && let Some((device, role)) = rest.split_once(':')
+    {
+        return format!("linked:{source}:{device}:yolo:{role}");
+    }
+    format!("agent:yolo:{caller}")
+}
+
+pub(crate) fn is_linked_operator_caller(caller: &str) -> bool {
+    let Some(rest) = caller.strip_prefix("linked:") else {
+        return false;
+    };
+    let Some((source, rest)) = rest.split_once(':') else {
+        return false;
+    };
+    let Some((device, role)) = rest.split_once(':') else {
+        return false;
+    };
+    !source.is_empty() && !device.is_empty() && role == "local-operator"
+}
+
+pub(crate) fn is_valid_gate_authorizer(authorizer: Option<&str>) -> bool {
+    let Some(authorizer) = authorizer.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if authorizer == "local-operator"
+        || authorizer
+            .strip_prefix("local-client-")
+            .is_some_and(|id| !id.is_empty())
+        || authorizer
+            .strip_prefix("device:")
+            .is_some_and(|id| !id.is_empty())
+        || authorizer
+            .strip_prefix("terminal-agent:yolo:")
+            .is_some_and(|id| !id.is_empty())
+        || authorizer
+            .strip_prefix("agent:yolo:")
+            .is_some_and(|id| !id.is_empty())
+    {
+        return true;
+    }
+    if let Some(rest) = authorizer.strip_prefix("linked:")
+        && let Some((source, rest)) = rest.split_once(':')
+        && let Some((device, role)) = rest.split_once(':')
+        && !source.is_empty()
+        && !device.is_empty()
+    {
+        return role == "local-operator"
+            || role
+                .strip_prefix("yolo:")
+                .is_some_and(|yolo_role| !yolo_role.is_empty());
+    }
+    false
+}
+
+fn missing_gate_authority_error(caller: &str) -> String {
+    if caller.starts_with("device:") {
+        return "Saving or modifying a routine gate_command from a paired device requires terminal access on this host.".into();
+    }
+    if is_linked_operator_caller(caller) {
+        return "Saving or modifying a routine gate_command over a host link requires command access (may_run_commands) on this host.".into();
+    }
+    "Routine gate commands run on the host outside the workspace sandbox and require a verified YOLO session (Level::Yolo), or saving from OX Desktop, ox routine, or a paired device with terminal access.".into()
+}
+
+/// Preserve omitted `gate_command` (with its recorded `gate_timeout_seconds` and
+/// `gate_authorized_by`) and `checkout` when an older editor submits a revision
+/// update without advertising [`ROUTINE_GATES_CAPABILITY`].
+pub(crate) fn preserve_legacy_omissions(
+    definition: &mut RoutineDefinition,
+    old: Option<&RoutineDefinition>,
+    client_supports_gates: bool,
+) {
+    if client_supports_gates {
+        return;
+    }
+    let Some(old) = old else {
+        return;
+    };
+    if normalize_gate(definition.gate_command.as_deref()).is_none() {
+        definition.gate_command.clone_from(&old.gate_command);
+        definition.gate_timeout_seconds = old.gate_timeout_seconds;
+        definition
+            .gate_authorized_by
+            .clone_from(&old.gate_authorized_by);
+    }
+    if definition.checkout == RoutineCheckout::Folder {
+        definition.checkout = old.checkout;
+    }
+}
+
+/// Whether saving `definition` authors, modifies, removes, or alters the execution
+/// context (working directory, checkout mode, gate timeout, triggers, or enabling)
+/// of an executable `gate_command` and therefore requires command/YOLO authority.
+pub(crate) fn requires_gate_command_authority(
+    definition: &RoutineDefinition,
+    old: Option<&RoutineDefinition>,
+) -> bool {
+    let new_gate = normalize_gate(definition.gate_command.as_deref());
+    let old_gate = old.and_then(|o| normalize_gate(o.gate_command.as_deref()));
+    if new_gate != old_gate {
+        return true;
+    }
+    let Some(old) = old.filter(|_| new_gate.is_some()) else {
+        return definition.gate_timeout_seconds.is_some();
+    };
+    definition.folder != old.folder
+        || definition.checkout != old.checkout
+        || definition.gate_timeout_seconds != old.gate_timeout_seconds
+        || (!old.enabled && definition.enabled)
+        || (old.archived && !definition.archived)
+        || definition.schedule != old.schedule
+        || definition.event != old.event
+        || (definition.enabled
+            && !definition.archived
+            && !is_valid_gate_authorizer(old.gate_authorized_by.as_deref()))
+}
+
 pub(crate) fn validate(definition: &RoutineDefinition) -> Result<(), String> {
     if definition.title.trim().is_empty() || definition.instructions.trim().is_empty() {
         return Err("Give the routine a title and tell the agent what to do.".into());
+    }
+    if definition
+        .gate_command
+        .as_ref()
+        .is_some_and(|cmd| cmd.len() > 8 * 1024)
+    {
+        return Err("Keep the gate command under 8 KB.".into());
+    }
+    if definition.checkout == RoutineCheckout::Worktree && definition.continuing {
+        return Err(
+            "Per-run worktrees start a fresh checkout on every run, so choose a fresh thread instead of a continuing thread."
+                .into(),
+        );
     }
     if let Some(schedule) = &definition.schedule {
         Calendar::new(schedule)?;
@@ -233,6 +431,16 @@ pub(crate) fn validate(definition: &RoutineDefinition) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) const GATE_RESTART_ERROR: &str = "The host restarted while running the routine gate command, so its external outcome is unknown. Review any side effects before running the routine again.";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub(crate) enum PreflightPhase {
+    WorktreeProvisioning,
+    GateStarted,
+    Ready { folder: std::path::PathBuf },
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Execution {
     pub run: RoutineRun,
@@ -246,6 +454,12 @@ pub(crate) struct Execution {
     pub recovery_checkpoint: Option<Checkpoint>,
     #[serde(default)]
     pub last_action: Option<String>,
+    #[serde(skip)]
+    pub preflight_phase: Option<PreflightPhase>,
+    #[serde(skip)]
+    pub preflight_attempt: Option<String>,
+    #[serde(skip)]
+    pub preflight_completed_folder: Option<std::path::PathBuf>,
 }
 
 impl Execution {
@@ -298,6 +512,10 @@ mod tests {
             owner: String::new(),
             project: None,
             folder: None,
+            checkout: RoutineCheckout::Folder,
+            gate_command: None,
+            gate_timeout_seconds: None,
+            gate_authorized_by: None,
             schedule: None,
             event: None,
             instructions: format!("Perform the {title} task."),

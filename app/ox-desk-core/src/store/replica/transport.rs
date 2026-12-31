@@ -23,6 +23,7 @@ pub struct ReplicaTransport {
     pub local: bool,
     pub native_commands: bool,
     pub worker_placement: bool,
+    pub git_diff_scopes: bool,
     /// The caller subscribed with this cursor (`Store::resume_point`), to a host that
     /// negotiated `SUBSCRIBE_RESUME_VERSION`. `Store::recover_from` continues the closed replica.
     pub after: Option<Cursor>,
@@ -120,6 +121,7 @@ impl ReplicaTransport {
                 Ok(id)
             },
         );
+        store.set_git_diff_scopes(self.git_diff_scopes);
         store.set_resume(after, Box::new(resubscribe));
         Ok(store)
     }
@@ -154,6 +156,7 @@ mod tests {
             local: false,
             native_commands: true,
             worker_placement: true,
+            git_diff_scopes: true,
             after: None,
             terminal: false,
         }

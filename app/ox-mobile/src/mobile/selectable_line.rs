@@ -62,6 +62,16 @@ fn caret(layout: &TextLayout, index: usize) -> Option<Bounds<Pixels>> {
     ))
 }
 
+impl SelectableLine {
+    pub(crate) fn with_highlights(
+        mut self,
+        highlights: impl IntoIterator<Item = (Range<usize>, gpui::HighlightStyle)>,
+    ) -> Self {
+        self.styled = self.styled.with_highlights(highlights);
+        self
+    }
+}
+
 impl IntoElement for SelectableLine {
     type Element = Self;
 

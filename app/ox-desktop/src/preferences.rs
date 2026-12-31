@@ -200,6 +200,7 @@ pub struct Preferences {
     /// The workspace whose hosts the All hosts overview lists.
     workspace: Option<WeakEntity<crate::app::Workspace>>,
     overview_save_seq: u64,
+    ide_save_seq: u64,
 }
 
 impl Preferences {
@@ -320,6 +321,7 @@ impl Preferences {
             notifications_save_seq: 0,
             workspace: owner,
             overview_save_seq: 0,
+            ide_save_seq: 0,
         };
         let load_confirm =
             cx.background_spawn(async { crate::workspace_state::confirm_worktree_removal() });

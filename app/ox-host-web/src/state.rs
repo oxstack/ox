@@ -512,6 +512,60 @@ impl State {
         }
         Ok(state)
     }
+
+    /// Read-only inspection of current paired-device and incoming-link grants on disk
+    /// without mutating registry files concurrently with the live web server.
+    pub(crate) fn inspect(dir: &Path) -> io::Result<Self> {
+        let mut disk: Disk = read_registry(&dir.join("remote.json"))?;
+        disk.devices
+            .retain(|_, r| r.device.class != DeviceClass::Host && r.device.worker.is_none());
+        disk.pauses = read_registry(&dir.join(PAUSES))?;
+        let workers: WorkerDisk = read_registry(&dir.join("incoming-worker-hosts.json"))?;
+        disk.devices
+            .extend(workers.devices.into_iter().filter(|(_, r)| {
+                r.device.class == DeviceClass::Host
+                    && r.device.worker.is_some()
+                    && !r.device.terminal
+            }));
+        let expiry = disk.inactive_expiry_secs;
+        disk.devices
+            .retain(|_, r| r.current(expiry) && r.device.login == LOGIN);
+        for id in disk.pauses.keys() {
+            if let Some(grant) = disk
+                .devices
+                .get_mut(id)
+                .and_then(|row| row.device.worker.as_mut())
+            {
+                grant.may_launch = false;
+            }
+        }
+        let iroh = disk.iroh.then(|| WORKER_ANCHOR.to_owned());
+        let mut state = Self {
+            dir: dir.into(),
+            disk,
+            iroh,
+            invites: HashMap::new(),
+            window: None,
+            pending: HashMap::new(),
+            challenges: HashMap::new(),
+            changed: watch::channel(0).0,
+            pending_use: HashMap::new(),
+            use_flush: None,
+            persist_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        };
+        let checks = state.project_checks()?;
+        for id in checks.keys() {
+            if let Some(grant) = state
+                .disk
+                .devices
+                .get_mut(id)
+                .and_then(|row| row.device.worker.as_mut())
+            {
+                Self::limit_to_project_check(grant);
+            }
+        }
+        Ok(state)
+    }
     /// Async lock that serializes disk-persisting `State` mutations so their
     /// `spawn_blocking` writes never race on disk while `State`'s mutex is unlocked.
     pub(crate) fn persist_lock(&self) -> std::sync::Arc<tokio::sync::Mutex<()>> {

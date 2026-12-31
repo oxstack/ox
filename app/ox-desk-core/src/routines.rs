@@ -5,6 +5,8 @@ use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf};
 
 pub const CAPABILITY: &str = "routines";
+pub const ROUTINE_GATES_CAPABILITY: &str = "routine_gates";
+pub const DEFAULT_GATE_TIMEOUT_SECONDS: u64 = 60;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -13,6 +15,21 @@ pub struct RoutineRoute {
     pub access: Access,
     #[serde(default)]
     pub model: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RoutineCheckout {
+    #[default]
+    Folder,
+    Worktree,
+}
+
+impl RoutineCheckout {
+    pub fn is_folder(&self) -> bool {
+        *self == Self::Folder
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +49,14 @@ pub struct RoutineDefinition {
     pub owner: String,
     pub project: Option<String>,
     pub folder: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "RoutineCheckout::is_folder")]
+    pub checkout: RoutineCheckout,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_authorized_by: Option<String>,
     pub schedule: Option<RoutineSchedule>,
     pub event: Option<RoutineSubscription>,
     pub primary: RoutineRoute,
@@ -240,6 +265,20 @@ impl RoutineRequest {
             _ => false,
         }
     }
+
+    pub fn uses_gates_or_worktree(&self) -> bool {
+        match self {
+            Self::Save { definition } => {
+                definition.checkout == RoutineCheckout::Worktree
+                    || definition
+                        .gate_command
+                        .as_deref()
+                        .is_some_and(|cmd| !cmd.trim().is_empty())
+                    || definition.gate_timeout_seconds.is_some()
+            }
+            _ => false,
+        }
+    }
 }
 
 impl RoutineSchedule {
@@ -293,6 +332,27 @@ impl RoutineResponse {
             false
         });
     }
+
+    /// Project definitions and runs for clients that have not negotiated
+    /// [`ROUTINE_GATES_CAPABILITY`], stripping `gate_command`/`checkout` and
+    /// mapping `SkippedByGate` to `Cancelled` so legacy v12 deserializers never fail.
+    pub fn project_for_legacy_gates(&mut self) {
+        for definition in &mut self.definitions {
+            definition.checkout = RoutineCheckout::Folder;
+            definition.gate_command = None;
+            definition.gate_timeout_seconds = None;
+            definition.gate_authorized_by = None;
+        }
+        for run in &mut self.runs {
+            run.gate_exit_code = None;
+            if run.status == RoutineStatus::SkippedByGate {
+                run.status = RoutineStatus::Cancelled;
+                if run.error.is_none() {
+                    run.error = Some("Skipped by gate command.".into());
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,6 +371,8 @@ pub struct RoutineRun {
     pub error: Option<String>,
     #[serde(default)]
     pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_exit_code: Option<i32>,
     #[serde(default)]
     pub previous_thread: Option<String>,
     #[serde(default)]
@@ -328,6 +390,7 @@ pub enum RoutineStatus {
     Running,
     Waiting,
     Completed,
+    SkippedByGate,
     Failed,
     Cancelled,
     Interrupted,
@@ -337,7 +400,11 @@ impl RoutineStatus {
     pub fn terminal(self) -> bool {
         matches!(
             self,
-            Self::Completed | Self::Failed | Self::Cancelled | Self::Interrupted
+            Self::Completed
+                | Self::SkippedByGate
+                | Self::Failed
+                | Self::Cancelled
+                | Self::Interrupted
         )
     }
 }
@@ -573,5 +640,48 @@ mod tests {
             }
         );
         assert!(github_webhook_disable(None).is_err());
+    }
+
+    #[test]
+    fn gate_command_and_worktree_checkout_remain_backwards_compatible() {
+        let legacy = serde_json::json!({
+            "title": "Hourly check",
+            "instructions": "Inspect test failures.",
+            "project": null,
+            "folder": "/work/repo",
+            "schedule": null,
+            "event": null,
+            "primary": {
+                "route": {"runtime": "codex", "billing": "subscription"},
+                "access": "workspace"
+            },
+            "backup": null
+        });
+        let parsed: RoutineDefinition = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.checkout, RoutineCheckout::Folder);
+        assert_eq!(parsed.gate_command, None);
+        assert_eq!(parsed.gate_timeout_seconds, None);
+        let reencoded = serde_json::to_value(&parsed).unwrap();
+        assert!(reencoded.get("checkout").is_none());
+        assert!(reencoded.get("gate_command").is_none());
+        assert!(reencoded.get("gate_timeout_seconds").is_none());
+
+        let mut with_gate = parsed;
+        with_gate.checkout = RoutineCheckout::Worktree;
+        with_gate.gate_command = Some("test -f NEEDS_TRIAGE".into());
+        with_gate.gate_timeout_seconds = Some(0);
+        let encoded = serde_json::to_value(&with_gate).unwrap();
+        assert_eq!(encoded["checkout"], "worktree");
+        assert_eq!(encoded["gate_command"], "test -f NEEDS_TRIAGE");
+        assert_eq!(encoded["gate_timeout_seconds"], 0);
+
+        let mut resp = RoutineResponse {
+            definitions: vec![with_gate],
+            ..Default::default()
+        };
+        resp.project_for_legacy_gates();
+        assert_eq!(resp.definitions[0].gate_command, None);
+        assert_eq!(resp.definitions[0].gate_timeout_seconds, None);
+        assert!(RoutineStatus::SkippedByGate.terminal());
     }
 }

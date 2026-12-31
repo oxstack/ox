@@ -78,6 +78,7 @@ actions! {
     // A replica asks the session host for a thread's last items, or with an item
     // (turn, id) for the page before it. The host answers that connection alone.
     ReadItems(String,Option<(String,String)>)=>Target::Host,
+    ReadGitDiff(Option<String>,crate::host_protocol::GitDiffScope)=>Target::Host,
     SearchThreads(String)=>Target::Runtime(Operation::SearchThreads),
     MoreThreads=>Target::Runtime(Operation::MoreThreads),
     ExecuteCommand(Option<String>)=>Target::Runtime(Operation::ExecuteCommand),
@@ -206,6 +207,11 @@ impl Store {
             Action::ReadItems(..) => {
                 return Err(io::Error::other(
                     "Only the OX session host sends a thread's items.",
+                ));
+            }
+            Action::ReadGitDiff(..) => {
+                return Err(io::Error::other(
+                    "Git diff scopes require the OX session host.",
                 ));
             }
             Action::MoveSession(_)

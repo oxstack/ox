@@ -250,6 +250,15 @@ fn print_summary(response: &Value, overview: bool) {
         let revision = &definition["revision"];
         println!("{id}  {title}  ({state}, revision {revision})");
         if overview {
+            if definition["checkout"].as_str() == Some("worktree") {
+                println!("  Checkout worktree per run");
+            }
+            if let Some(gate) = definition["gate_command"]
+                .as_str()
+                .filter(|g| !g.trim().is_empty())
+            {
+                println!("  Gate {gate}");
+            }
             if let Some(next) = response["next_by_routine"][id]
                 .as_i64()
                 .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
@@ -272,10 +281,14 @@ fn print_summary(response: &Value, overview: bool) {
         }
     }
     for run in runs.iter().filter(|_| !overview) {
+        let gate_code = run["gate_exit_code"]
+            .as_i64()
+            .map_or_else(String::new, |code| format!("  gate exit {code}"));
         println!(
-            "{}  {}{}",
+            "{}  {}{}{}",
             run["id"].as_str().unwrap_or_default(),
             run["status"].as_str().unwrap_or_default(),
+            gate_code,
             run["thread"]
                 .as_str()
                 .map_or_else(String::new, |thread| format!("  thread {thread}"))

@@ -145,6 +145,7 @@ fn caller(root: &Path) -> ExternalCaller {
         runtime: Runtime::Claude,
         session: Some("terminal".into()),
         launch: "launch-1".into(),
+        verified_level: None,
     }
 }
 
@@ -1592,4 +1593,629 @@ fn disconnecting_secondary_releases_in_flight_processes_and_fleet_replies() {
     let got_fleet = line(&mut c.reader);
     assert_eq!(got_fleet["type"], "fleet_summary", "{got_fleet}");
     assert_eq!(got_fleet["id"], "fleet-req");
+}
+
+#[test]
+fn mixed_generation_git_diff_scopes_tracks_per_owner_capability_and_refuses_unsupported_engine() {
+    use ox_desk_core::actions::Action;
+    use ox_desk_core::host_protocol::{GIT_DIFF_SCOPES_CAPABILITY, GitDiffScope};
+
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("new.sock");
+    let mut secondary_hello = hello();
+    secondary_hello["capabilities"] = json!([GIT_DIFF_SCOPES_CAPABILITY]);
+    let remote = engine(UnixListener::bind(&socket).unwrap(), secondary_hello);
+    let pool = pool(root.path(), Some(backend(&socket, Slot::Secondary)));
+    let scope = scope(root.path());
+    pool.owners
+        .bind(&scope, "native", "primary-old-thread", Slot::Primary)
+        .unwrap();
+    pool.owners
+        .bind(&scope, "native", "secondary-new-thread", Slot::Secondary)
+        .unwrap();
+
+    let mut c = connect(pool);
+    send(
+        &mut c.public,
+        &json!({"type": "hello", "version": wire::VERSION}),
+    );
+    assert_eq!(line(&mut c.local)["type"], "hello");
+    // Primary does NOT advertise `git_diff_scopes`.
+    send(&mut c.local_writer, &hello());
+    let public_hello = line(&mut c.reader);
+    assert_eq!(public_hello["type"], "hello");
+    assert!(
+        public_hello["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(GIT_DIFF_SCOPES_CAPABILITY)),
+        "merged Hello advertises git_diff_scopes when either engine supports it: {public_hello}"
+    );
+
+    // Subscribe so merged Snapshot stamps per-owner `detail.git_diff_scopes`.
+    send(
+        &mut c.public,
+        &serde_json::to_value(Client::Subscribe {
+            scope: Some(scope.clone()),
+            terminal: false,
+            after: None,
+        })
+        .unwrap(),
+    );
+    assert_eq!(line(&mut c.local)["type"], "subscribe");
+    let (remote_sub, mut remote_writer) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(remote_sub["type"], "subscribe");
+
+    let snap = |epoch: &str, thread: &str| {
+        serde_json::to_value(Server::Snapshot {
+            cursor: wire::Cursor {
+                seq: 1,
+                epoch: epoch.into(),
+            },
+            scopes: vec![ScopeState {
+                scope: scope.clone(),
+                connection: "ready".into(),
+                capabilities: vec![],
+                sessions: vec![wire::SessionView {
+                    id: thread.into(),
+                    title: thread.into(),
+                    status: "idle".into(),
+                    updated_at: 1,
+                    parent: None,
+                    capabilities: vec![],
+                    detail: json!({"owned": true}),
+                }],
+                asks: vec![],
+                transcripts: Default::default(),
+                detail: json!({}),
+                synced: Default::default(),
+            }],
+        })
+        .unwrap()
+    };
+    send(&mut c.local_writer, &snap("p", "primary-old-thread"));
+    send(&mut remote_writer, &snap("s", "secondary-new-thread"));
+    let merged_snap = line(&mut c.reader);
+    assert_eq!(merged_snap["type"], "snapshot");
+    let sessions = merged_snap["scopes"][0]["sessions"].as_array().unwrap();
+    let old_row = sessions
+        .iter()
+        .find(|r| r["id"] == "primary-old-thread")
+        .unwrap();
+    let new_row = sessions
+        .iter()
+        .find(|r| r["id"] == "secondary-new-thread")
+        .unwrap();
+    assert_eq!(old_row["detail"]["git_diff_scopes"], json!(false));
+    assert_eq!(new_row["detail"]["git_diff_scopes"], json!(true));
+    assert_eq!(
+        merged_snap["scopes"][0]["detail"]["git_diff_scopes"],
+        json!(true),
+        "draft admissions target Secondary, which supports git_diff_scopes"
+    );
+
+    // 1. ReadGitDiff on Primary-owned thread is refused at routing time with correlated Error
+    // and never forwarded to the legacy Primary engine.
+    send(
+        &mut c.public,
+        &act(
+            "diff-old",
+            &scope,
+            Action::ReadGitDiff(Some("primary-old-thread".into()), GitDiffScope::Uncommitted),
+        ),
+    );
+    let err = line(&mut c.reader);
+    assert_eq!(err["type"], "error");
+    assert_eq!(err["id"], "diff-old");
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap()
+            .contains("does not support Git diff scopes"),
+        "{err}"
+    );
+    c.local
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let mut probe = [0u8; 1];
+    assert_eq!(
+        std::io::Read::read(c.local.get_mut(), &mut probe)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    c.local
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+
+    // 2. ReadGitDiff on Secondary-owned thread routes cleanly to Secondary.
+    send(
+        &mut c.public,
+        &act(
+            "diff-new",
+            &scope,
+            Action::ReadGitDiff(
+                Some("secondary-new-thread".into()),
+                GitDiffScope::Uncommitted,
+            ),
+        ),
+    );
+    let (forwarded, _) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(forwarded["id"], "diff-new");
+}
+
+#[test]
+fn reverse_generation_git_diff_scopes_allows_primary_threads_and_refuses_secondary_and_draft() {
+    use ox_desk_core::actions::Action;
+    use ox_desk_core::host_protocol::{
+        Change, GIT_DIFF_SCOPES_CAPABILITY, GitDiffScope, GitDiffView,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("rollback-old.sock");
+    // Secondary is an older generation that does NOT advertise `git_diff_scopes`,
+    // while Primary is the newer generation that DOES advertise `git_diff_scopes`.
+    let remote = engine(UnixListener::bind(&socket).unwrap(), hello());
+    let pool = pool(root.path(), Some(backend(&socket, Slot::Secondary)));
+    let scope = scope(root.path());
+    pool.owners
+        .bind(&scope, "native", "primary-new-thread", Slot::Primary)
+        .unwrap();
+    pool.owners
+        .bind(&scope, "native", "secondary-old-thread", Slot::Secondary)
+        .unwrap();
+
+    let mut c = connect(pool);
+    send(
+        &mut c.public,
+        &json!({"type": "hello", "version": wire::VERSION}),
+    );
+    assert_eq!(line(&mut c.local)["type"], "hello");
+    let mut primary_hello = hello();
+    primary_hello["capabilities"] = json!([GIT_DIFF_SCOPES_CAPABILITY]);
+    send(&mut c.local_writer, &primary_hello);
+    let public_hello = line(&mut c.reader);
+    assert_eq!(public_hello["type"], "hello");
+    assert!(
+        public_hello["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(GIT_DIFF_SCOPES_CAPABILITY)),
+        "merged Hello must keep git_diff_scopes when Primary supports it and Secondary does not: {public_hello}"
+    );
+
+    send(
+        &mut c.public,
+        &serde_json::to_value(Client::Subscribe {
+            scope: Some(scope.clone()),
+            terminal: false,
+            after: None,
+        })
+        .unwrap(),
+    );
+    assert_eq!(line(&mut c.local)["type"], "subscribe");
+    let (remote_sub, mut remote_writer) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(remote_sub["type"], "subscribe");
+
+    let snap = |epoch: &str, thread: &str| {
+        serde_json::to_value(Server::Snapshot {
+            cursor: wire::Cursor {
+                seq: 1,
+                epoch: epoch.into(),
+            },
+            scopes: vec![ScopeState {
+                scope: scope.clone(),
+                connection: "ready".into(),
+                capabilities: vec![],
+                sessions: vec![wire::SessionView {
+                    id: thread.into(),
+                    title: thread.into(),
+                    status: "idle".into(),
+                    updated_at: 1,
+                    parent: None,
+                    capabilities: vec![],
+                    detail: json!({"owned": true}),
+                }],
+                asks: vec![],
+                transcripts: Default::default(),
+                detail: json!({}),
+                synced: Default::default(),
+            }],
+        })
+        .unwrap()
+    };
+    send(&mut c.local_writer, &snap("p", "primary-new-thread"));
+    send(&mut remote_writer, &snap("s", "secondary-old-thread"));
+    let merged_snap = line(&mut c.reader);
+    assert_eq!(merged_snap["type"], "snapshot");
+    let sessions = merged_snap["scopes"][0]["sessions"].as_array().unwrap();
+    let primary_row = sessions
+        .iter()
+        .find(|r| r["id"] == "primary-new-thread")
+        .unwrap();
+    let secondary_row = sessions
+        .iter()
+        .find(|r| r["id"] == "secondary-old-thread")
+        .unwrap();
+    assert_eq!(primary_row["detail"]["git_diff_scopes"], json!(true));
+    assert_eq!(secondary_row["detail"]["git_diff_scopes"], json!(false));
+    assert_eq!(
+        merged_snap["scopes"][0]["detail"]["git_diff_scopes"],
+        json!(false),
+        "draft admissions target Secondary, which lacks git_diff_scopes in reverse generation"
+    );
+
+    // 1. ReadGitDiff on Secondary-owned thread is refused and never sent to Secondary.
+    send(
+        &mut c.public,
+        &act(
+            "diff-sec-old",
+            &scope,
+            Action::ReadGitDiff(
+                Some("secondary-old-thread".into()),
+                GitDiffScope::Uncommitted,
+            ),
+        ),
+    );
+    let sec_err = line(&mut c.reader);
+    assert_eq!(sec_err["type"], "error");
+    assert_eq!(sec_err["id"], "diff-sec-old");
+    assert!(
+        sec_err["message"]
+            .as_str()
+            .unwrap()
+            .contains("does not support Git diff scopes"),
+        "{sec_err}"
+    );
+    assert!(
+        remote.recv_timeout(Duration::from_millis(80)).is_err(),
+        "unsupported ReadGitDiff must not be forwarded to legacy Secondary"
+    );
+
+    // 2. Draft ReadGitDiff(None, ...) also targets Secondary (admission = Secondary) and is refused.
+    send(
+        &mut c.public,
+        &act(
+            "diff-draft-old",
+            &scope,
+            Action::ReadGitDiff(None, GitDiffScope::Uncommitted),
+        ),
+    );
+    let draft_err = line(&mut c.reader);
+    assert_eq!(draft_err["type"], "error");
+    assert_eq!(draft_err["id"], "diff-draft-old");
+    assert!(
+        draft_err["message"]
+            .as_str()
+            .unwrap()
+            .contains("does not support Git diff scopes"),
+        "{draft_err}"
+    );
+    assert!(
+        remote.recv_timeout(Duration::from_millis(80)).is_err(),
+        "unsupported draft ReadGitDiff must not be forwarded to legacy Secondary"
+    );
+
+    // 3. ReadGitDiff on Primary-owned thread routes cleanly to Primary and returns GitDiff.
+    send(
+        &mut c.public,
+        &act(
+            "diff-pri-new",
+            &scope,
+            Action::ReadGitDiff(Some("primary-new-thread".into()), GitDiffScope::Uncommitted),
+        ),
+    );
+    let forwarded = line(&mut c.local);
+    assert_eq!(forwarded["id"], "diff-pri-new");
+    send(
+        &mut c.local_writer,
+        &serde_json::to_value(Server::GitDiff {
+            id: "diff-pri-new".into(),
+            scope: scope.clone(),
+            thread: Some("primary-new-thread".into()),
+            request: GitDiffScope::Uncommitted,
+            view: GitDiffView {
+                source_label: "Host Git · uncommitted".into(),
+                ..Default::default()
+            },
+        })
+        .unwrap(),
+    );
+    let diff_reply = line(&mut c.reader);
+    assert_eq!(diff_reply["type"], "git_diff");
+    assert_eq!(diff_reply["id"], "diff-pri-new");
+
+    // 4. Subsequent session deltas keep stamping reverse-generation per-owner capabilities.
+    send(
+        &mut remote_writer,
+        &serde_json::to_value(Server::Delta {
+            cursor: wire::Cursor {
+                seq: 2,
+                epoch: "s".into(),
+            },
+            scope: scope.clone(),
+            changes: vec![Change::Session {
+                session: wire::SessionView {
+                    id: "secondary-old-thread".into(),
+                    title: "Updated old".into(),
+                    status: "running".into(),
+                    updated_at: 2,
+                    parent: None,
+                    capabilities: vec![],
+                    detail: json!({"owned": true}),
+                },
+            }],
+        })
+        .unwrap(),
+    );
+    let sec_delta = line(&mut c.reader);
+    assert_eq!(
+        sec_delta["changes"][0]["session"]["detail"]["git_diff_scopes"],
+        json!(false)
+    );
+}
+
+#[test]
+fn git_diff_scopes_handles_secondary_disconnect_reconnect_and_client_cursor_resume() {
+    use ox_desk_core::actions::Action;
+    use ox_desk_core::host_protocol::{GIT_DIFF_SCOPES_CAPABILITY, GitDiffScope};
+
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("new.sock");
+    let mut secondary_hello = hello();
+    secondary_hello["capabilities"] = json!([GIT_DIFF_SCOPES_CAPABILITY]);
+    let remote = engine(UnixListener::bind(&socket).unwrap(), secondary_hello);
+    let pool = pool(root.path(), Some(backend(&socket, Slot::Secondary)));
+    let scope = scope(root.path());
+    pool.owners
+        .bind(&scope, "native", "primary-old-thread", Slot::Primary)
+        .unwrap();
+    pool.owners
+        .bind(&scope, "native", "secondary-new-thread", Slot::Secondary)
+        .unwrap();
+
+    let mut c = connect(pool.clone());
+    send(
+        &mut c.public,
+        &json!({"type": "hello", "version": wire::VERSION}),
+    );
+    assert_eq!(line(&mut c.local)["type"], "hello");
+    send(&mut c.local_writer, &hello());
+    assert_eq!(line(&mut c.reader)["type"], "hello");
+
+    send(
+        &mut c.public,
+        &serde_json::to_value(Client::Subscribe {
+            scope: Some(scope.clone()),
+            terminal: false,
+            after: None,
+        })
+        .unwrap(),
+    );
+    assert_eq!(line(&mut c.local)["type"], "subscribe");
+    let (remote_sub, mut remote_writer) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(remote_sub["type"], "subscribe");
+
+    let snap = |epoch: &str, seq: u64, thread: &str| {
+        serde_json::to_value(Server::Snapshot {
+            cursor: wire::Cursor {
+                seq,
+                epoch: epoch.into(),
+            },
+            scopes: vec![ScopeState {
+                scope: scope.clone(),
+                connection: "ready".into(),
+                capabilities: vec![],
+                sessions: vec![wire::SessionView {
+                    id: thread.into(),
+                    title: thread.into(),
+                    status: "idle".into(),
+                    updated_at: 1,
+                    parent: None,
+                    capabilities: vec![],
+                    detail: json!({"owned": true}),
+                }],
+                asks: vec![],
+                transcripts: Default::default(),
+                detail: json!({}),
+                synced: Default::default(),
+            }],
+        })
+        .unwrap()
+    };
+    send(&mut c.local_writer, &snap("p", 1, "primary-old-thread"));
+    send(&mut remote_writer, &snap("s", 1, "secondary-new-thread"));
+    let initial_snap = line(&mut c.reader);
+    assert_eq!(
+        initial_snap["scopes"][0]["detail"]["git_diff_scopes"],
+        json!(true)
+    );
+
+    // Part A: Drop Secondary connection -> draft `git_diff_scopes` drops to Primary (`false`),
+    // Secondary-owned thread reports reconnecting, and draft ReadGitDiff refuses cleanly.
+    remote_writer.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(remote_writer);
+
+    let drop_delta = line(&mut c.reader);
+    assert_eq!(drop_delta["type"], "delta", "{drop_delta}");
+    assert_eq!(
+        drop_delta["changes"][0]["detail"]["git_diff_scopes"],
+        json!(false),
+        "while Secondary is disconnected, draft admission falls back to legacy Primary"
+    );
+
+    send(
+        &mut c.public,
+        &act(
+            "diff-sec-offline",
+            &scope,
+            Action::ReadGitDiff(
+                Some("secondary-new-thread".into()),
+                GitDiffScope::Uncommitted,
+            ),
+        ),
+    );
+    let offline_err = line(&mut c.reader);
+    assert_eq!(offline_err["type"], "error");
+    assert_eq!(offline_err["id"], "diff-sec-offline");
+    assert!(
+        offline_err["message"]
+            .as_str()
+            .unwrap()
+            .contains("reconnecting"),
+        "offline Secondary thread must answer reconnecting, not unsupported: {offline_err}"
+    );
+
+    send(
+        &mut c.public,
+        &act(
+            "diff-draft-offline",
+            &scope,
+            Action::ReadGitDiff(None, GitDiffScope::Uncommitted),
+        ),
+    );
+    let draft_offline_err = line(&mut c.reader);
+    assert_eq!(draft_offline_err["type"], "error");
+    assert_eq!(draft_offline_err["id"], "diff-draft-offline");
+    assert!(
+        draft_offline_err["message"]
+            .as_str()
+            .unwrap()
+            .contains("does not support Git diff scopes"),
+        "offline draft fallback to legacy Primary must refuse ReadGitDiff cleanly: {draft_offline_err}"
+    );
+
+    // Automatic Secondary reconnect (~2s FIRST_RETRY) re-subscribes both engines and restores capabilities.
+    let (re_sub_remote, mut remote_writer2) = remote
+        .recv_timeout(Duration::from_secs(10))
+        .expect("bridge must reconnect to Secondary automatically");
+    assert_eq!(re_sub_remote["type"], "subscribe");
+    assert_eq!(line(&mut c.local)["type"], "subscribe");
+
+    send(&mut c.local_writer, &snap("p", 2, "primary-old-thread"));
+    send(&mut remote_writer2, &snap("s", 2, "secondary-new-thread"));
+    let reconnected_snap = line(&mut c.reader);
+    assert_eq!(reconnected_snap["type"], "snapshot");
+    assert_eq!(
+        reconnected_snap["scopes"][0]["detail"]["git_diff_scopes"],
+        json!(true),
+        "reconnected Secondary restores draft git_diff_scopes: true"
+    );
+    let resume_cursor: wire::Cursor =
+        serde_json::from_value(reconnected_snap["cursor"].clone()).unwrap();
+
+    send(
+        &mut c.public,
+        &act(
+            "diff-draft-reconnected",
+            &scope,
+            Action::ReadGitDiff(None, GitDiffScope::Uncommitted),
+        ),
+    );
+    let (draft_forwarded, _) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(draft_forwarded["id"], "diff-draft-reconnected");
+
+    // Part B: Client disconnects and reconnects with `Subscribe { after: Some(resume_cursor) }`.
+    drop(c);
+    // Allow the previous bridge thread to park its cursors in `pool.resumable`.
+    let wait_kept = std::time::Instant::now();
+    while pool.bridges.load(std::sync::atomic::Ordering::Acquire) > 0
+        && wait_kept.elapsed() < Duration::from_secs(2)
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut c2 = connect(pool);
+    send(
+        &mut c2.public,
+        &json!({"type": "hello", "version": wire::VERSION}),
+    );
+    assert_eq!(line(&mut c2.local)["type"], "hello");
+    send(&mut c2.local_writer, &hello());
+    let resumed_hello = line(&mut c2.reader);
+    assert!(
+        resumed_hello["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(GIT_DIFF_SCOPES_CAPABILITY))
+    );
+
+    send(
+        &mut c2.public,
+        &serde_json::to_value(Client::Subscribe {
+            scope: Some(scope.clone()),
+            terminal: false,
+            after: Some(resume_cursor),
+        })
+        .unwrap(),
+    );
+    let local_resume = line(&mut c2.local);
+    assert_eq!(local_resume["type"], "subscribe");
+    assert_eq!(local_resume["after"]["seq"], 2);
+    let (remote_resume, mut remote_writer3) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(remote_resume["type"], "subscribe");
+    assert_eq!(remote_resume["after"]["seq"], 2);
+
+    // Finish replay on both engines with empty deltas.
+    send(
+        &mut c2.local_writer,
+        &serde_json::to_value(Server::Delta {
+            cursor: wire::Cursor {
+                seq: 2,
+                epoch: "p".into(),
+            },
+            scope: scope.clone(),
+            changes: vec![],
+        })
+        .unwrap(),
+    );
+    send(
+        &mut remote_writer3,
+        &serde_json::to_value(Server::Delta {
+            cursor: wire::Cursor {
+                seq: 2,
+                epoch: "s".into(),
+            },
+            scope: scope.clone(),
+            changes: vec![],
+        })
+        .unwrap(),
+    );
+    let replay_done = line(&mut c2.reader);
+    assert_eq!(replay_done["type"], "delta");
+
+    // On the resumed connection, Primary-owned thread is still refused while Secondary-owned routes cleanly.
+    send(
+        &mut c2.public,
+        &act(
+            "resumed-old",
+            &scope,
+            Action::ReadGitDiff(Some("primary-old-thread".into()), GitDiffScope::Uncommitted),
+        ),
+    );
+    let resumed_err = line(&mut c2.reader);
+    assert_eq!(resumed_err["type"], "error");
+    assert_eq!(resumed_err["id"], "resumed-old");
+    assert!(
+        resumed_err["message"]
+            .as_str()
+            .unwrap()
+            .contains("does not support Git diff scopes")
+    );
+
+    send(
+        &mut c2.public,
+        &act(
+            "resumed-new",
+            &scope,
+            Action::ReadGitDiff(
+                Some("secondary-new-thread".into()),
+                GitDiffScope::Uncommitted,
+            ),
+        ),
+    );
+    let (resumed_forwarded, _) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(resumed_forwarded["id"], "resumed-new");
 }

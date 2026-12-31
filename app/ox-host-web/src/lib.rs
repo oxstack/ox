@@ -58,6 +58,45 @@ pub mod move_transport;
 #[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 pub mod worker_result;
 
+/// Check whether an active paired operator device currently holds a `terminal` grant on `host_dir`.
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
+pub fn device_has_terminal(host_dir: &std::path::Path, device_id: &str) -> std::io::Result<bool> {
+    let state = state::State::inspect(host_dir)?;
+    Ok(state.terminal_generation(device_id).is_some())
+}
+
+/// Check whether an active incoming host link `(device_id, source)` currently holds
+/// both `may_manage_routines` and `may_run_commands` on `host_dir`.
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
+pub fn link_may_run_routine_gates(
+    host_dir: &std::path::Path,
+    device_id: &str,
+    source: &str,
+) -> std::io::Result<bool> {
+    let state = state::State::inspect(host_dir)?;
+    Ok(state
+        .worker_grant(device_id)
+        .is_some_and(|g| g.source == source && g.may_manage_routines && g.may_run_commands))
+}
+
+/// Check whether an active incoming host link `(device_id, source)` currently holds
+/// `may_manage_routines`, `may_run_commands`, and a `Level::Yolo` permission ceiling
+/// for agent-authored routine gate commands.
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
+pub fn link_may_run_agent_routine_gates(
+    host_dir: &std::path::Path,
+    device_id: &str,
+    source: &str,
+) -> std::io::Result<bool> {
+    let state = state::State::inspect(host_dir)?;
+    Ok(state.worker_grant(device_id).is_some_and(|g| {
+        g.source == source
+            && g.may_manage_routines
+            && g.may_run_commands
+            && g.ceiling >= ox_desk_core::modes::Level::Yolo
+    }))
+}
+
 #[cfg(all(
     test,
     feature = "server",

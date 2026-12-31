@@ -115,6 +115,10 @@ pub(super) struct Views {
     /// The side that must be asked for a full snapshot, because the other one could
     /// not replay.
     pub(super) resubscribe: Option<bool>,
+    /// Whether each engine (`[primary, secondary]`) advertised `git_diff_scopes` in its Hello.
+    engine_git_diff_scopes: [bool; 2],
+    engine_hello_seen: [bool; 2],
+    remote_connected: bool,
 }
 
 impl Views {
@@ -136,7 +140,69 @@ impl Views {
             relays: HashMap::new(),
             resuming: None,
             resubscribe: None,
+            engine_git_diff_scopes: [false; 2],
+            engine_hello_seen: [false; 2],
+            remote_connected: false,
         }
+    }
+
+    pub fn set_engine_capabilities(&mut self, remote: bool, capabilities: &[String]) {
+        let side = usize::from(remote);
+        if remote {
+            self.remote_connected = true;
+        }
+        self.engine_hello_seen[side] = true;
+        self.engine_git_diff_scopes[side] = capabilities
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::GIT_DIFF_SCOPES_CAPABILITY);
+    }
+
+    pub fn hello_seen(&self, slot: Slot) -> bool {
+        self.engine_hello_seen[usize::from(slot == Slot::Secondary)]
+    }
+
+    pub fn supports_git_diff_scopes(&self, slot: Slot) -> bool {
+        self.engine_git_diff_scopes[usize::from(slot == Slot::Secondary)]
+    }
+
+    fn mixed_git_diff_scopes(&self) -> bool {
+        self.engine_hello_seen == [true, true]
+            && self.engine_git_diff_scopes[0] != self.engine_git_diff_scopes[1]
+    }
+
+    fn stamp_session_capabilities(
+        &self,
+        pool: &Pool,
+        scope: &Scope,
+        default_side: usize,
+        mut row: SessionView,
+    ) -> SessionView {
+        if !self.mixed_git_diff_scopes() {
+            return row;
+        }
+        let owner_side = match crate::runtime::canonical_scope_with_ancestor_fallback(scope.clone())
+            .ok()
+            .and_then(|canon| pool.owners.owner(&canon, "native", &row.id).ok().flatten())
+        {
+            Some(Slot::Secondary) => 1,
+            Some(Slot::Primary) => 0,
+            None if row.detail["owned"] == true => default_side,
+            None => 0,
+        };
+        if !row.detail.is_object() {
+            row.detail = serde_json::json!({});
+        }
+        row.detail["git_diff_scopes"] =
+            serde_json::Value::Bool(self.engine_git_diff_scopes[owner_side]);
+        row
+    }
+
+    fn draft_git_diff_side(&self, backend: &Backend, scope: &Scope) -> usize {
+        usize::from(
+            self.remote_connected
+                && !super::bridge::primary_only(scope)
+                && backend.admission == Slot::Secondary,
+        )
     }
     fn cursor(&mut self) -> Cursor {
         self.seq += 1;
@@ -149,20 +215,25 @@ impl Views {
             epoch: self.epoch.clone(),
         }
     }
-    fn sessions(&self, scope: &Scope) -> Vec<SessionView> {
+    fn sessions(&self, pool: &Pool, scope: &Scope) -> Vec<SessionView> {
         let mut rows: Vec<_> = self.rows[0]
             .get(scope)
             .into_iter()
-            .flat_map(|r| r.sessions.iter().cloned())
+            .flat_map(|r| {
+                r.sessions
+                    .iter()
+                    .cloned()
+                    .map(|row| self.stamp_session_capabilities(pool, scope, 0, row))
+            })
             .collect();
         if let Some(new) = self.rows[1].get(scope) {
             for row in &new.sessions {
                 if let Some(existing) = rows.iter_mut().find(|r| r.id == row.id) {
                     if row.detail["owned"] == true {
-                        *existing = row.clone();
+                        *existing = self.stamp_session_capabilities(pool, scope, 1, row.clone());
                     }
                 } else {
-                    rows.push(row.clone());
+                    rows.push(self.stamp_session_capabilities(pool, scope, 1, row.clone()));
                 }
             }
         }
@@ -212,8 +283,11 @@ impl Views {
         pool: &Pool,
         backend: &Backend,
     ) -> io::Result<(Vec<Server>, bool)> {
+        let was_connected = self.remote_connected;
+        self.remote_connected = false;
         let mut out = Vec::new();
         let mut resubscribe_local = false;
+        let mut flushed_snapshot = false;
         if self.resuming.is_some() {
             self.resuming = None;
             self.resubscribe = None;
@@ -223,6 +297,43 @@ impl Views {
             if self.snapshots[0].is_some() {
                 let snapshot = self.join_snapshots(pool, backend)?;
                 out.extend(self.flush_pending(pool, backend, snapshot)?);
+                flushed_snapshot = true;
+            }
+        }
+        if was_connected
+            && !resubscribe_local
+            && !flushed_snapshot
+            && self.pending.is_none()
+            && self.mixed_git_diff_scopes()
+            && backend.admission == Slot::Secondary
+        {
+            let scopes: Vec<(Scope, String, Vec<String>)> = self
+                .heads
+                .iter()
+                .filter(|(scope, head)| {
+                    !super::bridge::primary_only(scope) && !head.connection.is_empty()
+                })
+                .map(|(scope, head)| {
+                    (
+                        scope.clone(),
+                        head.connection.clone(),
+                        head.capabilities.clone(),
+                    )
+                })
+                .collect();
+            for (scope, connection, capabilities) in scopes {
+                let cursor = self.cursor();
+                out.push(Server::Delta {
+                    cursor,
+                    scope,
+                    changes: vec![Change::State {
+                        connection,
+                        capabilities,
+                        detail: serde_json::json!({
+                            "git_diff_scopes": self.engine_git_diff_scopes[0]
+                        }),
+                    }],
+                });
             }
         }
         let process_keys: Vec<String> = self.processes.keys().cloned().collect();
@@ -287,6 +398,7 @@ impl Views {
     /// A full subscription. Without the second engine, its last rows stay listed
     /// and the primary's snapshot is sent alone.
     pub fn subscribe(&mut self, remote: bool) {
+        self.remote_connected = remote;
         self.snapshots = [None, if remote { None } else { Some(Vec::new()) }];
         self.pending = Some(Vec::new());
         self.pending_bytes = 0;
@@ -508,7 +620,7 @@ impl Views {
             }
         }
         for s in &mut joined {
-            s.sessions = self.sessions(&s.scope);
+            s.sessions = self.sessions(pool, &s.scope);
             s.asks = self.asks(&s.scope);
             let head = self.heads.entry(s.scope.clone()).or_default();
             head.connection = s.connection.clone();
@@ -518,6 +630,14 @@ impl Views {
             }
             if head.archived.iter().any(|a| !a.is_empty()) {
                 s.detail["archived"] = head.archived();
+            }
+            if self.mixed_git_diff_scopes() {
+                if !s.detail.is_object() {
+                    s.detail = serde_json::json!({});
+                }
+                let draft_side = self.draft_git_diff_side(backend, &s.scope);
+                s.detail["git_diff_scopes"] =
+                    serde_json::Value::Bool(self.engine_git_diff_scopes[draft_side]);
             }
         }
         Ok(Server::Snapshot {
@@ -620,6 +740,15 @@ impl Views {
                             if ours.is_some() {
                                 detail["archived"] = head.archived();
                             }
+                            if self.mixed_git_diff_scopes() {
+                                if !detail.is_object() {
+                                    *detail = serde_json::json!({});
+                                }
+                                let draft_side = self.draft_git_diff_side(backend, scope);
+                                detail["git_diff_scopes"] = serde_json::Value::Bool(
+                                    self.engine_git_diff_scopes[draft_side],
+                                );
+                            }
                         } else if (notice || ours.is_some() || detail.get("prompt_queue").is_some())
                             && !head.connection.is_empty()
                         {
@@ -678,7 +807,7 @@ impl Views {
                         Change::Sessions { sessions } => {
                             self.rows[side].entry(scope.clone()).or_default().sessions =
                                 std::mem::take(sessions);
-                            *sessions = self.sessions(scope);
+                            *sessions = self.sessions(pool, scope);
                         }
                         // Both engines list a journal both can read. Each engine's row is
                         // kept, and the client gets the row the merged list shows.
@@ -691,7 +820,7 @@ impl Views {
                                 rows.push(session.clone());
                             }
                             if let Some(shown) = self
-                                .sessions(scope)
+                                .sessions(pool, scope)
                                 .into_iter()
                                 .find(|r| r.id == session.id)
                             {
@@ -775,7 +904,20 @@ impl Views {
                     }
                 }
             }
-            Hello { .. } if remote => return Ok(None),
+            Hello { capabilities, .. } => {
+                self.set_engine_capabilities(remote, capabilities);
+                if remote {
+                    return Ok(None);
+                }
+                if self.engine_git_diff_scopes.iter().any(|&b| b)
+                    && !capabilities
+                        .iter()
+                        .any(|c| c == ox_desk_core::host_protocol::GIT_DIFF_SCOPES_CAPABILITY)
+                {
+                    capabilities
+                        .push(ox_desk_core::host_protocol::GIT_DIFF_SCOPES_CAPABILITY.into());
+                }
+            }
             RelayHandoffRead { token, .. } => {
                 // A read that is never answered expires on its engine.
                 if self.relays.len() >= 256 {

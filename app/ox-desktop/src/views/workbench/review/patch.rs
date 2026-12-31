@@ -102,6 +102,22 @@ impl Location {
         }
     }
 
+    pub fn before_number(&self) -> Option<usize> {
+        self.numbers.before
+    }
+
+    pub fn after_number(&self) -> Option<usize> {
+        self.numbers.after
+    }
+
+    pub fn target_line(&self) -> usize {
+        self.numbers
+            .after
+            .or(self.numbers.before)
+            .unwrap_or(1)
+            .max(1)
+    }
+
     pub fn description(&self) -> String {
         let Numbers { before, after } = self.numbers;
         match (before, after) {
@@ -215,12 +231,148 @@ pub(super) fn first_changed_line(patches: &[&FileChange]) -> Option<usize> {
 
 /// The anchors belong to one displayed patch revision. The original text stays shareable
 /// with the transcript until the user adds or discards the selection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SplitKind {
+    Context,
+    Removed,
+    Added,
+}
+
+#[derive(Clone)]
+pub(super) struct SplitCell {
+    pub line_index: usize,
+    pub text: String,
+    pub location: Location,
+    pub kind: SplitKind,
+}
+
+pub(super) enum SplitRow {
+    Header {
+        line_index: usize,
+        text: String,
+    },
+    Pair {
+        left: Option<SplitCell>,
+        right: Option<SplitCell>,
+    },
+}
+
+/// Align a bounded page of unified diff lines into side-by-side removed/added pairs (`O(lines.len())`).
+pub(super) fn split_rows(lines: &[Line]) -> Vec<SplitRow> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut pending_removed: Vec<SplitCell> = Vec::new();
+    let mut pending_added: Vec<SplitCell> = Vec::new();
+
+    let flush =
+        |removed: &mut Vec<SplitCell>, added: &mut Vec<SplitCell>, out: &mut Vec<SplitRow>| {
+            let count = removed.len().max(added.len());
+            let mut r_iter = removed.drain(..);
+            let mut a_iter = added.drain(..);
+            for _ in 0..count {
+                out.push(SplitRow::Pair {
+                    left: r_iter.next(),
+                    right: a_iter.next(),
+                });
+            }
+        };
+
+    for (line_index, line) in lines.iter().enumerate() {
+        let Some(location) = line.location.clone() else {
+            flush(&mut pending_removed, &mut pending_added, &mut out);
+            out.push(SplitRow::Header {
+                line_index,
+                text: line.text.clone(),
+            });
+            continue;
+        };
+        match (location.before_number(), location.after_number()) {
+            (Some(_), None) => {
+                if !pending_added.is_empty() {
+                    flush(&mut pending_removed, &mut pending_added, &mut out);
+                }
+                pending_removed.push(SplitCell {
+                    line_index,
+                    text: line.text.clone(),
+                    location,
+                    kind: SplitKind::Removed,
+                });
+            }
+            (None, Some(_)) => {
+                pending_added.push(SplitCell {
+                    line_index,
+                    text: line.text.clone(),
+                    location,
+                    kind: SplitKind::Added,
+                });
+            }
+            (Some(_), Some(_)) => {
+                flush(&mut pending_removed, &mut pending_added, &mut out);
+                let cell = SplitCell {
+                    line_index,
+                    text: line.text.clone(),
+                    location,
+                    kind: SplitKind::Context,
+                };
+                out.push(SplitRow::Pair {
+                    left: Some(cell.clone()),
+                    right: Some(cell),
+                });
+            }
+            (None, None) => {
+                flush(&mut pending_removed, &mut pending_added, &mut out);
+                out.push(SplitRow::Header {
+                    line_index,
+                    text: line.text.clone(),
+                });
+            }
+        }
+    }
+    flush(&mut pending_removed, &mut pending_added, &mut out);
+    out
+}
+
+/// Select every visible line in the hunk introduced by `lines[header_index]` (`@@ ... @@`).
+pub(super) fn select_hunk(
+    patches: &[&FileChange],
+    lines: &[Line],
+    header_index: usize,
+) -> Option<Selection> {
+    let mut first: Option<Location> = None;
+    let mut last: Option<Location> = None;
+    for line in lines.get(header_index + 1..)? {
+        let Some(loc) = &line.location else {
+            break;
+        };
+        if let Some(ref f) = first {
+            if f.file != loc.file || f.hunk != loc.hunk {
+                break;
+            }
+        } else {
+            first = Some(loc.clone());
+        }
+        last = Some(loc.clone());
+    }
+    let anchor = first?;
+    let end = last?;
+    let source = anchor.source(patches).clone();
+    let initial = Selection::select(None, source.clone(), anchor);
+    Some(Selection::select(Some(initial), source, end))
+}
+
+#[derive(Clone)]
 pub(super) struct Selection {
     source: Arc<str>,
     anchor: Location,
     end: Location,
 }
 
+impl Selection {
+    pub fn target_line(&self) -> usize {
+        self.anchor.target_line().min(self.end.target_line()).max(1)
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct Excerpt {
     start_line: usize,
     end_line: usize,
@@ -231,6 +383,23 @@ pub(super) struct Excerpt {
 }
 
 impl Excerpt {
+    pub fn same_range(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.source, &other.source)
+            && self.file == other.file
+            && self.bytes == other.bytes
+    }
+
+    pub fn snippet(&self) -> &str {
+        &self.source[self.bytes.clone()]
+    }
+
+    pub fn matches_patch(&self, patches: &[&FileChange]) -> bool {
+        patches
+            .get(self.file)
+            .is_some_and(|patch| Arc::ptr_eq(&patch.diff, &self.source))
+            && self.bytes.end <= self.source.len()
+    }
+    #[cfg(test)]
     pub fn matches(&self, patches: &[&FileChange], range: Option<&Selection>) -> bool {
         patches
             .get(self.file)
@@ -251,6 +420,111 @@ impl Excerpt {
             note: Some(self.label.clone()),
         }
     }
+}
+
+/// Build `ComposerContext::DiffRange` composer context chips from one or more
+/// staged hunk/line-range excerpts, optional diff scope tag, and optional review note.
+pub(super) const REVIEW_CONTEXT_FULL_NOTICE: &str =
+    "Composer context is full (16 items). Remove a context item before adding another review note.";
+
+/// Stage review diff ranges into `contexts` (bounded by `MAX_QUEUE_DEPTH`).
+/// Returns `Err(REVIEW_CONTEXT_FULL_NOTICE)` without mutating `contexts` when zero slots remain,
+/// so the caller keeps the user's inline review note and selection intact.
+pub(super) fn try_stage_review_contexts(
+    contexts: &mut Vec<ox_desk_core::mentions::ComposerContext>,
+    path: &str,
+    scope_tag: Option<&str>,
+    excerpts: &[Excerpt],
+    note: &str,
+) -> Result<usize, &'static str> {
+    let available = ox_desk_core::mentions::MAX_QUEUE_DEPTH.saturating_sub(contexts.len());
+    let staged = review_contexts(path, scope_tag, excerpts, note, available);
+    if staged.is_empty() {
+        return Err(REVIEW_CONTEXT_FULL_NOTICE);
+    }
+    let added = staged.len();
+    contexts.extend(staged);
+    Ok(added)
+}
+
+pub(super) fn review_contexts(
+    path: &str,
+    scope_tag: Option<&str>,
+    excerpts: &[Excerpt],
+    note: &str,
+    available_slots: usize,
+) -> Vec<ox_desk_core::mentions::ComposerContext> {
+    if excerpts.is_empty() || available_slots == 0 {
+        return Vec::new();
+    }
+    let trimmed_note = note.trim();
+    let scope_prefix = scope_tag.map(str::trim).filter(|s| !s.is_empty());
+    if excerpts.len() == 1 && trimmed_note.is_empty() && scope_prefix.is_none() {
+        return vec![excerpts[0].context(path)];
+    }
+
+    let total = excerpts.len();
+    let format_meta = |range_desc: String| -> String {
+        let mut meta = match scope_prefix {
+            Some(tag) => format!("[{tag}] {range_desc}"),
+            None => range_desc,
+        };
+        if !trimmed_note.is_empty() {
+            meta.push_str(" — ");
+            meta.push_str(trimmed_note);
+        }
+        meta
+    };
+
+    let individual_count = if total <= available_slots {
+        total
+    } else {
+        available_slots.saturating_sub(1)
+    };
+    let mut out = Vec::with_capacity(total.min(available_slots));
+    for (idx, excerpt) in excerpts.iter().take(individual_count).enumerate() {
+        let range_desc = if total > 1 {
+            format!("Range {}/{total} ({})", idx + 1, excerpt.label)
+        } else {
+            excerpt.label.clone()
+        };
+        out.push(ox_desk_core::mentions::ComposerContext::DiffRange {
+            path: path.into(),
+            start_line: excerpt.start_line,
+            end_line: excerpt.end_line,
+            excerpt: excerpt.snippet().into(),
+            note: Some(format_meta(range_desc)),
+        });
+    }
+    if individual_count < total {
+        let tail = &excerpts[individual_count..];
+        let start_line = tail.iter().map(|e| e.start_line).min().unwrap_or(1);
+        let end_line = tail.iter().map(|e| e.end_line).max().unwrap_or(start_line);
+        let mut combined_excerpt = String::new();
+        let mut labels = Vec::with_capacity(tail.len());
+        for (offset, excerpt) in tail.iter().enumerate() {
+            if offset > 0 {
+                if !combined_excerpt.ends_with('\n') {
+                    combined_excerpt.push('\n');
+                }
+                combined_excerpt.push_str("...\n");
+            }
+            combined_excerpt.push_str(excerpt.snippet());
+            labels.push(format!(
+                "Range {}/{total} ({})",
+                individual_count + offset + 1,
+                excerpt.label
+            ));
+        }
+        out.push(ox_desk_core::mentions::ComposerContext::DiffRange {
+            path: path.into(),
+            start_line,
+            end_line,
+            excerpt: combined_excerpt,
+            note: Some(format_meta(labels.join("; "))),
+        });
+    }
+    out
 }
 
 impl Selection {
@@ -473,5 +747,100 @@ mod tests {
         }
         assert!(pages > 1);
         assert_eq!(displayed, format!("{text}last line"));
+    }
+
+    #[test]
+    fn split_rows_align_removed_and_added_blocks_and_multi_hunk_notes_format_cleanly() {
+        let raw = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n fn a() {\n-    old_one();\n+    new_one();\n }\n@@ -10,2 +10,3 @@\n-fn b() {}\n+fn b_v2() {\n+    run();\n+}\n";
+        let f = FileChange::new("src/lib.rs", raw);
+        let patches = [&f];
+        let p = page(&patches, Cursor::default());
+        let split = split_rows(&p.lines);
+        // Header lines (---, +++, @@) + paired rows
+        let pairs: Vec<_> = split
+            .iter()
+            .filter_map(|r| match r {
+                SplitRow::Pair { left, right } => Some((left.as_ref(), right.as_ref())),
+                _ => None,
+            })
+            .collect();
+        // First hunk: context, (-old_one / +new_one), context
+        assert_eq!(pairs[1].0.unwrap().kind, SplitKind::Removed);
+        assert_eq!(pairs[1].1.unwrap().kind, SplitKind::Added);
+        // Second hunk: (-fn b / +fn b_v2), (None / +run), (None / +})
+        assert!(pairs[3].0.is_some() && pairs[3].1.is_some());
+        assert!(pairs[4].0.is_none() && pairs[4].1.is_some());
+
+        // Select hunk 1 and hunk 2 via `select_hunk`
+        let h1 = select_hunk(&patches, &p.lines, 2)
+            .unwrap()
+            .excerpt(&patches, &p.lines)
+            .unwrap();
+        let h2 = select_hunk(&patches, &p.lines, 7)
+            .unwrap()
+            .excerpt(&patches, &p.lines)
+            .unwrap();
+        let chips = review_contexts(
+            "src/lib.rs",
+            Some("Branch main...feat/review"),
+            &[h1, h2],
+            "Guard the error return on both helpers.",
+            ox_desk_core::mentions::MAX_QUEUE_DEPTH,
+        );
+        assert_eq!(chips.len(), 2);
+        let formatted = ox_desk_core::mentions::attributed("", &chips);
+        assert!(formatted.contains("### Diff · src/lib.rs:1-3"));
+        assert!(formatted.contains("### Diff · src/lib.rs:10-12"));
+        assert!(formatted.contains("[Branch main...feat/review] Range 1/2 ("));
+        assert!(formatted.contains("[Branch main...feat/review] Range 2/2 ("));
+        assert!(formatted.contains("Guard the error return on both helpers."));
+
+        // When all 16 composer context slots are already full, `try_stage_review_contexts`
+        // refuses cleanly with a notice so the inline review note is never silently discarded,
+        // and stages the preserved note as soon as a slot is freed.
+        let mut full_contexts: Vec<_> = (0..ox_desk_core::mentions::MAX_QUEUE_DEPTH)
+            .map(
+                |idx| ox_desk_core::mentions::ComposerContext::MessageQuote {
+                    role: "Agent".into(),
+                    excerpt: format!("existing-{idx}"),
+                },
+            )
+            .collect();
+        let typed_note = "Keep this carefully typed inline review note.";
+        let err = try_stage_review_contexts(
+            &mut full_contexts,
+            "src/lib.rs",
+            Some("Uncommitted"),
+            std::slice::from_ref(&chips_excerpts(&patches, &p.lines)[0]),
+            typed_note,
+        );
+        assert_eq!(err, Err(REVIEW_CONTEXT_FULL_NOTICE));
+        assert_eq!(full_contexts.len(), ox_desk_core::mentions::MAX_QUEUE_DEPTH);
+
+        full_contexts.pop();
+        let ok = try_stage_review_contexts(
+            &mut full_contexts,
+            "src/lib.rs",
+            Some("Uncommitted"),
+            &chips_excerpts(&patches, &p.lines),
+            typed_note,
+        );
+        assert_eq!(ok, Ok(1));
+        assert_eq!(full_contexts.len(), ox_desk_core::mentions::MAX_QUEUE_DEPTH);
+        let after_free = ox_desk_core::mentions::attributed("", &full_contexts[15..]);
+        assert!(after_free.contains(typed_note));
+    }
+
+    fn chips_excerpts(patches: &[&FileChange], lines: &[Line]) -> [Excerpt; 2] {
+        [
+            select_hunk(patches, lines, 2)
+                .unwrap()
+                .excerpt(patches, lines)
+                .unwrap(),
+            select_hunk(patches, lines, 7)
+                .unwrap()
+                .excerpt(patches, lines)
+                .unwrap(),
+        ]
     }
 }

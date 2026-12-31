@@ -378,6 +378,7 @@ pub(crate) struct Directory {
     /// What the host offers for defined projects, from its Hello.
     pub support: defined_projects::Support,
     pub routines: bool,
+    pub routine_gates: bool,
     /// The projects defined on the host, once a project listing has been read
     /// from a host that stores them. `None` until then, and always on a host
     /// without `projects`, where the phone lists folders as before.
@@ -590,6 +591,7 @@ pub(crate) fn directory(client: PairedClient) -> io::Result<Directory> {
                     host_name: hello.directory.host_name.clone(),
                     support: hello.directory.support,
                     routines: hello.directory.routines,
+                    routine_gates: hello.directory.routine_gates,
                     defined: hello
                         .directory
                         .support
@@ -1231,6 +1233,9 @@ impl Link {
                 let routines = capabilities
                     .iter()
                     .any(|cap| cap == ox_desk_core::routines::CAPABILITY);
+                let routine_gates = capabilities
+                    .iter()
+                    .any(|cap| cap == ox_desk_core::routines::ROUTINE_GATES_CAPABILITY);
                 Ok(Self {
                     socket,
                     input,
@@ -1239,6 +1244,7 @@ impl Link {
                     directory: Directory {
                         support,
                         routines,
+                        routine_gates,
                         projects,
                         checkouts: Vec::new(),
                         routes,
@@ -1672,6 +1678,10 @@ fn subscribe_link_after_classified(
         local: false,
         native_commands: true,
         worker_placement: link.caps.iter().any(|cap| cap == "worker_placement"),
+        git_diff_scopes: link
+            .caps
+            .iter()
+            .any(|cap| cap == ox_desk_core::host_protocol::GIT_DIFF_SCOPES_CAPABILITY),
         after,
         terminal: false,
     }

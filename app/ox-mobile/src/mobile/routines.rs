@@ -294,11 +294,24 @@ impl Mobile {
         if !matches!(outcome, Outcome::Detail) {
             self.routines.notice = None;
         }
+        let supports_gates = self.directory.routine_gates;
         let task = cx.background_spawn(async move {
+            if !supports_gates && request.uses_gates_or_worktree() {
+                return Err(io::Error::other(
+                    "Update OX on this host to use routine gate commands or per-run worktrees.",
+                ));
+            }
+            let payload = if supports_gates {
+                json!({
+                    "action": "routine",
+                    "request": request,
+                    "capabilities": [ox_desk_core::routines::ROUTINE_GATES_CAPABILITY],
+                })
+            } else {
+                json!({"action": "routine", "request": request})
+            };
             client::runtime()?.block_on(async {
-                let reply = client
-                    .settings(json!({"action": "routine", "request": request}))
-                    .await?;
+                let reply = client.settings(payload).await?;
                 serde_json::from_value::<RoutineResponse>(reply).map_err(io::Error::other)
             })
         });
@@ -811,7 +824,21 @@ impl Mobile {
                             "Fresh thread for each run"
                         },
                         palette,
-                    )),
+                    ))
+                    .when(
+                        definition.checkout == ox_desk_core::routines::RoutineCheckout::Worktree,
+                        |card| card.child(note("Checkout · Isolated worktree per run", palette)),
+                    )
+                    .when_some(definition.gate_command.as_ref(), |card, gate| {
+                        let card = card.child(note(format!("Gate · {gate}"), palette));
+                        match definition.gate_timeout_seconds {
+                            Some(0) => card.child(note("Gate timeout · No limit", palette)),
+                            Some(secs) => {
+                                card.child(note(format!("Gate timeout · {secs}s"), palette))
+                            }
+                            None => card,
+                        }
+                    }),
             )
             .child(arcade::section_rule(palette, "INSTRUCTIONS", cx))
             .child(
@@ -1024,7 +1051,13 @@ impl Mobile {
                     )
                     .child(note(time, palette))
                     .child(note(cause, palette))
-                    .child(note(format!("Routine revision {}", run.revision), palette)),
+                    .child(note(format!("Routine revision {}", run.revision), palette))
+                    .when_some(run.folder.as_ref(), |card, folder| {
+                        card.child(note(format!("Checkout · {}", folder.display()), palette))
+                    })
+                    .when_some(run.gate_exit_code, |card, code| {
+                        card.child(note(format!("Gate exit code · {code}"), palette))
+                    }),
             )
             .child(
                 actions()
@@ -1262,6 +1295,7 @@ fn run_status(run: &RoutineRun) -> (Tone, &'static str) {
         RoutineStatus::Running => (Tone::Success, "Running"),
         RoutineStatus::Starting => (Tone::Accent, "Starting"),
         RoutineStatus::Queued => (Tone::Muted, "Queued"),
+        RoutineStatus::SkippedByGate => (Tone::Muted, "Skipped by gate"),
         RoutineStatus::Cancelled => (Tone::Muted, "Cancelled"),
         RoutineStatus::Completed => (Tone::Success, "Completed"),
     }

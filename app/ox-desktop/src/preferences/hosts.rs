@@ -52,6 +52,7 @@ pub(crate) struct Hosts {
     /// Also let this computer's host run workers on the host being added.
     link_workers: bool,
     profile_fields: Option<(HostProfile, Entity<InputState>, Entity<InputState>)>,
+    ssh_alias_editor: Option<(String, Entity<InputState>, Option<String>)>,
     hosts: Vec<SavedHost>,
     selected: Option<SavedHost>,
     policy: Option<HostPolicy>,
@@ -86,6 +87,7 @@ impl Hosts {
             host_use_editor: None,
             project_check_editor: None,
             profile_fields: None,
+            ssh_alias_editor: None,
             address: field("", "Invitation link, or the host’s address", false, w, cx),
             link_workers: true,
             _directory: cx.observe_global::<HostDirectory>(|s, cx| {
@@ -193,6 +195,7 @@ impl Hosts {
         self.selection_gen = self.selection_gen.wrapping_add(1);
         self.status = None;
         self.review = None;
+        self.ssh_alias_editor = None;
         self.load_host_overview(cx);
     }
     fn change_file_preview(&mut self, enabled: Option<bool>, cx: &mut Context<Self>) {
@@ -227,6 +230,7 @@ impl Hosts {
         self.unsaved(cx)
             || self.review.is_some()
             || self.host_use_editor.is_some()
+            || self.ssh_alias_editor.is_some()
             || [&self.address, &self.worker_address, &self.worker_code]
                 .into_iter()
                 .any(|field| !field.read(cx).value().is_empty())
@@ -299,6 +303,165 @@ impl Hosts {
             });
         })
         .detach();
+    }
+
+    fn remote_ssh_alias_controls(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let Some(host) = self.selected.as_ref() else {
+            return div();
+        };
+        let host_id = host.id.clone();
+        let host_name = host.name.clone();
+        let saved = crate::app::ide::current(cx)
+            .ssh_alias(&host_id)
+            .map(str::to_owned);
+        let editing_this = self
+            .ssh_alias_editor
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == &host_id);
+        let action_label = if editing_this {
+            "Close"
+        } else if saved.is_some() {
+            "Edit"
+        } else {
+            "Set"
+        };
+        let toggle_id = host_id.clone();
+        let toggle_saved = saved.clone();
+        let mut section = col()
+            .min_w_0()
+            .gap_1()
+            .child(overview::setting(
+                p,
+                "host-remote-ssh-alias",
+                SearchField::RemoteSshAlias.label(),
+                action_label,
+                !self.busy,
+                cx.listener(move |s, _, w, cx| {
+                    if s.ssh_alias_editor
+                        .as_ref()
+                        .is_some_and(|(id, _, _)| id == &toggle_id)
+                    {
+                        s.ssh_alias_editor = None;
+                    } else {
+                        let initial = toggle_saved.as_deref().unwrap_or("");
+                        let input = field(initial, "devbox or ubuntu@10.0.0.5", false, w, cx);
+                        s.ssh_alias_editor = Some((toggle_id.clone(), input, None));
+                    }
+                    cx.notify();
+                }),
+            ))
+            .when_some(saved.as_ref().filter(|_| !editing_this), |sec, alias| {
+                sec.child(kit::small(p, format!("SSH target · {alias}")))
+            });
+        if let Some((_, editor, error)) = self
+            .ssh_alias_editor
+            .as_ref()
+            .filter(|(id, _, _)| id == &host_id)
+        {
+            let save_host_id = host_id.clone();
+            let clear_host_id = host_id;
+            section = section
+                .child(kit::small(
+                    p,
+                    format!(
+                        "SSH host alias used by Zed, VS Code, Cursor, and Neovim to open files on {host_name}."
+                    ),
+                ))
+                .child(super::rail::form_input(editor, self.busy))
+                .when_some(error.clone(), |sec, msg| {
+                    sec.child(
+                        div()
+                            .text_size(p.text(Step::Meta))
+                            .text_color(rgb(p.error))
+                            .child(msg),
+                    )
+                })
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(button(
+                            p,
+                            "save-remote-ssh-alias",
+                            "Save",
+                            false,
+                            !self.busy,
+                            cx.listener(move |s, _, _, cx| {
+                                let Some((_, input, _)) = s
+                                    .ssh_alias_editor
+                                    .as_ref()
+                                    .filter(|(id, _, _)| id == &save_host_id)
+                                else {
+                                    return;
+                                };
+                                let typed = input.read(cx).value().trim().to_owned();
+                                if !typed.is_empty()
+                                    && let Err(msg) = crate::platform::ide::validate_ssh_host(&typed)
+                                {
+                                    if let Some((_, _, err_slot)) = &mut s.ssh_alias_editor {
+                                        *err_slot = Some(msg.to_owned());
+                                    }
+                                    cx.notify();
+                                    return;
+                                }
+                                let target_id = save_host_id.clone();
+                                let write = crate::app::ide::change(cx, move |settings| {
+                                    let _ = settings.set_ssh_alias(
+                                        &target_id,
+                                        (!typed.is_empty()).then_some(typed.as_str()),
+                                    );
+                                });
+                                s.ssh_alias_editor = None;
+                                s.notice = "Saved remote SSH alias.".into();
+                                cx.spawn(async move |this, cx| {
+                                    if let Err(err) = write.await {
+                                        let _ = this.update(cx, |s, cx| {
+                                            s.failed = true;
+                                            s.notice = format!("Could not save SSH alias: {err}");
+                                            cx.notify();
+                                        });
+                                    }
+                                })
+                                .detach();
+                                cx.notify();
+                            }),
+                        ))
+                        .when(saved.is_some(), |r| {
+                            r.child(button(
+                                p,
+                                "clear-remote-ssh-alias",
+                                "Clear",
+                                false,
+                                !self.busy,
+                                cx.listener(move |s, _, _, cx| {
+                                    let target_id = clear_host_id.clone();
+                                    let write = crate::app::ide::change(cx, move |settings| {
+                                        let _ = settings.set_ssh_alias(&target_id, None);
+                                    });
+                                    s.ssh_alias_editor = None;
+                                    s.notice = "Cleared remote SSH alias.".into();
+                                    cx.spawn(async move |_, _| {
+                                        let _ = write.await;
+                                    })
+                                    .detach();
+                                    cx.notify();
+                                }),
+                            ))
+                        })
+                        .child(button(
+                            p,
+                            "cancel-remote-ssh-alias",
+                            "Cancel",
+                            false,
+                            !self.busy,
+                            cx.listener(|s, _, _, cx| {
+                                s.ssh_alias_editor = None;
+                                cx.notify();
+                            }),
+                        )),
+                );
+        }
+        section
     }
 
     fn file_preview_controls(&self, p: Palette, cx: &Context<Self>) -> Div {
@@ -1298,6 +1461,13 @@ impl Render for Hosts {
                     self.anchor(SearchField::FilePreviews),
                     self.file_preview_controls(p, cx),
                 ))
+                .when(self.selected.is_some(), |list| {
+                    list.child(super::layout::search_target(
+                        p,
+                        self.anchor(SearchField::RemoteSshAlias),
+                        self.remote_ssh_alias_controls(p, cx),
+                    ))
+                })
                 .child(super::layout::search_target(
                     p,
                     self.anchor(SearchField::PushAlerts),

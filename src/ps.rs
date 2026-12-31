@@ -19,7 +19,8 @@ use unicode_width::UnicodeWidthStr;
 
 /// The session host protocol this client speaks (`host_protocol::VERSION` in
 /// the app workspace). The host refuses an older one and selects no newer one.
-pub(crate) const PROTOCOL_VERSION: u64 = 12;
+pub(crate) const MIN_PROTOCOL_VERSION: u64 = 12;
+pub(crate) const PROTOCOL_VERSION: u64 = 13;
 /// The host's own frame limit.
 pub(crate) const MAX_FRAME: u64 = 64 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -454,6 +455,7 @@ pub(crate) struct Host {
     writer: UnixStream,
     requests: u64,
     supports_routines: bool,
+    supports_routine_gates: bool,
     supports_github_webhooks: bool,
 }
 
@@ -485,20 +487,33 @@ impl Host {
             writer,
             requests: 0,
             supports_routines: false,
+            supports_routine_gates: false,
             supports_github_webhooks: false,
         };
         host.send(&json!({"type": "hello", "version": PROTOCOL_VERSION}))?;
         let frame = host.read_frame()?;
         match frame["type"].as_str() {
-            Some("hello") if frame["version"].as_u64() == Some(PROTOCOL_VERSION) => {
-                host.supports_github_webhooks = frame["capabilities"].as_array()
-                    .is_some_and(|capabilities| capabilities.iter().any(|capability| capability == "routine_github_webhook"));
-                host.supports_routines = frame["capabilities"].as_array()
-                    .is_some_and(|capabilities| capabilities.iter().any(|capability| capability == "routines"));
+            Some("hello")
+                if frame["version"]
+                    .as_u64()
+                    .is_some_and(|v| (MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&v)) =>
+            {
+                let selected = frame["version"].as_u64().unwrap();
+                let supports = |cap: &str| {
+                    frame["capabilities"]
+                        .as_array()
+                        .is_some_and(|caps| caps.iter().any(|c| c == cap))
+                };
+                host.supports_github_webhooks = supports("routine_github_webhook");
+                host.supports_routines = supports("routines");
+                host.supports_routine_gates = supports("routine_gates");
+                if selected >= 13 && supports("client_capabilities") && host.supports_routine_gates {
+                    host.send(&json!({"type": "capabilities", "capabilities": ["routine_gates"]}))?;
+                }
                 Ok(Some(host))
             }
             Some("hello") => Err(format!(
-                "the OX host speaks protocol {}, and this ox speaks {PROTOCOL_VERSION}. Run `ox host restart`.",
+                "the OX host speaks protocol {}, and this ox speaks {MIN_PROTOCOL_VERSION}..={PROTOCOL_VERSION}. Run `ox host restart`.",
                 frame["version"]
             )
             .into()),
@@ -518,6 +533,20 @@ impl Host {
     ) -> Result<Value, RelayError> {
         if !self.supports_routines {
             return Err("Update the OX session host to manage routines.".into());
+        }
+        if host.is_none()
+            && !self.supports_routine_gates
+            && request["op"] == "save"
+            && (request["definition"]["checkout"] == "worktree"
+                || request["definition"]["gate_command"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || !request["definition"]["gate_timeout_seconds"].is_null())
+        {
+            return Err(
+                "Update the OX session host to use routine gate commands or per-run worktrees."
+                    .into(),
+            );
         }
         if host.is_some() {
             self.reader

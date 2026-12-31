@@ -118,6 +118,7 @@ pub(crate) struct Access {
     class: crate::admin::DeviceClass,
     hello: Option<u32>,
     client_capabilities: bool,
+    git_diff_scopes: bool,
     ready: bool,
     projects: HashSet<PathBuf>,
     routes: HashSet<Route>,
@@ -157,6 +158,9 @@ impl Access {
                             version,
                             &capabilities,
                         );
+                    self.git_diff_scopes = capabilities
+                        .iter()
+                        .any(|c| c == ox_desk_core::host_protocol::GIT_DIFF_SCOPES_CAPABILITY);
                     self.ready = true;
                     self.projects = projects.into_iter().collect();
                     self.routes = routes.into_iter().collect();
@@ -347,6 +351,17 @@ impl Access {
             {
                 "That access mode is not available for this route. Choose another and try again."
                     .into()
+            }
+            Action::ReadGitDiff(..) if !self.git_diff_scopes => {
+                "Update OX on this host to inspect Git diff scopes.".into()
+            }
+            Action::ReadGitDiff(thread, request)
+                if thread
+                    .as_ref()
+                    .is_some_and(|t| t.is_empty() || t.len() > 256)
+                    || !request.is_valid() =>
+            {
+                "Enter a valid Git branch or worker ID without leading dashes or '..'.".into()
             }
             _ if self.class == crate::admin::DeviceClass::Desktop => {
                 "This action is unavailable over a remote desktop connection.".into()
@@ -565,6 +580,14 @@ impl Access {
                     }
                     Action::DismissError(id) => {
                         approval.is_none() && !id.is_empty() && id.len() <= 512
+                    }
+                    Action::ReadGitDiff(thread, request) => {
+                        self.git_diff_scopes
+                            && approval.is_none()
+                            && thread
+                                .as_ref()
+                                .is_none_or(|t| !t.is_empty() && t.len() <= 256)
+                            && request.is_valid()
                     }
                     Action::YoloGrant(id, _) | Action::LinkedShellGrant(id, _) => {
                         approval.is_none() && !id.is_empty() && id.len() <= 512
@@ -1929,5 +1952,78 @@ mod tests {
                 projects: None,
             },
         ));
+    }
+
+    #[test]
+    fn read_git_diff_requires_host_capability_and_returns_correlated_error_when_absent() {
+        let (_dir, app) = cold_app();
+        let scope = Scope {
+            project: "/approved".into(),
+            route: Runtime::Codex.route(None),
+        };
+        let req = Client::Act {
+            id: "diff-req-1".into(),
+            scope: scope.clone(),
+            action: Action::ReadGitDiff(
+                Some("thread-1".into()),
+                ox_desk_core::host_protocol::GitDiffScope::Uncommitted,
+            ),
+            approval: None,
+        };
+
+        let mut legacy = Access {
+            class: crate::admin::DeviceClass::Phone,
+            ..Access::default()
+        };
+        assert!(legacy.permit(&app, &Client::Hello { version: VERSION }));
+        let legacy_hello = Server::Hello {
+            version: VERSION,
+            projects: vec!["/approved".into()],
+            routes: vec![scope.route.clone()],
+            capabilities: vec![],
+            host: None,
+        };
+        legacy
+            .host(&app, &serde_json::to_vec(&legacy_hello).unwrap())
+            .unwrap();
+        assert!(legacy.permit(
+            &app,
+            &Client::Subscribe {
+                scope: Some(scope.clone()),
+                terminal: false,
+                after: None,
+            },
+        ));
+        assert!(!legacy.permit(&app, &req));
+        let (err_id, msg) = legacy
+            .invalid(&app, &req)
+            .expect("missing git_diff_scopes must answer with correlated Server::Error");
+        assert_eq!(err_id.as_deref(), Some("diff-req-1"));
+        assert!(msg.contains("Git diff scopes"), "{msg}");
+
+        let mut capable = Access {
+            class: crate::admin::DeviceClass::Phone,
+            ..Access::default()
+        };
+        assert!(capable.permit(&app, &Client::Hello { version: VERSION }));
+        let capable_hello = Server::Hello {
+            version: VERSION,
+            projects: vec!["/approved".into()],
+            routes: vec![scope.route.clone()],
+            capabilities: vec![ox_desk_core::host_protocol::GIT_DIFF_SCOPES_CAPABILITY.into()],
+            host: None,
+        };
+        capable
+            .host(&app, &serde_json::to_vec(&capable_hello).unwrap())
+            .unwrap();
+        assert!(capable.permit(
+            &app,
+            &Client::Subscribe {
+                scope: Some(scope),
+                terminal: false,
+                after: None,
+            },
+        ));
+        assert!(capable.permit(&app, &req));
     }
 }
