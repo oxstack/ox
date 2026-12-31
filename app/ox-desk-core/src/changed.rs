@@ -21,6 +21,8 @@ impl Changed {
     pub const NOTICE: u32 = 1 << 3;
     pub const DRAFT: u32 = 1 << 4;
     pub const GIT_DIFF: u32 = 1 << 5;
+    pub const PLANNER: u32 = 1 << 6;
+    pub const PORTABLE_TASK: u32 = 1 << 7;
     pub fn mark(&mut self, bits: u32) {
         self.bits |= bits;
     }

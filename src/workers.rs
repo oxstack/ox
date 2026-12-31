@@ -837,6 +837,10 @@ struct SaveMemory {
     pin: bool,
     #[serde(default)]
     tags: Vec<String>,
+    #[serde(default)]
+    applies_to_capability: Option<String>,
+    #[serde(default)]
+    source_run: Option<String>,
 }
 
 /// An explicit checkout can be absolute or relative to the session workspace.
@@ -1075,6 +1079,7 @@ impl Service {
 
     async fn save_memory(&self, req: SaveMemory, thread: Option<&str>) -> Result<Value, String> {
         let report = crate::host_lifetime::MemoryReceipt::begin(&self.cwd, thread).await;
+        let thread_run = thread.map(str::to_owned);
         let secrets = self.worker_secrets().await.unwrap_or_default();
         let cwd = self.cwd.clone();
         tokio::task::spawn_blocking(move || {
@@ -1133,17 +1138,32 @@ impl Service {
                 .transpose()
                 .map_err(|e| e.to_string())?
                 .unwrap_or(ox_memory::Sensitivity::Private);
+            let has_capability = req
+                .applies_to_capability
+                .as_deref()
+                .is_some_and(|c| !c.trim().is_empty());
+            let provenance = ox_memory::MemoryProvenance {
+                source_run: req.source_run.or(thread_run),
+                verified_at: (kind == ox_memory::Kind::Fact || has_capability)
+                    .then_some(ox_memory::now_secs()),
+                verified_host: (kind == ox_memory::Kind::Fact || has_capability)
+                    .then(|| host.clone()),
+                applies_to_capability: req.applies_to_capability,
+            };
             let outcome = store
-                .upsert(ox_memory::NewMemory {
-                    id: req.id,
-                    scope,
-                    kind,
-                    sensitivity,
-                    text,
-                    tags,
-                    pin: req.pin,
-                    source_host: host,
-                })
+                .upsert_with_provenance(
+                    ox_memory::NewMemory {
+                        id: req.id,
+                        scope,
+                        kind,
+                        sensitivity,
+                        text,
+                        tags,
+                        pin: req.pin,
+                        source_host: host,
+                    },
+                    provenance,
+                )
                 .map_err(|e| e.to_string())?;
             let e = outcome.entry();
             if let Some(report) = report {
@@ -3721,6 +3741,8 @@ mod tests {
                     sensitivity: Some("private".to_owned()),
                     pin: true,
                     tags: vec!["routing".to_owned(), "claude".to_owned()],
+                    applies_to_capability: None,
+                    source_run: None,
                 },
                 None,
             )
@@ -3764,6 +3786,8 @@ mod tests {
                     sensitivity: None,
                     pin: false,
                     tags: Vec::new(),
+                    applies_to_capability: None,
+                    source_run: None,
                 },
                 None,
             )
@@ -3857,6 +3881,8 @@ mod tests {
                         sensitivity: Some("private".to_owned()),
                         pin: false,
                         tags: vec!["batch".to_owned()],
+                        applies_to_capability: None,
+                        source_run: None,
                     },
                     None,
                 )

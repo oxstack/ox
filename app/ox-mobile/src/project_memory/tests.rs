@@ -30,6 +30,7 @@ fn a_note_uses_the_existing_project_memory_request() {
             sensitivity: None,
             pin: false,
             tags: Vec::new(),
+            applies_to_capability: None,
         })
         .unwrap(),
         json!({
@@ -51,6 +52,7 @@ fn a_full_add_request_serializes_scope_kind_sensitivity_pin_and_tags() {
             sensitivity: Some(SensitivityChoice::LocalOnly.as_str().into()),
             pin: true,
             tags: parse_tags(" banking , policy , banking "),
+            applies_to_capability: None,
         })
         .unwrap(),
         json!({
@@ -63,6 +65,37 @@ fn a_full_add_request_serializes_scope_kind_sensitivity_pin_and_tags() {
             "tags": ["banking", "policy"],
         })
     );
+    assert_eq!(
+        serde_json::to_value(Request::Reverify {
+            project: Some(PathBuf::from("/srv/checkout")),
+            id: "note-1".into(),
+        })
+        .unwrap(),
+        json!({"action": "reverify_project_memory", "project": "/srv/checkout", "id": "note-1"})
+    );
+    assert_eq!(
+        serde_json::to_value(Request::Keep {
+            project: None,
+            id: "note-1".into(),
+        })
+        .unwrap(),
+        json!({"action": "keep_project_memory", "id": "note-1"})
+    );
+    assert_eq!(
+        normalize_capability("  iOS-Simulator "),
+        Some("ios-simulator".into())
+    );
+    assert_eq!(normalize_capability("   "), None);
+    assert_eq!(validate_capability("   "), Ok(None));
+    assert_eq!(
+        validate_capability("  iOS-Simulator "),
+        Ok(Some("ios-simulator".into()))
+    );
+    assert!(
+        validate_capability("ios simulator").is_err(),
+        "invalid non-empty capability must report a validation error rather than coercing to None"
+    );
+    assert!(validate_capability(&"x".repeat(65)).is_err());
     for scope in ScopeChoice::ALL {
         assert!(!scope.as_str().is_empty() && !scope.label().is_empty());
     }
@@ -136,6 +169,11 @@ fn the_detail_line_labels_the_projection_like_the_browser_and_adds_kind() {
         pinned: true,
         saved_here: true,
         edit: None,
+        verified_at: None,
+        verified_host: None,
+        applies_to_capability: None,
+        stale_reason: None,
+        stale_since: None,
     };
     assert_eq!(
         entry.detail(),

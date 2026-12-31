@@ -15,6 +15,13 @@ extern "C" {
 // push data.
 void ox_live_activity_start(double startedAtEpoch);
 void ox_live_activity_update(const char *phase, double startedAtEpoch);
+void ox_live_activity_update_fleet(
+    const char *phase,
+    double startedAtEpoch,
+    int32_t workingCount,
+    int32_t needsYouCount,
+    int32_t readyCount
+);
 void ox_live_activity_end(void);
 
 // Token-enabled, app-started activity for one exact turn.
@@ -24,6 +31,15 @@ void ox_live_activity_end(void);
 // dismisses the previous one before requesting a fresh token. Generation 0
 // falls back to the local `update` behavior. `end` always clears the token.
 void ox_live_activity_remote_show(uint64_t generation, const char *phase, double startedAtEpoch);
+void ox_live_activity_remote_show_fleet(
+    uint64_t generation,
+    const char *phase,
+    double startedAtEpoch,
+    int32_t workingCount,
+    int32_t needsYouCount,
+    int32_t readyCount,
+    const char *headline
+);
 
 // Copy the lower-case hex APNs token for `generation`, without a trailing NUL.
 //

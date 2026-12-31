@@ -60,6 +60,11 @@ pub fn target(action: &Action) -> Target<'_> {
         StartWorker(s) => Target::Conversation(&s.parent),
         StartHandoff(s) => Target::Conversation(&s.source),
         MoveSession(s) => Target::Conversation(&s.thread),
+        PreflightPortableTask(req) => Target::Conversation(&req.thread),
+        BuildExecutionPlan(req) => req
+            .thread
+            .as_deref()
+            .map_or(Target::Draft, Target::Conversation),
         AnswerAsk(id, _) | AnswerQuestions(id, _) | AnswerOpenCodeQuestions(id, _) => {
             Target::Approval(id)
         }
@@ -83,7 +88,8 @@ pub fn target(action: &Action) -> Target<'_> {
         | PaletteCommand(id, _)
         | Terminal(id)
         | TerminalText(id, _)
-        | ReadGitDiff(id, _) => id.as_deref().map_or(Target::Draft, Target::Conversation),
+        | ReadGitDiff(id, _)
+        | ManageMemoryLifecycle(id, _) => id.as_deref().map_or(Target::Draft, Target::Conversation),
         NewDraft | SetNextAccess(_) => Target::Draft,
         PaletteSearch(_) | PaletteMore | SearchThreads(_) | MoreThreads | DismissNotice
         | ReadAccountLimits => Target::Scope,

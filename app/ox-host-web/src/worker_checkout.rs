@@ -30,7 +30,7 @@ impl ArchiveChunks {
 
     pub(crate) async fn write(
         &mut self,
-        file: &mut tokio::fs::File,
+        writer: &mut (impl tokio::io::AsyncWrite + Unpin),
         chunk: &[u8],
     ) -> io::Result<()> {
         self.remaining = self
@@ -40,7 +40,7 @@ impl ArchiveChunks {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "Invalid archive chunk length")
             })?;
-        file.write_all(chunk).await?;
+        writer.write_all(chunk).await?;
         self.hash.update(chunk);
         Ok(())
     }

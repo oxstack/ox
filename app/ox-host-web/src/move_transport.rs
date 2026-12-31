@@ -117,21 +117,35 @@ pub(crate) async fn reserve(
         .slots
         .try_acquire_owned()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-    let result = tokio::task::spawn_blocking(move || {
+    let result: io::Result<(Value, bool)> = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let returned = receiver(Incoming::Reserve(reservation.clone()))?;
         let plan = returned
             .as_str()
             .ok_or_else(|| io::Error::other("The destination did not produce a move plan."))?;
-        app.state
-            .lock()
-            .unwrap()
-            .reserve_move_plan(&device, &reservation.binding(plan))?;
-        Ok(returned)
+        let mut state = app.state.lock().unwrap();
+        state.reserve_move_plan(&device, &reservation.binding(plan))?;
+        let allow_memory = state
+            .worker_grant(&device)
+            .is_some_and(|g| g.may_sync_memory && g.source == reservation.source);
+        Ok((returned, allow_memory))
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(reply(result))
+    Ok(Json(match result {
+        Ok((receipt, allow_memory)) => {
+            let mut capabilities = vec![crate::move_manifest::PORTABLE_MOVE_CAPABILITY];
+            if allow_memory {
+                capabilities.push(crate::move_manifest::PORTABLE_MOVE_MEMORY_CAPABILITY);
+            }
+            json!({
+                "receipt": receipt,
+                "capabilities": capabilities,
+                "allow_memory_transfer": allow_memory,
+            })
+        }
+        Err(error) => json!({"error": error.to_string()}),
+    }))
 }
 
 pub(crate) async fn prepare(
@@ -185,7 +199,7 @@ pub(crate) async fn activate(
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     let activation = VerifiedActivation::open(app.state, &device, &open.request, &open.proof)
         .map_err(|_| StatusCode::FORBIDDEN)?;
-    let result = tokio::task::spawn_blocking(move || {
+    let result: io::Result<Value> = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         receiver(Incoming::Activate(activation))
     })
@@ -226,7 +240,7 @@ pub(crate) async fn cancel(
         device,
         request,
     };
-    let result = tokio::task::spawn_blocking(move || {
+    let result: io::Result<Value> = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         receiver(Incoming::Cancel(verified))
     })
@@ -249,7 +263,22 @@ pub struct Sender<'a> {
 
 impl Sender<'_> {
     pub fn reserve(&self, request: &Reservation) -> io::Result<Value> {
-        self.control("move-reserve", serde_json::to_string(request)?)
+        self.reserve_negotiated(request).map(|(receipt, _)| receipt)
+    }
+
+    /// Reserve a move plan and return both the receipt and any move capabilities
+    /// advertised by the destination (`[]` when talking to an older OX release).
+    pub fn reserve_negotiated(&self, request: &Reservation) -> io::Result<(Value, Vec<String>)> {
+        self.control_with_capabilities("move-reserve", serde_json::to_string(request)?)
+    }
+
+    /// Query the destination host's live worker-link grant to verify whether
+    /// `may_sync_memory` is still permitted for `source` before packaging memories.
+    pub fn may_sync_memory(&self, source: &str) -> io::Result<bool> {
+        let peer = self.destination.client()?;
+        let info = client::runtime()?.block_on(peer.worker_request(json!({"action": "info"})))?;
+        Ok(info["grant"]["may_sync_memory"] == true
+            && info["grant"]["source"].as_str() == Some(source))
     }
 
     pub fn prepare<T: serde::de::DeserializeOwned>(
@@ -280,6 +309,15 @@ impl Sender<'_> {
     }
 
     fn control(&self, path: &str, request: String) -> io::Result<Value> {
+        self.control_with_capabilities(path, request)
+            .map(|(receipt, _)| receipt)
+    }
+
+    fn control_with_capabilities(
+        &self,
+        path: &str,
+        request: String,
+    ) -> io::Result<(Value, Vec<String>)> {
         let peer = self.destination.client()?;
         client::runtime()?.block_on(async {
             let proof = peer.proof("worker", Some(&request)).await?;
@@ -294,13 +332,22 @@ impl Sender<'_> {
             if let Some(message) = reply["error"].as_str() {
                 return Err(io::Error::other(message.to_owned()));
             }
+            let capabilities: Vec<String> = reply
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
             let receipt = reply["receipt"].take();
             if receipt.is_null() {
                 return Err(io::Error::other(
                     "The destination returned no move receipt.",
                 ));
             }
-            Ok(receipt)
+            Ok((receipt, capabilities))
         })
     }
 }

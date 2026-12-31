@@ -9,6 +9,8 @@ pub(crate) struct Layers {
     pub(crate) fleet: bool,
     pub(crate) evidence: bool,
     pub(crate) review_sheet: bool,
+    pub(crate) planner_sheet: bool,
+    pub(crate) portable_task_sheet: bool,
     pub(crate) session_actions: bool,
     pub(crate) access_picker: bool,
     pub(crate) file_preview: bool,
@@ -37,6 +39,8 @@ pub(crate) enum Step {
     Fleet,
     Evidence,
     ReviewSheet,
+    PlannerSheet,
+    PortableTaskSheet,
     SessionActions,
     AccessPicker,
     FilePreview,
@@ -62,6 +66,8 @@ pub(crate) fn next(layers: Layers, leaves_screen: bool, held: bool) -> Option<St
         (layers.fleet, Step::Fleet),
         (layers.evidence, Step::Evidence),
         (layers.review_sheet, Step::ReviewSheet),
+        (layers.planner_sheet, Step::PlannerSheet),
+        (layers.portable_task_sheet, Step::PortableTaskSheet),
         (layers.session_actions, Step::SessionActions),
         (layers.access_picker, Step::AccessPicker),
         (layers.file_preview, Step::FilePreview),
@@ -179,6 +185,23 @@ mod tests {
         layers.checkpoint = true;
         assert_eq!(next(layers, true, false), Some(Step::Checkpoint));
         layers.checkpoint = false;
+        assert_eq!(next(layers, true, false), Some(Step::Screen));
+    }
+
+    #[test]
+    fn planner_and_portable_task_sheets_close_before_conversation_tools_or_screen() {
+        let mut layers = Layers {
+            planner_sheet: true,
+            portable_task_sheet: true,
+            conversation_tools: true,
+            ..Layers::default()
+        };
+        assert_eq!(next(layers, true, false), Some(Step::PlannerSheet));
+        layers.planner_sheet = false;
+        assert_eq!(next(layers, true, false), Some(Step::PortableTaskSheet));
+        layers.portable_task_sheet = false;
+        assert_eq!(next(layers, true, false), Some(Step::ConversationTools));
+        layers.conversation_tools = false;
         assert_eq!(next(layers, true, false), Some(Step::Screen));
     }
 

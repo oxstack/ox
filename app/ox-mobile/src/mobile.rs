@@ -124,7 +124,10 @@ mod link_recovery;
 mod linked_worker;
 mod literal_view;
 mod memory_view;
+mod mission_control;
 mod older_history;
+mod planner_sheet;
+mod portable_task_sheet;
 mod projects_view;
 mod protocol_update;
 mod route_selector;
@@ -880,6 +883,11 @@ pub(crate) struct Mobile {
     /// The last turn and the one-shot finale for the open conversation.
     finale: scene::FinaleState,
     conversation_tools_open: bool,
+    planner_sheet: Option<planner_sheet::MobilePlannerSheet>,
+    portable_task_sheet: Option<portable_task_sheet::MobilePortableTaskSheet>,
+    mission_folds: crate::mission_control_model::MissionFoldState,
+    pending_turn_review: Option<crate::mission_control_model::PendingTurnReview>,
+    remote_plan_action: Option<crate::mission_control_model::MobileRemoteDraftAction>,
     conversation_worker_count: Cell<Option<(u64, WorkerCounts)>>,
     worker_history: bool,
     /// How far into its changes the person has paged, for one approval.
@@ -1448,6 +1456,11 @@ impl Mobile {
             last_finale_haptic_seed: 0,
             finale: scene::FinaleState::default(),
             conversation_tools_open: false,
+            planner_sheet: None,
+            portable_task_sheet: None,
+            mission_folds: crate::mission_control_model::MissionFoldState::default(),
+            pending_turn_review: None,
+            remote_plan_action: None,
             conversation_worker_count: Cell::new(None),
             worker_history: false,
             ask_page: None,
@@ -2091,7 +2104,7 @@ impl Mobile {
     /// Leaving the conversation, changing host or scope, and confirmed idle
     /// each end the activity. A quiet link is checked by a separate signed read.
     #[cfg(all(target_os = "ios", feature = "live-activity"))]
-    fn sync_live_activity(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_live_activity(&mut self, cx: &mut Context<Self>) {
         let Some(preview) = self.preview.as_ref() else {
             return;
         };
@@ -2119,10 +2132,13 @@ impl Mobile {
     ) {
         use crate::live_activity::{Command, ObservationTime, remote::Registration};
 
+        let fleet = self.live_activity_fleet_summary().normalized();
         let Some(preview) = self.preview.as_mut() else {
             return;
         };
-        let Some(command) = preview.observe(observation, ObservationTime::now()) else {
+        let Some((command, fleet)) =
+            preview.observe_with_fleet(observation, fleet, ObservationTime::now())
+        else {
             return;
         };
         if let Some(turn) = preview.turn().filter(|_| command != Command::End) {
@@ -2145,9 +2161,9 @@ impl Mobile {
             self.remote_activity = None;
         }
         if let Some(active) = &self.remote_activity {
-            active.show(command);
+            active.show(command, fleet);
         } else {
-            crate::live_activity::issue(command);
+            crate::live_activity::issue_with_fleet(command, fleet);
         }
     }
 
@@ -2247,6 +2263,7 @@ impl Mobile {
     fn toggle_live_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.preview.is_some() {
             self.stop_live_activity();
+            self.sync_overview(window, cx);
         } else {
             let (Some(scope), Some(thread)) = (self.scope.clone(), self.owner().map(str::to_owned))
             else {
@@ -2259,6 +2276,7 @@ impl Mobile {
                 },
                 thread,
             ));
+            self.sync_overview(window, cx);
             self.sync_live_activity(cx);
             self.start_live_activity_refresh(window, cx, false);
         }
@@ -2862,6 +2880,8 @@ impl Mobile {
         if screen != Screen::Conversation {
             self.hide_inline_terminal(window, cx);
             self.composer_over_inline_terminal = None;
+            self.planner_sheet = None;
+            self.portable_task_sheet = None;
         }
         let from = self.screen;
         if screen != Screen::Projects {
@@ -5396,6 +5416,7 @@ impl Mobile {
             #[cfg(target_os = "android")]
             self.sync_android_draft(window, cx);
             self.refresh_questions(window, cx);
+            self.try_fulfill_pending_turn_review(window, cx);
         }
     }
 
@@ -8642,19 +8663,61 @@ impl Render for Mobile {
                         },
                     )
                     .when_some(self.notice.as_ref(), |root, notice| {
+                        let remote_action = self.remote_plan_action.clone();
                         root.child(
                             arcade::banner(palette, Tone::Success, "STATUS", notice.clone(), cx)
-                                .child(div().flex().items_center().pr(px(8.)).child(
-                                    button("dismiss-global-notice", "Dismiss").ghost().on_click(
-                                        cx.listener(|app, _, _, cx| {
-                                            arcade::haptics::trigger(
-                                                arcade::haptics::Haptic::Light,
-                                            );
-                                            app.notice = None;
-                                            cx.notify();
-                                        }),
-                                    ),
-                                )),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .pr(px(8.))
+                                        .when_some(remote_action, |btns, action| {
+                                            btns.child(
+                                                button(
+                                                    "act-remote-plan-notice",
+                                                    action.button_label.clone(),
+                                                )
+                                                .min_h(px(arcade::TOUCH_TARGET))
+                                                .on_click(cx.listener(
+                                                    move |app, _, window, cx| {
+                                                        arcade::haptics::trigger(
+                                                            arcade::haptics::Haptic::Light,
+                                                        );
+                                                        app.remote_plan_action = None;
+                                                        app.notice = None;
+                                                        if let Some(pairing) =
+                                                            action.target_pairing.clone()
+                                                        {
+                                                            app.open_paired_host(
+                                                                pairing,
+                                                                fleet::Destination::HostHome,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        } else {
+                                                            app.hosts_back = app.screen;
+                                                            app.navigate(Screen::Hosts, window, cx);
+                                                        }
+                                                    },
+                                                )),
+                                            )
+                                        })
+                                        .child(
+                                            button("dismiss-global-notice", "Dismiss")
+                                                .ghost()
+                                                .min_h(px(arcade::TOUCH_TARGET))
+                                                .on_click(cx.listener(|app, _, _, cx| {
+                                                    arcade::haptics::trigger(
+                                                        arcade::haptics::Haptic::Light,
+                                                    );
+                                                    app.remote_plan_action = None;
+                                                    app.notice = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
                         )
                     })
                     .when_some(alert_offer, |root, offer| root.child(offer))
@@ -9297,6 +9360,8 @@ impl Mobile {
             evidence: self.board_is(ox_desk_core::fleet::Panel::Evidence),
             review_sheet: self.showing_review_sheet(),
             cabinet: self.cabinet.is_some(),
+            planner_sheet: conversation && self.planner_sheet.is_some(),
+            portable_task_sheet: conversation && self.portable_task_sheet.is_some(),
             secret_request,
             session_actions: conversation && self.session_actions.thread().is_some(),
             access_picker: conversation && self.access_picker.belongs_to(self.owner()),
@@ -9354,6 +9419,8 @@ impl Mobile {
             Step::Fleet | Step::Evidence | Step::ReviewSheet => self.close_review_sheet(cx),
             // The same as the cabinet's Close: an unfinished run is kept.
             Step::Cabinet => self.leave_pocket_cabinet(cx),
+            Step::PlannerSheet => self.close_mobile_planner(cx),
+            Step::PortableTaskSheet => self.dismiss_mobile_portable_task_layer(window, cx),
             Step::SecretRequest => self.close_secret_request_sheet(window, cx),
             Step::SessionActions => self.session_actions.close(),
             Step::AccessPicker => self.access_picker.close(),
@@ -12522,6 +12589,18 @@ impl Mobile {
             .children(android_alert_controls)
             .children(notification_controls)
             .child(all_hosts_row)
+            .child(Self::settings_switch(
+                "settings-mission-control",
+                "Mission Control on Home",
+                "Show decision-first Needs you, Ready for review, and Working cards on Home.",
+                self.mission_control_enabled(),
+                false,
+                palette,
+                cx.listener(|app, enabled: &bool, _, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    app.set_mission_control_enabled(*enabled, cx);
+                }),
+            ))
             .child(text_size_row)
             .child(appearance_row)
             .child(motion_card)
@@ -14719,6 +14798,9 @@ impl Mobile {
                     .when_some(self.access_picker_button(cx), |row, permissions| {
                         row.child(permissions)
                     })
+                    .when_some(self.mobile_planner_button(cx), |row, planner| {
+                        row.child(planner)
+                    })
                     .when_some(tools_button, |row, tools| row.child(tools))
                     .when(inline_workers, |row| {
                         row.child(self.workers_button(workers, cx).ghost().px_2())
@@ -14785,6 +14867,14 @@ impl Mobile {
                         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                         app.conversation_tools_open = false;
                         app.open_find_transcript(window, cx);
+                    }),
+                ));
+            }
+            if self.can_open_execution_planner() {
+                drawer = drawer.child(button("tools-plan-run", "Plan run…").w_full().on_click(
+                    cx.listener(|app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.open_mobile_planner(window, cx);
                     }),
                 ));
             }
@@ -14856,6 +14946,18 @@ impl Mobile {
                                         app.open_handoff(window, cx)
                                     }),
                                 ))
+                                .when(self.can_open_portable_task(), |drawer| {
+                                    drawer.child(
+                                        button("continue-elsewhere", "Continue elsewhere…")
+                                            .w_full()
+                                            .on_click(cx.listener(|app, _, window, cx| {
+                                                arcade::haptics::trigger(
+                                                    arcade::haptics::Haptic::Light,
+                                                );
+                                                app.open_mobile_portable_task(None, window, cx);
+                                            })),
+                                    )
+                                })
                         })
                 })
                 .when_some(memory_activity, |drawer, labels| {
@@ -14890,6 +14992,12 @@ impl Mobile {
             })
             .when_some(self.find_match_bar(cx), |view, bar| view.child(bar))
             .when_some(tools_drawer, |view, drawer| view.child(drawer))
+            .when_some(self.mobile_planner_sheet_card(cx), |view, sheet| {
+                view.child(sheet)
+            })
+            .when_some(self.mobile_portable_task_sheet_card(cx), |view, sheet| {
+                view.child(sheet)
+            })
             .children(
                 owner
                     .zip(session_messages)
@@ -15555,6 +15663,8 @@ impl Mobile {
         if self.conversation_tools_open {
             self.session_actions.close();
             self.access_picker.close();
+            self.planner_sheet = None;
+            self.portable_task_sheet = None;
             self.file_preview.close();
             self.file_preview_task = None;
         }

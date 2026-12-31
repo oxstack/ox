@@ -1796,7 +1796,10 @@ fn mixed_generation_git_diff_scopes_tracks_per_owner_capability_and_refuses_unsu
         wire::PR_WATCH_CAPABILITY,
         wire::PROJECT_ACTIONS_CAPABILITY,
         wire::TRANSCRIPT_SEARCH_CAPABILITY,
-        wire::QUOTA_RESUME_CAPABILITY
+        wire::QUOTA_RESUME_CAPABILITY,
+        wire::EXECUTION_PLANNER_CAPABILITY,
+        wire::MEMORY_FRESHNESS_CAPABILITY,
+        wire::PORTABLE_TASK_CAPABILITY
     ]);
     let remote = engine(UnixListener::bind(&socket).unwrap(), secondary_hello);
     let pool = pool(&root, Some(backend(&socket, Slot::Secondary)));
@@ -1835,6 +1838,9 @@ fn mixed_generation_git_diff_scopes_tracks_per_owner_capability_and_refuses_unsu
         wire::PROJECT_ACTIONS_CAPABILITY,
         wire::TRANSCRIPT_SEARCH_CAPABILITY,
         wire::QUOTA_RESUME_CAPABILITY,
+        wire::EXECUTION_PLANNER_CAPABILITY,
+        wire::MEMORY_FRESHNESS_CAPABILITY,
+        wire::PORTABLE_TASK_CAPABILITY,
     ] {
         let caps = public_hello["capabilities"].as_array().unwrap();
         assert_eq!(
@@ -1975,6 +1981,444 @@ fn mixed_generation_git_diff_scopes_tracks_per_owner_capability_and_refuses_unsu
     );
     let (forwarded, _) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(forwarded["id"], "diff-new");
+}
+
+#[test]
+fn mixed_generation_planner_memory_freshness_and_portable_task_route_refuse_and_correlate_across_both_owners()
+ {
+    use ox_desk_core::{
+        actions::Action,
+        planner::{ExecutionPlan, ExecutionPlanRequest},
+        portable_task::{
+            MemoryLifecycleAction, PortablePreflightRequest, PortableTaskPreflight,
+            PortableTaskSummary,
+        },
+    };
+
+    // Case A: Primary is legacy (missing wave-4 caps), Secondary is newer (advertises wave-4 caps).
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let socket = root.join("wave4-secondary.sock");
+    let mut secondary_hello = hello();
+    secondary_hello["capabilities"] = json!([
+        wire::EXECUTION_PLANNER_CAPABILITY,
+        wire::MEMORY_FRESHNESS_CAPABILITY,
+        wire::PORTABLE_TASK_CAPABILITY,
+    ]);
+    let remote = engine(UnixListener::bind(&socket).unwrap(), secondary_hello);
+    let pool_a = pool(&root, Some(backend(&socket, Slot::Secondary)));
+    let sc = scope(&root);
+    pool_a
+        .owners
+        .bind(&sc, "native", "primary-old-thread", Slot::Primary)
+        .unwrap();
+    pool_a
+        .owners
+        .bind(&sc, "native", "secondary-new-thread", Slot::Secondary)
+        .unwrap();
+
+    let mut c = connect(pool_a);
+    send(
+        &mut c.public,
+        &json!({"type": "hello", "version": wire::VERSION}),
+    );
+    assert_eq!(line(&mut c.local)["type"], "hello");
+    let mut primary_old = hello();
+    primary_old["capabilities"] = json!([]);
+    send(&mut c.local_writer, &primary_old);
+    let public_hello = line(&mut c.reader);
+    assert_eq!(public_hello["type"], "hello");
+
+    send(
+        &mut c.public,
+        &serde_json::to_value(Client::Subscribe {
+            scope: Some(sc.clone()),
+            terminal: false,
+            after: None,
+        })
+        .unwrap(),
+    );
+    assert_eq!(line(&mut c.local)["type"], "subscribe");
+    let (remote_sub, mut remote_writer) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(remote_sub["type"], "subscribe");
+
+    let snap = |epoch: &str, thread: &str| {
+        serde_json::to_value(Server::Snapshot {
+            cursor: wire::Cursor {
+                seq: 1,
+                epoch: epoch.into(),
+            },
+            scopes: vec![ScopeState {
+                scope: sc.clone(),
+                connection: "ready".into(),
+                capabilities: vec![],
+                sessions: vec![wire::SessionView {
+                    id: thread.into(),
+                    title: thread.into(),
+                    status: "idle".into(),
+                    updated_at: 1,
+                    parent: None,
+                    capabilities: vec![],
+                    detail: json!({"owned": true}),
+                }],
+                asks: vec![],
+                transcripts: Default::default(),
+                detail: json!({}),
+                synced: Default::default(),
+            }],
+        })
+        .unwrap()
+    };
+    send(&mut c.local_writer, &snap("p", "primary-old-thread"));
+    send(&mut remote_writer, &snap("s", "secondary-new-thread"));
+    let merged_snap = line(&mut c.reader);
+    let sessions = merged_snap["scopes"][0]["sessions"].as_array().unwrap();
+    let old_row = sessions
+        .iter()
+        .find(|r| r["id"] == "primary-old-thread")
+        .unwrap();
+    let new_row = sessions
+        .iter()
+        .find(|r| r["id"] == "secondary-new-thread")
+        .unwrap();
+    for cap_key in ["execution_planner", "memory_freshness", "portable_task"] {
+        assert_eq!(old_row["detail"][cap_key], json!(false), "{cap_key}");
+        assert_eq!(new_row["detail"][cap_key], json!(true), "{cap_key}");
+        assert_eq!(
+            merged_snap["scopes"][0]["detail"][cap_key],
+            json!(true),
+            "draft admission targets Secondary for {cap_key}"
+        );
+    }
+
+    // 1. Primary-owned thread refuses all three actions with correlated errors and never forwards.
+    for (req_id, action, expected_fragment) in [
+        (
+            "plan-old",
+            Action::BuildExecutionPlan(ExecutionPlanRequest {
+                thread: Some("primary-old-thread".into()),
+                draft_hint: Some("fast".into()),
+            }),
+            "Execution Planner",
+        ),
+        (
+            "mem-old",
+            Action::ManageMemoryLifecycle(
+                Some("primary-old-thread".into()),
+                MemoryLifecycleAction::Keep { id: "m1".into() },
+            ),
+            "memory freshness",
+        ),
+        (
+            "port-old",
+            Action::PreflightPortableTask(Box::new(PortablePreflightRequest {
+                thread: "primary-old-thread".into(),
+                ..Default::default()
+            })),
+            "portable tasks",
+        ),
+    ] {
+        send(&mut c.public, &act(req_id, &sc, action));
+        let err = line(&mut c.reader);
+        assert_eq!(err["type"], "error");
+        assert_eq!(err["id"], req_id);
+        assert!(
+            err["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(expected_fragment),
+            "expected {expected_fragment} in {err}"
+        );
+    }
+    c.local
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(80)))
+        .unwrap();
+    let mut probe = [0u8; 1];
+    assert_eq!(
+        std::io::Read::read(c.local.get_mut(), &mut probe)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    c.local
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+
+    // 2. Secondary-owned thread (and draft) route all three actions to Secondary and return correlated replies!
+    send(
+        &mut c.public,
+        &act(
+            "plan-sec",
+            &sc,
+            Action::BuildExecutionPlan(ExecutionPlanRequest {
+                thread: None,
+                draft_hint: Some("local".into()),
+            }),
+        ),
+    );
+    let (fwd_plan, mut reply_sec) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(fwd_plan["id"], "plan-sec");
+    send(
+        &mut reply_sec,
+        &serde_json::to_value(Server::ExecutionPlan {
+            id: "plan-sec".into(),
+            scope: sc.clone(),
+            plan: Box::new(ExecutionPlan {
+                current_route: sc.route.clone(),
+                current_model: None,
+                current_host: "sec-host".into(),
+                generated_at: 42,
+                options: vec![],
+                unavailable: vec![],
+            }),
+        })
+        .unwrap(),
+    );
+    let plan_resp = line(&mut c.reader);
+    assert_eq!(plan_resp["type"], "execution_plan");
+    assert_eq!(plan_resp["id"], "plan-sec");
+    assert_eq!(plan_resp["plan"]["current_host"], "sec-host");
+
+    send(
+        &mut c.public,
+        &act(
+            "mem-sec",
+            &sc,
+            Action::ManageMemoryLifecycle(
+                Some("secondary-new-thread".into()),
+                MemoryLifecycleAction::Reverify { id: "mem-9".into() },
+            ),
+        ),
+    );
+    let (fwd_mem, mut reply_sec) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(fwd_mem["id"], "mem-sec");
+    send(
+        &mut reply_sec,
+        &serde_json::to_value(Server::MemoryLifecycle {
+            id: "mem-sec".into(),
+            scope: sc.clone(),
+            entry_id: "mem-9".into(),
+            status: "verified".into(),
+            stale_reason: None,
+        })
+        .unwrap(),
+    );
+    let mem_resp = line(&mut c.reader);
+    assert_eq!(mem_resp["type"], "memory_lifecycle");
+    assert_eq!(mem_resp["id"], "mem-sec");
+    assert_eq!(mem_resp["entry_id"], "mem-9");
+
+    send(
+        &mut c.public,
+        &act(
+            "port-sec",
+            &sc,
+            Action::PreflightPortableTask(Box::new(PortablePreflightRequest {
+                thread: "secondary-new-thread".into(),
+                ..Default::default()
+            })),
+        ),
+    );
+    let (fwd_port, mut reply_sec) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(fwd_port["id"], "port-sec");
+    send(
+        &mut reply_sec,
+        &serde_json::to_value(Server::PortableTaskPreflight {
+            id: "port-sec".into(),
+            scope: sc.clone(),
+            preflight: Box::new(PortableTaskPreflight {
+                thread: "secondary-new-thread".into(),
+                destination_host: Some("peer-b".into()),
+                summary: PortableTaskSummary::default(),
+                destinations: vec![],
+                checks: vec![],
+                stale_memories: vec![],
+                can_continue: true,
+                bundle: None,
+            }),
+        })
+        .unwrap(),
+    );
+    let port_resp = line(&mut c.reader);
+    assert_eq!(port_resp["type"], "portable_task_preflight");
+    assert_eq!(port_resp["id"], "port-sec");
+    assert_eq!(port_resp["preflight"]["destination_host"], "peer-b");
+
+    // Case B (Reverse / rollback): Primary supports wave-4 caps, Secondary is legacy (no wave-4 caps).
+    let tmp_b = tempfile::tempdir().unwrap();
+    let root_b = tmp_b.path().canonicalize().unwrap();
+    let socket_b = root_b.join("legacy-secondary.sock");
+    let mut legacy_sec_hello = hello();
+    legacy_sec_hello["capabilities"] = json!([]);
+    let remote_b = engine(UnixListener::bind(&socket_b).unwrap(), legacy_sec_hello);
+    let pool_b = pool(&root_b, Some(backend(&socket_b, Slot::Secondary)));
+    let sc_b = scope(&root_b);
+    pool_b
+        .owners
+        .bind(&sc_b, "native", "primary-new-thread", Slot::Primary)
+        .unwrap();
+    pool_b
+        .owners
+        .bind(&sc_b, "native", "secondary-old-thread", Slot::Secondary)
+        .unwrap();
+
+    let mut cb = connect(pool_b);
+    send(
+        &mut cb.public,
+        &json!({"type": "hello", "version": wire::VERSION}),
+    );
+    assert_eq!(line(&mut cb.local)["type"], "hello");
+    let mut primary_capable = hello();
+    primary_capable["capabilities"] = json!([
+        wire::EXECUTION_PLANNER_CAPABILITY,
+        wire::MEMORY_FRESHNESS_CAPABILITY,
+        wire::PORTABLE_TASK_CAPABILITY,
+    ]);
+    send(&mut cb.local_writer, &primary_capable);
+    let _ = line(&mut cb.reader);
+
+    send(
+        &mut cb.public,
+        &serde_json::to_value(Client::Subscribe {
+            scope: Some(sc_b.clone()),
+            terminal: false,
+            after: None,
+        })
+        .unwrap(),
+    );
+    assert_eq!(line(&mut cb.local)["type"], "subscribe");
+    let (_, mut remote_b_writer) = remote_b.recv_timeout(Duration::from_secs(10)).unwrap();
+    let _ = (&mut remote_b_writer,);
+
+    // Secondary-owned thread & draft (since admission = Secondary) refuse cleanly,
+    // while Primary-owned thread routes to Primary and correlates all three replies!
+    for (req_id, action) in [
+        (
+            "plan-sec-old",
+            Action::BuildExecutionPlan(ExecutionPlanRequest {
+                thread: None,
+                draft_hint: None,
+            }),
+        ),
+        (
+            "mem-sec-old",
+            Action::ManageMemoryLifecycle(
+                Some("secondary-old-thread".into()),
+                MemoryLifecycleAction::Forget { id: "m2".into() },
+            ),
+        ),
+        (
+            "port-sec-old",
+            Action::PreflightPortableTask(Box::new(PortablePreflightRequest {
+                thread: "secondary-old-thread".into(),
+                ..Default::default()
+            })),
+        ),
+    ] {
+        send(&mut cb.public, &act(req_id, &sc_b, action));
+        let err = line(&mut cb.reader);
+        assert_eq!(err["type"], "error");
+        assert_eq!(err["id"], req_id);
+    }
+
+    send(
+        &mut cb.public,
+        &act(
+            "plan-pri-new",
+            &sc_b,
+            Action::BuildExecutionPlan(ExecutionPlanRequest {
+                thread: Some("primary-new-thread".into()),
+                draft_hint: None,
+            }),
+        ),
+    );
+    let fwd_pri_plan = line(&mut cb.local);
+    assert_eq!(fwd_pri_plan["id"], "plan-pri-new");
+    send(
+        &mut cb.local_writer,
+        &serde_json::to_value(Server::ExecutionPlan {
+            id: "plan-pri-new".into(),
+            scope: sc_b.clone(),
+            plan: Box::new(ExecutionPlan {
+                current_route: sc_b.route.clone(),
+                current_model: None,
+                current_host: "pri-host".into(),
+                generated_at: 99,
+                options: vec![],
+                unavailable: vec![],
+            }),
+        })
+        .unwrap(),
+    );
+    let pri_plan_resp = line(&mut cb.reader);
+    assert_eq!(pri_plan_resp["type"], "execution_plan");
+    assert_eq!(pri_plan_resp["id"], "plan-pri-new");
+    assert_eq!(pri_plan_resp["plan"]["current_host"], "pri-host");
+
+    send(
+        &mut cb.public,
+        &act(
+            "mem-pri-new",
+            &sc_b,
+            Action::ManageMemoryLifecycle(
+                Some("primary-new-thread".into()),
+                MemoryLifecycleAction::Keep { id: "m-pri".into() },
+            ),
+        ),
+    );
+    let fwd_pri_mem = line(&mut cb.local);
+    assert_eq!(fwd_pri_mem["id"], "mem-pri-new");
+    send(
+        &mut cb.local_writer,
+        &serde_json::to_value(Server::MemoryLifecycle {
+            id: "mem-pri-new".into(),
+            scope: sc_b.clone(),
+            entry_id: "m-pri".into(),
+            status: "kept".into(),
+            stale_reason: None,
+        })
+        .unwrap(),
+    );
+    let pri_mem_resp = line(&mut cb.reader);
+    assert_eq!(pri_mem_resp["type"], "memory_lifecycle");
+    assert_eq!(pri_mem_resp["id"], "mem-pri-new");
+
+    send(
+        &mut cb.public,
+        &act(
+            "port-pri-new",
+            &sc_b,
+            Action::PreflightPortableTask(Box::new(PortablePreflightRequest {
+                thread: "primary-new-thread".into(),
+                ..Default::default()
+            })),
+        ),
+    );
+    let fwd_pri_port = line(&mut cb.local);
+    assert_eq!(fwd_pri_port["id"], "port-pri-new");
+    send(
+        &mut cb.local_writer,
+        &serde_json::to_value(Server::PortableTaskPreflight {
+            id: "port-pri-new".into(),
+            scope: sc_b.clone(),
+            preflight: Box::new(PortableTaskPreflight {
+                thread: "primary-new-thread".into(),
+                destination_host: None,
+                summary: PortableTaskSummary::default(),
+                destinations: vec![],
+                checks: vec![],
+                stale_memories: vec![],
+                can_continue: false,
+                bundle: None,
+            }),
+        })
+        .unwrap(),
+    );
+    let pri_port_resp = line(&mut cb.reader);
+    assert_eq!(pri_port_resp["type"], "portable_task_preflight");
+    assert_eq!(pri_port_resp["id"], "port-pri-new");
 }
 
 #[test]

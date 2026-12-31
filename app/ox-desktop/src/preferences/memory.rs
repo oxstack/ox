@@ -22,6 +22,7 @@ pub(super) struct Library {
     host: String,
     text: Entity<InputState>,
     tags: Entity<InputState>,
+    capability: Entity<InputState>,
     scope: MemoryScopeChoice,
     kind: Kind,
     sensitivity: Sensitivity,
@@ -41,12 +42,15 @@ enum Change {
         sensitivity: Sensitivity,
         pin: bool,
         tags: Vec<String>,
+        applies_to_capability: Option<String>,
     },
     Edit {
         previous: MemoryEntry,
         text: String,
     },
     Pin(MemoryEntry),
+    Reverify(String),
+    Keep(String),
     Forget(String),
 }
 
@@ -105,6 +109,19 @@ fn entry_matches_query(entry: &MemoryEntry, needle: &str) -> bool {
             .to_lowercase()
             .contains(needle)
         || scope_text.contains(needle)
+        || entry
+            .applies_to_capability
+            .as_deref()
+            .is_some_and(|cap| cap.to_lowercase().contains(needle))
+        || entry
+            .verified_host
+            .as_deref()
+            .is_some_and(|h| h.to_lowercase().contains(needle))
+        || entry
+            .stale_reason
+            .as_deref()
+            .is_some_and(|r| r.to_lowercase().contains(needle))
+        || (entry.is_stale(None) && "stale".contains(needle))
 }
 
 impl Change {
@@ -137,6 +154,7 @@ impl Change {
                     sensitivity,
                     pin,
                     tags,
+                    applies_to_capability,
                 } => MemoryAction::Add {
                     text,
                     scope,
@@ -144,9 +162,12 @@ impl Change {
                     sensitivity,
                     pin,
                     tags,
+                    applies_to_capability,
                 },
                 Self::Edit { previous, text } => MemoryAction::Edit { previous, text },
                 Self::Pin(entry) => MemoryAction::Pin(entry),
+                Self::Reverify(id) => MemoryAction::Reverify(id),
+                Self::Keep(id) => MemoryAction::Keep(id),
                 Self::Forget(id) => MemoryAction::Forget(id),
             };
             let result = remote::memory(&host, request_project, action)?;
@@ -157,6 +178,8 @@ impl Change {
         }
         let store = MemoryStore::open_default().map_err(|e| e.to_string())?;
         let host = ox_memory::default_host_id();
+        let caps = ox_memory::detect_local_capabilities(std::iter::empty());
+        let freshness = ox_memory::FreshnessContext::for_local_host(&host, caps.iter().cloned());
         match self {
             Self::Reload => {}
             Self::Add {
@@ -166,6 +189,7 @@ impl Change {
                 sensitivity,
                 pin,
                 tags,
+                applies_to_capability,
             } => {
                 let target_scope = match scope {
                     MemoryScopeChoice::Project => {
@@ -175,16 +199,26 @@ impl Change {
                     MemoryScopeChoice::Host => Scope::Host(host.clone()),
                 };
                 store
-                    .upsert(NewMemory {
-                        id: None,
-                        scope: target_scope,
-                        kind,
-                        sensitivity,
-                        text,
-                        tags,
-                        pin,
-                        source_host: host.clone(),
-                    })
+                    .upsert_with_provenance(
+                        NewMemory {
+                            id: None,
+                            scope: target_scope,
+                            kind,
+                            sensitivity,
+                            text,
+                            tags,
+                            pin,
+                            source_host: host.clone(),
+                        },
+                        ox_memory::MemoryProvenance {
+                            source_run: None,
+                            verified_at: Some(ox_memory::now_secs()),
+                            verified_host: Some(host.clone()),
+                            applies_to_capability: applies_to_capability
+                                .as_deref()
+                                .and_then(ox_memory::normalize_capability),
+                        },
+                    )
                     .map_err(|e| e.to_string())?;
             }
             Self::Edit { previous, text } => {
@@ -197,11 +231,19 @@ impl Change {
                     .set_pin(&entry.id, !entry.pin, &host)
                     .map_err(|e| e.to_string())?;
             }
+            Self::Reverify(id) => {
+                store
+                    .reverify(&id, &host, Some(&caps), ox_memory::now_secs())
+                    .map_err(|e| e.to_string())?;
+            }
+            Self::Keep(id) => {
+                store.keep_fresh(&id, &host).map_err(|e| e.to_string())?;
+            }
             Self::Forget(id) => {
                 store.forget(&id, &host).map_err(|e| e.to_string())?;
             }
         }
-        let entries = if all_scopes {
+        let mut entries = if all_scopes {
             store
                 .list(None, None, Sensitivity::LocalOnly)
                 .map_err(|e| e.to_string())?
@@ -210,6 +252,13 @@ impl Change {
                 .list_for_project(&project, &host, Sensitivity::LocalOnly)
                 .map_err(|e| e.to_string())?
         };
+        for entry in &mut entries {
+            if let Some(reason) = ox_memory::evaluate_freshness(entry, &freshness)
+                && entry.stale_reason.is_none()
+            {
+                entry.stale_reason = Some(reason);
+            }
+        }
         Ok((host, entries))
     }
 }
@@ -236,6 +285,12 @@ impl Library {
                 cx,
             ),
             tags: forms::input("", "Tags, comma-separated (optional)", window, cx),
+            capability: forms::input(
+                "",
+                "Host capability, e.g. docker, ios-simulator, gpu (optional)",
+                window,
+                cx,
+            ),
             scope: MemoryScopeChoice::Project,
             kind: Kind::Preference,
             sensitivity: Sensitivity::Private,
@@ -254,7 +309,11 @@ impl Library {
         let text = self.text.read(cx).value();
         match &self.editing {
             Some(entry) => text.as_ref() != entry.text.as_str(),
-            None => !text.trim().is_empty() || !self.tags.read(cx).value().trim().is_empty(),
+            None => {
+                !text.trim().is_empty()
+                    || !self.tags.read(cx).value().trim().is_empty()
+                    || !self.capability.read(cx).value().trim().is_empty()
+            }
         }
     }
 
@@ -294,6 +353,8 @@ impl Library {
                                 .update(cx, |input, cx| input.set_value("", window, cx));
                             if added {
                                 s.tags
+                                    .update(cx, |input, cx| input.set_value("", window, cx));
+                                s.capability
                                     .update(cx, |input, cx| input.set_value("", window, cx));
                                 s.pin = false;
                             }
@@ -483,6 +544,11 @@ impl Render for Library {
                     p,
                     "Tags",
                     Input::new(&self.tags).disabled(self.loading),
+                ))
+                .child(super::layout::field(
+                    p,
+                    "Requires capability",
+                    Input::new(&self.capability).disabled(self.loading),
                 ));
         }
 
@@ -516,6 +582,9 @@ impl Render for Library {
                                     sensitivity: s.sensitivity,
                                     pin: s.pin,
                                     tags: parse_tags(&s.tags.read(cx).value()),
+                                    applies_to_capability: ox_memory::normalize_capability(
+                                        &s.capability.read(cx).value(),
+                                    ),
                                 },
                             };
                             s.change(change, window, cx);
@@ -561,6 +630,8 @@ impl Render for Library {
             }
             matches += 1;
             let remove_id = entry.id.clone();
+            let reverify_id = entry.id.clone();
+            let keep_id = entry.id.clone();
             let edit = entry.clone();
             let pin = entry.clone();
             let scope = match &entry.scope {
@@ -579,6 +650,19 @@ impl Render for Library {
             let pinned = if entry.pin { " · Pinned" } else { "" };
             let tags_line =
                 (!entry.tags.is_empty()).then(|| format!("Tags: {}", entry.tags.join(", ")));
+            let capability_line = entry
+                .applies_to_capability
+                .as_deref()
+                .map(|cap| format!("Requires capability: {cap}"));
+            let verified_line = entry.verified_host.as_deref().map(|vhost| {
+                if self.host == vhost {
+                    "Verified on this computer".to_owned()
+                } else {
+                    format!("Verified on host {vhost}")
+                }
+            });
+            let stale_reason = entry.stale_reason.clone();
+            let is_stale = stale_reason.is_some();
             let source = if self.host == entry.source_host {
                 "Last saved on this computer".into()
             } else {
@@ -590,22 +674,64 @@ impl Render for Library {
                     .gap_1()
                     .bg(rgb(p.panel))
                     .border_1()
-                    .border_color(rgb(p.line))
-                    .child(div().child(entry.text.clone()))
+                    .border_color(rgb(if is_stale { p.warning } else { p.line }))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().child(entry.text.clone()))
+                            .when(is_stale, |r| {
+                                r.child(crate::kit::status_badge(p, p.warning, "STALE"))
+                            }),
+                    )
+                    .when_some(stale_reason, |card, reason| {
+                        card.child(small(p, format!("Stale: {reason}")).text_color(rgb(p.warning)))
+                    })
                     .child(small(
                         p,
                         format!("{scope} · {kind} · {sensitivity}{pinned}"),
                     ))
+                    .when_some(capability_line, |card, line| card.child(small(p, line)))
+                    .when_some(verified_line, |card, line| card.child(small(p, line)))
                     .when_some(tags_line, |card, tags_line| card.child(small(p, tags_line)))
                     .child(small(p, source))
                     .child(
                         row()
                             .gap_2()
                             .flex_wrap()
+                            .when(is_stale, |actions| {
+                                actions
+                                    .child(button(
+                                        p,
+                                        ("memory-reverify", matches),
+                                        "Reverify",
+                                        false,
+                                        !self.loading,
+                                        cx.listener(move |s, _, window, cx| {
+                                            s.change(
+                                                Change::Reverify(reverify_id.clone()),
+                                                window,
+                                                cx,
+                                            )
+                                        }),
+                                    ))
+                                    .child(button(
+                                        p,
+                                        ("memory-keep", matches),
+                                        "Keep",
+                                        false,
+                                        !self.loading,
+                                        cx.listener(move |s, _, window, cx| {
+                                            s.change(Change::Keep(keep_id.clone()), window, cx)
+                                        }),
+                                    ))
+                            })
                             .child(button(
                                 p,
                                 ("memory-edit", matches),
-                                "Edit",
+                                if is_stale { "Update" } else { "Edit" },
                                 false,
                                 !self.loading,
                                 cx.listener(move |s, _, window, cx| {
@@ -687,6 +813,7 @@ mod tests {
             source_host: "host-a".into(),
             seq: 1,
             deleted: false,
+            ..Default::default()
         };
         assert!(entry_matches_query(&entry, ""));
         assert!(entry_matches_query(&entry, "banking"));

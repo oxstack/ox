@@ -582,6 +582,9 @@ impl Store {
             crate::host_protocol::EVIDENCE_BOARD_CAPABILITY.into(),
             crate::host_protocol::SIDE_CHAT_CAPABILITY.into(),
             crate::host_protocol::REVIEW_GUIDE_CAPABILITY.into(),
+            crate::host_protocol::EXECUTION_PLANNER_CAPABILITY.into(),
+            crate::host_protocol::MEMORY_FRESHNESS_CAPABILITY.into(),
+            crate::host_protocol::PORTABLE_TASK_CAPABILITY.into(),
             crate::host_protocol::OUTBOX_DEDUPE.into(),
         ];
         let status = {
@@ -690,9 +693,11 @@ impl Store {
         if let Some(activity) = self.memory_activity.get(id) {
             detail["memory_activity"] = crate::memory::project_activity(activity);
         }
-        if let Some(result) = t.and_then(|t| t.last_result.as_ref()) {
+        if let Some(result) = self.last_result(id) {
             detail["last_result"] = json!(result);
         }
+        self.session_mission_projection(id, t)
+            .stamp_into_detail(&mut detail);
         let mut view = SessionView {
             id: r.id.clone(),
             title: r.title().into(),
@@ -704,6 +709,36 @@ impl Store {
         };
         self.apply_host_annotation(&mut view);
         view
+    }
+
+    pub(super) fn session_mission_projection(
+        &self,
+        id: &str,
+        transcript: Option<&Transcript>,
+    ) -> crate::mission_control::SessionMissionProjection {
+        use crate::mission_control::{SessionMissionProjection, SessionWaitingKind};
+
+        let waiting_kind = self
+            .asks()
+            .iter()
+            .find(|ask| ask.thread.as_deref() == Some(id))
+            .map(|ask| {
+                if !ask.questions.is_empty() && ask.secret_prompt().is_none() {
+                    SessionWaitingKind::Question
+                } else {
+                    SessionWaitingKind::Approval
+                }
+            });
+        let (diff_summary, transcript_screenshots) = transcript
+            .map(|t| t.mission_diff_and_screenshots(self.last_result(id)))
+            .unwrap_or((None, false));
+        let antigravity_screenshots =
+            self.is_antigravity() && !self.antigravity_image_results(id).is_empty();
+        SessionMissionProjection {
+            waiting_kind,
+            diff_summary,
+            has_screenshots: transcript_screenshots || antigravity_screenshots,
+        }
     }
 
     pub(super) fn apply_host_annotation(&self, view: &mut SessionView) {

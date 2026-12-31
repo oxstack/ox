@@ -249,6 +249,69 @@ impl State {
             .map(|_| ())
     }
 
+    pub(crate) fn has_move_admission(&self, transfer: &str) -> io::Result<bool> {
+        Ok(self.move_admission(transfer)?.is_some())
+    }
+
+    pub(crate) fn clear_unpublished_move_admission(
+        &mut self,
+        device: &str,
+        binding: &Binding,
+    ) -> io::Result<()> {
+        if let Some(saved) = self.move_admission(&binding.transfer)?
+            && !saved.revoked
+            && saved.device == device
+            && saved.binding == *binding
+        {
+            match std::fs::remove_file(self.dir.join(admission_name(&binding.transfer)?)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_move_memory_sync(&self, device: &str, source: &str) -> io::Result<()> {
+        if self
+            .worker_grant(device)
+            .is_some_and(|grant| grant.may_sync_memory && grant.source == source)
+        {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                crate::move_manifest::MEMORY_SHARING_DISABLED_ERROR,
+            ))
+        }
+    }
+
+    /// Check whether the authenticated incoming link bound to `transfer` from `source`
+    /// currently holds `may_sync_memory`.
+    pub(crate) fn move_transfer_may_sync_memory(
+        &self,
+        transfer: &str,
+        source: &str,
+    ) -> io::Result<Option<bool>> {
+        if let Some(adm) = self.move_admission(transfer)? {
+            return Ok(Some(
+                !adm.revoked
+                    && self
+                        .worker_grant(&adm.device)
+                        .is_some_and(|g| g.may_sync_memory && g.source == source),
+            ));
+        }
+        if let Some(res) = self.move_reservation(transfer)? {
+            return Ok(Some(
+                !res.revoked
+                    && self
+                        .worker_grant(&res.device)
+                        .is_some_and(|g| g.may_sync_memory && g.source == source),
+            ));
+        }
+        Ok(None)
+    }
+
     pub(super) fn expected_move_plan(
         &self,
         device: &str,
@@ -522,5 +585,31 @@ pub(super) mod tests {
         assert!(state.issue_move_admission(&replacement, &binding).is_err());
         assert!(state.check_move_admission(&replacement, &next).is_err());
         assert!(state.issue_move_admission(&replacement, &next).is_err());
+    }
+
+    #[test]
+    fn local_peer_memory_policy_respects_bidirectional_grant_revocation_and_one_way_links() {
+        let (dir, mut state, _) = fixture();
+        // One-way outgoing link (no incoming grant for `SOURCE` yet): local policy allows,
+        // deferring to the destination host's live grant.
+        assert!(crate::local_peer_memory_policy_allows(dir.path(), SOURCE).unwrap());
+
+        // Bidirectional link (`SOURCE` has an incoming grant here): starts with `may_sync_memory = true`.
+        let (device, _) = pair(&mut state, SOURCE);
+        assert!(crate::local_peer_memory_policy_allows(dir.path(), SOURCE).unwrap());
+
+        // Local operator disables `may_sync_memory` for `SOURCE`: local policy blocks outgoing memory!
+        let before = state.worker_grant(&device).unwrap().clone();
+        state
+            .edit_worker(
+                &device,
+                &before,
+                before.may_launch,
+                before.ceiling,
+                Some(false),
+                Some(true),
+            )
+            .unwrap();
+        assert!(!crate::local_peer_memory_policy_allows(dir.path(), SOURCE).unwrap());
     }
 }

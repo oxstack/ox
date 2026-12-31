@@ -205,7 +205,14 @@ pub fn format_tier1_brief(
 
     let mut pinned: Vec<&MemoryEntry> = entries
         .iter()
-        .filter(|e| !e.deleted && e.pin && e.sensitivity <= max_sensitivity)
+        .filter(|e| {
+            !e.deleted
+                && e.pin
+                && e.sensitivity <= max_sensitivity
+                && e.stale_reason
+                    .as_deref()
+                    .is_none_or(|r| r.trim().is_empty())
+        })
         .filter(|e| match &e.scope {
             Scope::Global => true,
             Scope::Project(p) => project.is_some_and(|cur| cur == p),
@@ -298,6 +305,15 @@ fn prior_score(entry: &MemoryEntry, query: &RecallQuery, routing_intent: bool) -
     if routing_intent && entry.kind == Kind::RoutingPolicy {
         score += 0.50;
     }
+    if entry
+        .stale_reason
+        .as_deref()
+        .is_some_and(|r| !r.trim().is_empty())
+    {
+        score -= 0.35;
+    } else if entry.verified_at.is_some() {
+        score += 0.10;
+    }
     score
 }
 
@@ -344,6 +360,7 @@ mod tests {
             source_host: "yoga".to_string(),
             seq: 0,
             deleted: false,
+            ..Default::default()
         }
     }
 

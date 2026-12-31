@@ -1161,6 +1161,15 @@ impl HostLink {
         let quota_resume = caps
             .iter()
             .any(|c| c == ox_desk_core::host_protocol::QUOTA_RESUME_CAPABILITY);
+        let execution_planner = caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::EXECUTION_PLANNER_CAPABILITY);
+        let memory_freshness = caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::MEMORY_FRESHNESS_CAPABILITY);
+        let portable_task = caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::PORTABLE_TASK_CAPABILITY);
         let after = resume
             .filter(|(at, _)| {
                 *at == scope && version >= ox_desk_core::host_protocol::SUBSCRIBE_RESUME_VERSION
@@ -1186,6 +1195,9 @@ impl HostLink {
             project_actions,
             transcript_search,
             quota_resume,
+            execution_planner,
+            memory_freshness,
+            portable_task,
             after,
             terminal,
         }

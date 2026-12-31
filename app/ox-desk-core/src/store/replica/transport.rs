@@ -28,6 +28,9 @@ pub struct ReplicaTransport {
     pub project_actions: bool,
     pub transcript_search: bool,
     pub quota_resume: bool,
+    pub execution_planner: bool,
+    pub memory_freshness: bool,
+    pub portable_task: bool,
     /// The caller subscribed with this cursor (`Store::resume_point`), to a host that
     /// negotiated `SUBSCRIBE_RESUME_VERSION`. `Store::recover_from` continues the closed replica.
     pub after: Option<Cursor>,
@@ -173,6 +176,11 @@ impl ReplicaTransport {
             self.transcript_search,
             self.quota_resume,
         );
+        store.set_wave4_capabilities(
+            self.execution_planner,
+            self.memory_freshness,
+            self.portable_task,
+        );
         store.set_resume(after, Box::new(resubscribe));
         Ok(store)
     }
@@ -212,6 +220,9 @@ mod tests {
             project_actions: true,
             transcript_search: true,
             quota_resume: true,
+            execution_planner: true,
+            memory_freshness: true,
+            portable_task: true,
             after: None,
             terminal: false,
         }

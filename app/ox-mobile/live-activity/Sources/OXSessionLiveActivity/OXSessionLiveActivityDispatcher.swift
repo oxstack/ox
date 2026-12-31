@@ -17,7 +17,15 @@ import OXSessionActivity
 public enum OXSessionLiveActivityRequest: Equatable, Sendable {
     case start(startedAt: Date?)
     case update(phase: OXSessionActivityPhase, startedAt: Date?)
+    case updateFleet(
+        phase: OXSessionActivityPhase,
+        startedAt: Date?,
+        workingCount: Int,
+        needsYouCount: Int,
+        readyCount: Int
+    )
     case remoteShow(generation: UInt64, phase: OXSessionActivityPhase, startedAt: Date?)
+    case remoteShowFleet(generation: UInt64, snapshot: OXSessionActivitySnapshot)
     case end
 }
 

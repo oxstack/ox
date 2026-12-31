@@ -74,6 +74,9 @@ impl Phone {
             project_actions: true,
             transcript_search: true,
             quota_resume: true,
+            execution_planner: true,
+            memory_freshness: true,
+            portable_task: true,
             after,
             terminal: false,
         }

@@ -86,7 +86,40 @@ class ActivityContractTests(unittest.TestCase):
             match = re.match(r"\s*public var (\w+):\s*([^\n{]+)$", line)
             if match:
                 stored.add(match.group(1))
-        self.assertEqual(stored, {"phase", "startedAt"})
+        self.assertEqual(
+            stored,
+            {
+                "phase",
+                "startedAt",
+                "working_count",
+                "needs_you_count",
+                "ready_count",
+                "headline",
+            },
+        )
+        for field_name in stored:
+            lowered = field_name.lower()
+            for fragment in BANNED_FRAGMENTS:
+                self.assertNotIn(fragment, lowered, f"{field_name} leaks {fragment}")
+
+    def test_fleet_summary_fields_are_optional_additive_and_rendered_on_lock_screen(self):
+        model = read("Sources/OXSessionActivity/OXSessionActivityModel.swift")
+        widget = read("Sources/OXLiveActivityWidget/OXLiveActivityWidget.swift")
+        header = read("Support/OXLiveActivityBridge.h")
+        for optional_default in (
+            "working_count: Int? = nil",
+            "needs_you_count: Int? = nil",
+            "ready_count: Int? = nil",
+            "headline: String? = nil",
+        ):
+            self.assertIn(optional_default, model)
+        self.assertIn("public var fleetSummaryHeadline: String?", model)
+        self.assertIn("working", model)
+        self.assertIn("needs you", model)
+        self.assertIn("ready", model)
+        self.assertIn("snapshot.fleetSummaryHeadline ?? snapshot.phase.headline", widget)
+        self.assertIn("void ox_live_activity_update_fleet(", header)
+        self.assertIn("void ox_live_activity_remote_show_fleet(", header)
 
     def test_attributes_store_only_an_immutable_elapsed_anchor(self):
         source = read("Sources/OXSessionActivity/OXSessionActivityAttributes.swift")
@@ -235,10 +268,11 @@ class ShimOrderingContractTests(unittest.TestCase):
     def test_show_and_end_entry_points_only_submit_to_the_dispatcher(self):
         source = read(self.SHIM)
         self.assertNotIn("Task {", source)
-        self.assertEqual(source.count("oxLiveActivityDispatcher.submit("), 4)
+        self.assertEqual(source.count("oxLiveActivityDispatcher.submit("), 5)
         for request in (
             ".start(startedAt:",
             ".update(phase:",
+            ".updateFleet(",
             ".remoteShow(",
             ".end)",
         ):

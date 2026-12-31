@@ -1148,6 +1148,9 @@ impl Store {
             crate::host_protocol::EVIDENCE_BOARD_CAPABILITY.into(),
             crate::host_protocol::SIDE_CHAT_CAPABILITY.into(),
             crate::host_protocol::REVIEW_GUIDE_CAPABILITY.into(),
+            crate::host_protocol::EXECUTION_PLANNER_CAPABILITY.into(),
+            crate::host_protocol::MEMORY_FRESHNESS_CAPABILITY.into(),
+            crate::host_protocol::PORTABLE_TASK_CAPABILITY.into(),
         ]);
         session.capabilities.push("open".into());
         session
@@ -1189,6 +1192,8 @@ impl Store {
         session.detail["route"] = json!(self.profile.route);
         session.detail["options"] = json!(self.options(Some(id)));
         session.detail["sending"] = json!(self.opencode_sending(Some(id)));
+        self.session_mission_projection(id, self.transcript(id))
+            .stamp_into_detail(&mut session.detail);
         self.apply_host_annotation(&mut session);
         session
     }

@@ -56,6 +56,9 @@ fn answers(frame: &Server) -> Option<&str> {
         | Server::WorkspaceFile { id, .. }
         | Server::ReviewResult { id, .. }
         | Server::GitDiff { id, .. }
+        | Server::ExecutionPlan { id, .. }
+        | Server::PortableTaskPreflight { id, .. }
+        | Server::MemoryLifecycle { id, .. }
         | Server::Processes { id, .. }
         | Server::WorkerReply { id, .. }
         | Server::FleetSummary { id, .. } => Some(id),

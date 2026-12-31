@@ -1962,6 +1962,18 @@ fn subscribe_link_after_classified(
             .caps
             .iter()
             .any(|cap| cap == ox_desk_core::host_protocol::QUOTA_RESUME_CAPABILITY),
+        execution_planner: link
+            .caps
+            .iter()
+            .any(|cap| cap == ox_desk_core::host_protocol::EXECUTION_PLANNER_CAPABILITY),
+        memory_freshness: link
+            .caps
+            .iter()
+            .any(|cap| cap == ox_desk_core::host_protocol::MEMORY_FRESHNESS_CAPABILITY),
+        portable_task: link
+            .caps
+            .iter()
+            .any(|cap| cap == ox_desk_core::host_protocol::PORTABLE_TASK_CAPABILITY),
         after,
         terminal: false,
     }

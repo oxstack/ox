@@ -129,6 +129,9 @@ pub(crate) fn encode_for(
         | Server::Handoff { scope, .. }
         | Server::ReviewResult { scope, .. }
         | Server::GitDiff { scope, .. }
+        | Server::ExecutionPlan { scope, .. }
+        | Server::PortableTaskPreflight { scope, .. }
+        | Server::MemoryLifecycle { scope, .. }
             if !supports_route(version, &scope.route) =>
         {
             return Ok(None);

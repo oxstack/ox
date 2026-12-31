@@ -127,7 +127,18 @@ fn same_synced_entry(a: &MemoryEntry, b: &MemoryEntry) -> bool {
         && a.kind == b.kind
         && a.sensitivity == b.sensitivity
         && a.created_at_ms == b.created_at_ms
-        && (a.deleted || (a.text == b.text && a.tags == b.tags && a.pin == b.pin))
+        && (a.deleted
+            || (a.text == b.text
+                && a.tags == b.tags
+                && a.pin == b.pin
+                && a.source_run == b.source_run
+                && a.verified_at == b.verified_at
+                && a.verified_host == b.verified_host
+                && a.applies_to_capability == b.applies_to_capability
+                && a.stale_reason == b.stale_reason
+                && a.stale_since == b.stale_since
+                && a.cleared_provenance == b.cleared_provenance
+                && a.extra == b.extra))
 }
 
 fn apply_sync_bounded(
@@ -544,5 +555,235 @@ mod tests {
             "expected multibyte entries to split into multiple pages"
         );
         assert_eq!(drained.len(), 5);
+    }
+
+    #[test]
+    fn apply_sync_replicates_provenance_fields_and_accepts_legacy_peer_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = dir.path().join("a.json");
+        let path_b = dir.path().join("b.json");
+        let store_a = MemoryStore::open(&path_a);
+        let store_b = MemoryStore::open(&path_b);
+
+        let entry_a = store_a
+            .upsert_with_provenance(
+                NewMemory {
+                    id: None,
+                    scope: Scope::Project("github.com/oxstack/ox".into()),
+                    kind: Kind::Fact,
+                    sensitivity: Sensitivity::Private,
+                    text: "Simulator checks use xcrun simctl.".into(),
+                    tags: vec!["ios".into()],
+                    pin: true,
+                    source_host: "mac-a".into(),
+                },
+                ox_memory::MemoryProvenance {
+                    source_run: Some("turn-9".into()),
+                    verified_at: Some(1_700_000_123),
+                    verified_host: Some("mac-a".into()),
+                    applies_to_capability: Some("ios-simulator".into()),
+                },
+            )
+            .unwrap()
+            .entry()
+            .clone();
+
+        // Simulate an older peer JSON payload without provenance fields.
+        let legacy_peer_entry: MemoryEntry = serde_json::from_value(serde_json::json!({
+            "id": "legacy000001",
+            "scope": {"type": "global"},
+            "kind": "preference",
+            "sensitivity": "public",
+            "text": "Legacy peer preference without provenance fields.",
+            "pin": false,
+            "created_at_ms": 500,
+            "updated_at_ms": 600,
+            "source_host": "older-host",
+            "seq": 1
+        }))
+        .unwrap();
+        store_b.merge_remote(&[legacy_peer_entry]).unwrap();
+
+        let (delta_a, _) = store_a.export_peer_since(0).unwrap();
+        let resp = apply_sync(
+            &path_b,
+            &SyncRequest {
+                source: "mac-a".into(),
+                target: "host-b".into(),
+                request_id: "ddcba183-5073-4e9a-9825-e8730784ce61".into(),
+                since_seq: 0,
+                entries: delta_a,
+            },
+        )
+        .unwrap();
+        assert_eq!(resp.stats.inserted, 1);
+        assert_eq!(resp.entries.len(), 1);
+        assert_eq!(resp.entries[0].id, "legacy000001");
+
+        let synced_on_b = store_b
+            .list(None, None, Sensitivity::LocalOnly)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == entry_a.id)
+            .unwrap();
+        assert_eq!(synced_on_b.source_run.as_deref(), Some("turn-9"));
+        assert_eq!(synced_on_b.verified_at, Some(1_700_000_123));
+        assert_eq!(synced_on_b.verified_host.as_deref(), Some("mac-a"));
+        assert_eq!(
+            synced_on_b.applies_to_capability.as_deref(),
+            Some("ios-simulator")
+        );
+    }
+
+    #[test]
+    fn new_to_old_to_new_same_id_edit_round_trip_preserves_provenance_and_unknown_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_new_a = dir.path().join("new-a.json");
+        let path_new_c = dir.path().join("new-c.json");
+        let store_new_a = MemoryStore::open(&path_new_a);
+        let store_new_c = MemoryStore::open(&path_new_c);
+
+        // 1. New host A saves an entry with full provenance, staleness, and an unknown future field.
+        let created = store_new_a
+            .upsert_with_provenance(
+                NewMemory {
+                    id: None,
+                    scope: Scope::Project("github.com/oxstack/ox".into()),
+                    kind: Kind::Fact,
+                    sensitivity: Sensitivity::Private,
+                    text: "Run UI checks via Sway headless fixture.".into(),
+                    tags: vec!["ui".into(), "linux".into()],
+                    pin: true,
+                    source_host: "host-a".into(),
+                },
+                ox_memory::MemoryProvenance {
+                    source_run: Some("run-wave4-01".into()),
+                    verified_at: Some(1_760_000_000),
+                    verified_host: Some("host-a".into()),
+                    applies_to_capability: Some("docker".into()),
+                },
+            )
+            .unwrap()
+            .entry()
+            .clone();
+        store_new_a
+            .mark_stale(
+                &created.id,
+                "Command exited 1 on staging",
+                1_760_000_500,
+                "host-a",
+            )
+            .unwrap();
+
+        // Inject an unknown future JSON field on disk on New host A.
+        let mut raw_a: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path_new_a).unwrap()).unwrap();
+        raw_a["entries"][0]["future_schema_v9"] =
+            serde_json::json!({"confidence": 0.98, "artifact": "trace-7"});
+        std::fs::write(&path_new_a, serde_json::to_vec_pretty(&raw_a).unwrap()).unwrap();
+
+        // Export from New host A -> simulate Old host B (which strips unknown & provenance fields,
+        // edits `text` & `tags` with a newer timestamp, and syncs back to New host A).
+        let (outbound_from_a, _) = store_new_a.export_peer_since(0).unwrap();
+        assert_eq!(outbound_from_a.len(), 1);
+        assert_eq!(
+            outbound_from_a[0].extra.get("future_schema_v9"),
+            Some(&serde_json::json!({"confidence": 0.98, "artifact": "trace-7"}))
+        );
+
+        let old_peer_edited: MemoryEntry = serde_json::from_value(serde_json::json!({
+            "id": created.id,
+            "scope": {"type": "project", "value": "github.com/oxstack/ox"},
+            "kind": "fact",
+            "sensitivity": "private",
+            "text": "Run UI checks via headless Sway with WAYLAND_DISPLAY=wayland-1.",
+            "tags": ["ui", "linux", "wayland"],
+            "pin": true,
+            "created_at_ms": outbound_from_a[0].created_at_ms,
+            "updated_at_ms": outbound_from_a[0].updated_at_ms + 5_000,
+            "source_host": "legacy-host-b",
+            "seq": 2
+        }))
+        .unwrap();
+
+        // 2. Old host B syncs its edited revision back into New host A.
+        let sync_back = apply_sync(
+            &path_new_a,
+            &SyncRequest {
+                source: "legacy-host-b".into(),
+                target: "host-a".into(),
+                request_id: "ddcba183-5073-4e9a-9825-e8730784ce99".into(),
+                since_seq: 0,
+                entries: vec![old_peer_edited],
+            },
+        )
+        .unwrap();
+        assert_eq!(sync_back.stats.updated, 1);
+
+        let merged_on_a = store_new_a
+            .list(None, None, Sensitivity::LocalOnly)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == created.id)
+            .unwrap();
+        assert_eq!(
+            merged_on_a.text,
+            "Run UI checks via headless Sway with WAYLAND_DISPLAY=wayland-1."
+        );
+        assert_eq!(merged_on_a.tags, vec!["ui", "linux", "wayland"]);
+        assert_eq!(merged_on_a.source_run.as_deref(), Some("run-wave4-01"));
+        assert_eq!(merged_on_a.verified_at, Some(1_760_000_000));
+        assert_eq!(merged_on_a.verified_host.as_deref(), Some("host-a"));
+        assert_eq!(merged_on_a.applies_to_capability.as_deref(), Some("docker"));
+        assert_eq!(
+            merged_on_a.stale_reason.as_deref(),
+            Some("Command exited 1 on staging")
+        );
+        assert_eq!(merged_on_a.stale_since, Some(1_760_000_500));
+        assert_eq!(
+            merged_on_a.extra.get("future_schema_v9"),
+            Some(&serde_json::json!({"confidence": 0.98, "artifact": "trace-7"}))
+        );
+
+        // 3. Sync onward to New host C, and verify explicit staleness clearing via `keep_fresh`
+        //    propagates cleanly back to New host A via `cleared_provenance`!
+        let (delta_to_c, _) = store_new_a.export_peer_since(0).unwrap();
+        apply_sync(
+            &path_new_c,
+            &SyncRequest {
+                source: "host-a".into(),
+                target: "host-c".into(),
+                request_id: "ddcba183-5073-4e9a-9825-e8730784ce9a".into(),
+                since_seq: 0,
+                entries: delta_to_c,
+            },
+        )
+        .unwrap();
+        store_new_c.keep_fresh(&created.id, "host-c").unwrap();
+        let (cleared_from_c, _) = store_new_c.export_peer_since(0).unwrap();
+        apply_sync(
+            &path_new_a,
+            &SyncRequest {
+                source: "host-c".into(),
+                target: "host-a".into(),
+                request_id: "ddcba183-5073-4e9a-9825-e8730784ce9b".into(),
+                since_seq: 0,
+                entries: cleared_from_c,
+            },
+        )
+        .unwrap();
+        let final_on_a = store_new_a
+            .list(None, None, Sensitivity::LocalOnly)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == created.id)
+            .unwrap();
+        assert_eq!(final_on_a.stale_reason, None);
+        assert_eq!(final_on_a.stale_since, None);
+        assert_eq!(final_on_a.source_run.as_deref(), Some("run-wave4-01"));
+        assert_eq!(
+            final_on_a.extra.get("future_schema_v9"),
+            Some(&serde_json::json!({"confidence": 0.98, "artifact": "trace-7"}))
+        );
     }
 }

@@ -8,11 +8,11 @@ mod search;
 mod store;
 
 pub use search::{DEFAULT_BRIEF_CHARS, RecallHit, RecallQuery, format_tier1_brief, rank_memories};
-pub use store::{EditOutcome, MemoryStore, MergeStats, UpsertOutcome};
+pub use store::{EditOutcome, MemoryStore, MergeStats, ReverifyOutcome, UpsertOutcome};
 
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::hash_map::RandomState,
+    collections::{BTreeMap, BTreeSet, hash_map::RandomState},
     fmt,
     hash::BuildHasher,
     path::{Path, PathBuf},
@@ -38,6 +38,10 @@ pub const MAX_TEXT_CHARS: usize = 500;
 pub const MAX_TAGS: usize = 12;
 /// Maximum characters allowed per tag.
 pub const MAX_TAG_CHARS: usize = 32;
+/// Maximum characters allowed in a provenance string (`source_run`, `verified_host`, `stale_reason`).
+pub const MAX_PROVENANCE_CHARS: usize = 160;
+/// Maximum characters allowed in `applies_to_capability`.
+pub const MAX_CAPABILITY_CHARS: usize = 64;
 
 /// Memory visibility and sync boundary.
 ///
@@ -238,7 +242,7 @@ impl From<&Scope> for ScopeKind {
 }
 
 /// A single atomic memory record.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MemoryEntry {
     pub id: String,
     pub scope: Scope,
@@ -258,6 +262,34 @@ pub struct MemoryEntry {
     pub seq: u64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub deleted: bool,
+    /// Optional run/session/turn identifier that produced or verified this memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_run: Option<String>,
+    /// Unix timestamp (seconds) when this fact/policy was last verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<i64>,
+    /// Host ID or name where this memory was last verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_host: Option<String>,
+    /// Optional host capability required for this memory to remain valid
+    /// (e.g. `"ios-simulator"`, `"docker"`, `"codex"`, `"gpu"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applies_to_capability: Option<String>,
+    /// Why this memory is currently flagged stale, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_reason: Option<String>,
+    /// Unix timestamp (seconds) when this memory became stale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_since: Option<i64>,
+    /// Explicit field-clear tombstones for provenance/freshness metadata
+    /// (`"source_run"`, `"verified"`, `"applies_to_capability"`, `"stale"`) so peers can
+    /// distinguish an explicit clear by a provenance-aware release from field omission by
+    /// an older release.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub cleared_provenance: BTreeSet<String>,
+    /// Unknown persisted fields from newer OX releases, preserved across rewrites and sync.
+    #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl MemoryEntry {
@@ -269,6 +301,356 @@ impl MemoryEntry {
             && self.sensitivity == Sensitivity::Private
             && self.source_host == host
     }
+
+    /// Whether this entry currently carries or evaluates to a stale state.
+    pub fn is_stale(&self, ctx: Option<&FreshnessContext>) -> bool {
+        match ctx {
+            Some(ctx) => evaluate_freshness(self, ctx).is_some(),
+            None => self
+                .stale_reason
+                .as_deref()
+                .is_some_and(|r| !r.trim().is_empty()),
+        }
+    }
+
+    /// Return a read-projected copy with live capability / age staleness populated.
+    pub fn with_evaluated_freshness(&self, ctx: &FreshnessContext) -> Self {
+        let mut copy = self.clone();
+        if let Some(reason) = evaluate_freshness(self, ctx)
+            && copy
+                .stale_reason
+                .as_deref()
+                .is_none_or(|r| r.trim().is_empty())
+        {
+            copy.stale_reason = Some(reason);
+            copy.stale_since = Some(copy.stale_since.unwrap_or(ctx.now_secs));
+        }
+        copy
+    }
+
+    /// Explicitly clear named provenance/freshness fields and record field-level tombstones
+    /// so peers know the clear was intentional rather than omitted by an older OX release.
+    pub fn clear_provenance_fields(&mut self, fields: &[&str]) {
+        for &field in fields {
+            match field {
+                "source_run" => {
+                    self.source_run = None;
+                    self.cleared_provenance.insert("source_run".into());
+                }
+                "verified" | "verified_at" | "verified_host" => {
+                    self.verified_at = None;
+                    self.verified_host = None;
+                    self.cleared_provenance.insert("verified".into());
+                }
+                "applies_to_capability" => {
+                    self.applies_to_capability = None;
+                    self.cleared_provenance
+                        .insert("applies_to_capability".into());
+                }
+                "stale" | "stale_reason" | "stale_since" => {
+                    self.stale_reason = None;
+                    self.stale_since = None;
+                    self.cleared_provenance.insert("stale".into());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Clear all payload and provenance fields when tombstoning an entry.
+    pub(crate) fn scrub_for_tombstone(&mut self) {
+        self.deleted = true;
+        self.pin = false;
+        self.text.clear();
+        self.tags.clear();
+        self.source_run = None;
+        self.verified_at = None;
+        self.verified_host = None;
+        self.applies_to_capability = None;
+        self.stale_reason = None;
+        self.stale_since = None;
+        self.cleared_provenance.clear();
+        self.extra.clear();
+    }
+}
+
+/// Optional evidence and capability metadata attached when saving or updating a memory.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MemoryProvenance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applies_to_capability: Option<String>,
+}
+
+impl MemoryProvenance {
+    pub fn normalized(self) -> Self {
+        Self {
+            source_run: self
+                .source_run
+                .as_deref()
+                .and_then(|s| normalize_provenance_field(s, MAX_PROVENANCE_CHARS)),
+            verified_at: self.verified_at.filter(|ts| *ts > 0),
+            verified_host: self
+                .verified_host
+                .as_deref()
+                .and_then(|s| normalize_provenance_field(s, MAX_PROVENANCE_CHARS)),
+            applies_to_capability: self
+                .applies_to_capability
+                .as_deref()
+                .and_then(normalize_capability),
+        }
+    }
+}
+
+/// Inputs for evaluating whether a memory entry has become stale.
+#[derive(Clone, Debug, Default)]
+pub struct FreshnessContext {
+    /// Active host identifier or display name.
+    pub current_host: String,
+    /// Normalized lowercase capability tags available on `current_host`.
+    pub current_capabilities: BTreeSet<String>,
+    /// Known capabilities for other linked hosts, keyed by lowercase host ID or name.
+    pub known_host_capabilities: BTreeMap<String, BTreeSet<String>>,
+    /// Optional user-configured max age in days (`0` = age expiry disabled by default).
+    pub max_age_days: u64,
+    /// Current wall-clock timestamp in Unix seconds.
+    pub now_secs: i64,
+}
+
+impl FreshnessContext {
+    /// Build a freshness context for `current_host` using local capability detection
+    /// and `OX_MEMORY_STALE_DAYS` (default `0` = disabled).
+    pub fn for_local_host(
+        current_host: impl Into<String>,
+        extra_capabilities: impl IntoIterator<Item = String>,
+    ) -> Self {
+        Self {
+            current_host: current_host.into(),
+            current_capabilities: detect_local_capabilities(extra_capabilities),
+            known_host_capabilities: BTreeMap::new(),
+            max_age_days: configured_stale_days(),
+            now_secs: now_secs(),
+        }
+    }
+}
+
+/// Pure freshness evaluation for a memory entry.
+///
+/// Flags an entry stale when:
+/// 1. It already carries an explicit `stale_reason` (e.g. a verified command/fact failed), OR
+/// 2. Its `applies_to_capability` is missing on the applicable host, OR
+/// 3. Optional `max_age_days` (`OX_MEMORY_STALE_DAYS`, default `0`) is exceeded.
+pub fn evaluate_freshness(entry: &MemoryEntry, ctx: &FreshnessContext) -> Option<String> {
+    if entry.deleted {
+        return None;
+    }
+    if let Some(reason) = entry
+        .stale_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        return Some(reason.to_owned());
+    }
+    if let Some(cap) = entry
+        .applies_to_capability
+        .as_deref()
+        .and_then(normalize_capability)
+    {
+        let host_target = match &entry.scope {
+            Scope::Host(h) if !h.trim().is_empty() => Some(h.trim()),
+            _ => entry
+                .verified_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty()),
+        };
+        let current_trimmed = ctx.current_host.trim();
+        let check_set: Option<(&str, &BTreeSet<String>)> = match host_target {
+            Some(target)
+                if !current_trimmed.is_empty() && target.eq_ignore_ascii_case(current_trimmed) =>
+            {
+                (!ctx.current_capabilities.is_empty())
+                    .then_some((current_trimmed, &ctx.current_capabilities))
+            }
+            Some(target) => {
+                if let Some(peer_caps) = ctx
+                    .known_host_capabilities
+                    .get(&target.to_ascii_lowercase())
+                {
+                    Some((target, peer_caps))
+                } else if !matches!(entry.scope, Scope::Host(_))
+                    && !ctx.current_capabilities.is_empty()
+                {
+                    let label = if current_trimmed.is_empty() {
+                        "this host"
+                    } else {
+                        current_trimmed
+                    };
+                    Some((label, &ctx.current_capabilities))
+                } else {
+                    None
+                }
+            }
+            None if !ctx.current_capabilities.is_empty() => {
+                let label = if current_trimmed.is_empty() {
+                    "this host"
+                } else {
+                    current_trimmed
+                };
+                Some((label, &ctx.current_capabilities))
+            }
+            None => None,
+        };
+        if let Some((host_label, caps)) = check_set
+            && !capability_satisfied(&cap, caps)
+        {
+            return Some(format!(
+                "Capability '{cap}' is no longer available on {host_label}."
+            ));
+        }
+    }
+    if ctx.max_age_days > 0 && ctx.now_secs > 0 {
+        let basis_secs = entry
+            .verified_at
+            .filter(|ts| *ts > 0)
+            .unwrap_or((entry.updated_at_ms / 1000) as i64);
+        let age_secs = ctx.now_secs.saturating_sub(basis_secs);
+        let max_secs = (ctx.max_age_days as i64).saturating_mul(86_400);
+        if max_secs > 0 && age_secs > max_secs {
+            return Some(format!("Not reverified in over {} days.", ctx.max_age_days));
+        }
+    }
+    None
+}
+
+fn capability_satisfied(cap: &str, caps: &BTreeSet<String>) -> bool {
+    if caps.contains(cap) {
+        return true;
+    }
+    match cap {
+        "antigravity" | "agy" => caps.contains("antigravity") || caps.contains("agy"),
+        "ios-simulator" | "simulator" | "simctl" => {
+            caps.contains("ios-simulator") || caps.contains("simctl")
+        }
+        "android" | "android-sdk" | "adb" => {
+            caps.contains("android-sdk") || caps.contains("adb") || caps.contains("android")
+        }
+        _ => false,
+    }
+}
+
+/// Optional user-configured memory staleness window in days (`OX_MEMORY_STALE_DAYS`).
+/// Defaults to `0` (disabled) per `AGENTS.md`.
+pub fn configured_stale_days() -> u64 {
+    std::env::var("OX_MEMORY_STALE_DAYS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Lightweight, non-blocking local capability inventory (OS, arch, GPU device presence,
+/// and developer tools on `PATH` without spawning subprocesses).
+pub fn detect_local_capabilities(extra: impl IntoIterator<Item = String>) -> BTreeSet<String> {
+    let mut caps = BTreeSet::new();
+    caps.insert(std::env::consts::OS.to_ascii_lowercase());
+    caps.insert(std::env::consts::ARCH.to_ascii_lowercase());
+    if cfg!(target_os = "macos")
+        || Path::new("/dev/dri/renderD128").exists()
+        || Path::new("/dev/nvidia0").exists()
+    {
+        caps.insert("gpu".into());
+    }
+    if cfg!(target_os = "macos")
+        && Path::new("/usr/bin/xcrun").is_file()
+        && (Path::new("/Applications/Xcode.app").exists()
+            || Path::new("/Library/Developer/CommandLineTools").exists())
+    {
+        caps.insert("ios-simulator".into());
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        let probes = [
+            ("docker", "docker"),
+            ("podman", "podman"),
+            ("git", "git"),
+            ("gh", "gh"),
+            ("cargo", "cargo"),
+            ("rustc", "rustc"),
+            ("python3", "python3"),
+            ("node", "node"),
+            ("npm", "npm"),
+            ("codex", "codex"),
+            ("claude", "claude"),
+            ("agy", "antigravity"),
+            ("agy", "agy"),
+            ("opencode", "opencode"),
+            ("oxa", "oxa"),
+            ("adb", "android-sdk"),
+            ("sway", "sway"),
+        ];
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+        for (bin, cap) in probes {
+            if dirs.iter().any(|dir| is_executable_file(&dir.join(bin))) {
+                caps.insert(cap.into());
+            }
+        }
+    }
+    for item in extra {
+        if let Some(norm) = normalize_capability(&item) {
+            caps.insert(norm);
+        }
+    }
+    caps
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(path).is_ok_and(|m| m.is_file())
+    }
+}
+
+/// Normalize a capability name (e.g. `"iOS Simulator"` -> `"ios-simulator"`).
+pub fn normalize_capability(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in raw.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() || matches!(lower, '_' | '.' | ':' | '/') {
+            out.push(lower);
+            prev_sep = false;
+        } else if (ch == '-' || ch.is_whitespace()) && !out.is_empty() && !prev_sep {
+            out.push('-');
+            prev_sep = true;
+        }
+        if out.len() >= MAX_CAPABILITY_CHARS {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Normalize a bounded single-line provenance field (`source_run`, `verified_host`, `stale_reason`).
+pub fn normalize_provenance_field(raw: &str, max_chars: usize) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn is_false(value: &bool) -> bool {
@@ -328,6 +710,11 @@ pub fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Current wall-clock timestamp in seconds since UNIX epoch.
+pub fn now_secs() -> i64 {
+    (now_ms() / 1000) as i64
 }
 
 /// Generate a collision-resistant 12-character lowercase hex identifier using OS-seeded hashing.
@@ -657,5 +1044,91 @@ mod tests {
         assert_eq!(canonical_project_id(&main_repo), "github.com/oxstack/ox");
         assert_eq!(canonical_project_id(&linked_wt), "github.com/oxstack/ox");
         assert_eq!(canonical_project_id(&nested_dir), "github.com/oxstack/ox");
+    }
+
+    #[test]
+    fn freshness_evaluates_missing_capability_command_failure_and_optional_age() {
+        let entry = MemoryEntry {
+            id: "mem-sim".into(),
+            scope: Scope::Project("github.com/oxstack/ox".into()),
+            kind: Kind::Fact,
+            sensitivity: Sensitivity::Private,
+            text: "Run iOS simulator smoke tests via xcrun simctl.".into(),
+            verified_at: Some(1_700_000_000),
+            verified_host: Some("mac-studio".into()),
+            applies_to_capability: Some("ios-simulator".into()),
+            updated_at_ms: 1_700_000_000_000,
+            source_host: "mac-studio".into(),
+            ..Default::default()
+        };
+
+        let mut ctx = FreshnessContext {
+            current_host: "linux-box".into(),
+            current_capabilities: BTreeSet::from(["linux".into(), "docker".into()]),
+            known_host_capabilities: BTreeMap::from([(
+                "mac-studio".into(),
+                BTreeSet::from(["macos".into(), "ios-simulator".into()]),
+            )]),
+            max_age_days: 0,
+            now_secs: 1_800_000_000,
+        };
+        // Verified host still has ios-simulator and age expiry is disabled (0): fresh!
+        assert_eq!(evaluate_freshness(&entry, &ctx), None);
+
+        // Verified host loses ios-simulator: flagged stale!
+        ctx.known_host_capabilities
+            .insert("mac-studio".into(), BTreeSet::from(["macos".into()]));
+        let reason = evaluate_freshness(&entry, &ctx).unwrap();
+        assert!(reason.contains("ios-simulator"), "{reason}");
+
+        // Restore capability, enable age expiry (30 days): flagged stale due to age!
+        ctx.known_host_capabilities.insert(
+            "mac-studio".into(),
+            BTreeSet::from(["macos".into(), "ios-simulator".into()]),
+        );
+        ctx.max_age_days = 30;
+        let age_reason = evaluate_freshness(&entry, &ctx).unwrap();
+        assert!(age_reason.contains("30 days"), "{age_reason}");
+
+        // Explicit command-failure stale reason always surfaces even when capability is present.
+        ctx.max_age_days = 0;
+        let mut failed = entry;
+        failed.stale_reason = Some("Verification command `xcrun simctl list` exited 72.".into());
+        assert_eq!(
+            evaluate_freshness(&failed, &ctx).as_deref(),
+            Some("Verification command `xcrun simctl list` exited 72.")
+        );
+    }
+
+    #[test]
+    fn legacy_json_and_unknown_future_fields_round_trip_cleanly() {
+        let legacy = serde_json::json!({
+            "id": "001122334455",
+            "scope": {"type": "global"},
+            "kind": "fact",
+            "sensitivity": "private",
+            "text": "Legacy memory without provenance.",
+            "pin": true,
+            "created_at_ms": 10,
+            "updated_at_ms": 20,
+            "source_host": "host-a",
+            "seq": 3,
+            "future_release_badge": {"tier": 2}
+        });
+        let parsed: MemoryEntry = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.source_run, None);
+        assert_eq!(parsed.applies_to_capability, None);
+        assert_eq!(parsed.stale_reason, None);
+        assert_eq!(
+            parsed.extra.get("future_release_badge"),
+            Some(&serde_json::json!({"tier": 2}))
+        );
+        let reencoded = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(
+            reencoded["future_release_badge"],
+            serde_json::json!({"tier": 2})
+        );
+        assert!(reencoded.get("source_run").is_none());
+        assert!(reencoded.get("stale_reason").is_none());
     }
 }

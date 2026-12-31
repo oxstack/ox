@@ -94,6 +94,9 @@ CloseSideChat(String)=>Target::Host,
     ArmQuotaResume(String,Option<i64>)=>Target::Host,
     CancelQuotaResume(String)=>Target::Host,
     CompactThread(String)=>Target::Host,
+    BuildExecutionPlan(crate::planner::ExecutionPlanRequest)=>Target::Host,
+    PreflightPortableTask(Box<crate::portable_task::PortablePreflightRequest>)=>Target::Host,
+    ManageMemoryLifecycle(Option<String>,crate::portable_task::MemoryLifecycleAction)=>Target::Host,
     SearchThreads(String)=>Target::Runtime(Operation::SearchThreads),
     MoreThreads=>Target::Runtime(Operation::MoreThreads),
     ExecuteCommand(Option<String>)=>Target::Runtime(Operation::ExecuteCommand),
@@ -255,6 +258,13 @@ impl Store {
             | Action::CompactThread(_) => {
                 return Err(io::Error::other(
                     "Quota auto-resume and idle compaction require the OX session host.",
+                ));
+            }
+            Action::BuildExecutionPlan(_)
+            | Action::PreflightPortableTask(_)
+            | Action::ManageMemoryLifecycle(..) => {
+                return Err(io::Error::other(
+                    "Execution planner and portable tasks require the OX session host.",
                 ));
             }
             Action::MoveSession(_)

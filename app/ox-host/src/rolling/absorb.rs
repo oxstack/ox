@@ -143,6 +143,7 @@ pub(crate) fn merge(state: &Path, other: &Path) -> io::Result<()> {
     crate::engine::pr_watch::absorb_sidecar(state, other)?;
     crate::repo_config::absorb_sidecar(state, other)?;
     crate::engine::quota_resume::absorb_sidecar(state, other)?;
+    merge_memory_sidecar(state, other)?;
     if !other.join(crate::durable::LEDGER).exists() && !other.join(crate::durable::QUEUES).exists()
     {
         return Ok(());
@@ -246,6 +247,26 @@ fn copy_missing(from: &Path, to: &Path) -> io::Result<()> {
         }
     }
     fs::File::open(to)?.sync_all()
+}
+
+/// If a secondary generation directory wrote a separate `memory.json`, absorb
+/// every record (including `LocalOnly` entries, tombstones, provenance, and
+/// unknown fields) into the primary store, propagating any failure so the
+/// secondary directory is retained until durable absorption succeeds.
+fn merge_memory_sidecar(state: &Path, other: &Path) -> io::Result<()> {
+    let from = other.join("memory.json");
+    if !from.try_exists()? {
+        return Ok(());
+    }
+    let to = state.join("memory.json");
+    let other_store = ox_memory::MemoryStore::open(&from);
+    let primary_store = ox_memory::MemoryStore::open(&to);
+    primary_store
+        .absorb_generation_store(&other_store)
+        .map_err(|err| {
+            io::Error::other(format!("Failed to absorb generation memory store: {err}"))
+        })?;
+    fs::File::open(state)?.sync_all()
 }
 
 /// Session moves are keyed by operation. Unread fields stay as written.
@@ -636,5 +657,141 @@ mod tests {
         );
         assert!(!state.join("oxa/route/g3.json").exists());
         assert_eq!(sessions(state), vec![("/b".into(), vec!["g2".into()])]);
+    }
+
+    #[test]
+    fn memory_absorption_preserves_local_only_tombstones_provenance_unknown_fields_and_propagates_errors()
+     {
+        use ox_memory::{Kind, MemoryProvenance, MemoryStore, NewMemory, Scope, Sensitivity};
+
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let other = state.join(SECONDARY);
+        fs::create_dir_all(&other).unwrap();
+
+        let primary_store = MemoryStore::open(state.join("memory.json"));
+        let secondary_store = MemoryStore::open(other.join("memory.json"));
+
+        // 1. Primary holds an entry that Secondary later tombstones, plus a LocalOnly entry.
+        let doomed = primary_store
+            .upsert(NewMemory {
+                id: None,
+                scope: Scope::Global,
+                kind: Kind::Preference,
+                sensitivity: Sensitivity::Private,
+                text: "Obsolete preference to be forgotten on secondary.".into(),
+                tags: vec![],
+                pin: false,
+                source_host: "host-1".into(),
+            })
+            .unwrap()
+            .entry()
+            .clone();
+        let primary_local = primary_store
+            .upsert(NewMemory {
+                id: None,
+                scope: Scope::Host("host-1".into()),
+                kind: Kind::Fact,
+                sensitivity: Sensitivity::LocalOnly,
+                text: "Primary LocalOnly GPU calibration.".into(),
+                tags: vec!["gpu".into()],
+                pin: true,
+                source_host: "host-1".into(),
+            })
+            .unwrap()
+            .entry()
+            .clone();
+
+        // Seed Secondary from Primary, then on Secondary:
+        // - tombstone `doomed`,
+        // - add a NEW `LocalOnly` entry with provenance + unknown JSON field!
+        fs::copy(state.join("memory.json"), other.join("memory.json")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        secondary_store.forget(&doomed.id, "host-1").unwrap();
+        let sec_local = secondary_store
+            .upsert_with_provenance(
+                NewMemory {
+                    id: None,
+                    scope: Scope::Host("host-1".into()),
+                    kind: Kind::Fact,
+                    sensitivity: Sensitivity::LocalOnly,
+                    text: "Secondary LocalOnly NDK path.".into(),
+                    tags: vec!["android".into()],
+                    pin: true,
+                    source_host: "host-1".into(),
+                },
+                MemoryProvenance {
+                    source_run: Some("sec-turn-1".into()),
+                    verified_at: Some(1_770_000_000),
+                    verified_host: Some("host-1".into()),
+                    applies_to_capability: Some("linux".into()),
+                },
+            )
+            .unwrap()
+            .entry()
+            .clone();
+
+        let mut sec_raw: Value =
+            serde_json::from_slice(&fs::read(other.join("memory.json")).unwrap()).unwrap();
+        sec_raw["future_store_meta"] = json!("keep-me");
+        for entry_val in sec_raw["entries"].as_array_mut().unwrap() {
+            if entry_val["id"] == sec_local.id {
+                entry_val["future_entry_field"] = json!({"tier": "v2"});
+            }
+        }
+        fs::write(
+            other.join("memory.json"),
+            serde_json::to_vec_pretty(&sec_raw).unwrap(),
+        )
+        .unwrap();
+
+        // 2. Corrupt secondary memory.json MUST fail `merge(state, &other)` so `finish` is not run
+        //    and `other` is retained intact!
+        let saved_valid = fs::read(other.join("memory.json")).unwrap();
+        fs::write(other.join("memory.json"), b"{corrupt json").unwrap();
+        assert!(
+            merge(state, &other).is_err(),
+            "corrupt secondary memory.json must fail absorption rather than silently dropping data"
+        );
+        assert!(
+            other.join("memory.json").exists(),
+            "secondary directory must remain untouched when merge returns Err"
+        );
+
+        // 3. Restore valid secondary store, run `merge` + `finish`, and verify LocalOnly,
+        //    tombstone, provenance, and unknown fields all survived in Primary!
+        fs::write(other.join("memory.json"), &saved_valid).unwrap();
+        merge(state, &other).unwrap();
+        finish(state).unwrap();
+
+        let active = primary_store
+            .list(None, None, Sensitivity::LocalOnly)
+            .unwrap();
+        assert!(
+            active.iter().all(|e| e.id != doomed.id),
+            "secondary tombstone must retire primary entry"
+        );
+        assert!(
+            active.iter().any(|e| e.id == primary_local.id),
+            "primary LocalOnly entry must survive"
+        );
+        let absorbed_local = active
+            .iter()
+            .find(|e| e.id == sec_local.id)
+            .expect("secondary LocalOnly entry must survive generation absorption");
+        assert_eq!(absorbed_local.sensitivity, Sensitivity::LocalOnly);
+        assert_eq!(absorbed_local.source_run.as_deref(), Some("sec-turn-1"));
+        assert_eq!(absorbed_local.verified_at, Some(1_770_000_000));
+        assert_eq!(
+            absorbed_local.applies_to_capability.as_deref(),
+            Some("linux")
+        );
+        assert_eq!(
+            absorbed_local.extra.get("future_entry_field"),
+            Some(&json!({"tier": "v2"}))
+        );
+        let merged_raw: Value =
+            serde_json::from_slice(&fs::read(state.join("memory.json")).unwrap()).unwrap();
+        assert_eq!(merged_raw["future_store_meta"], json!("keep-me"));
     }
 }

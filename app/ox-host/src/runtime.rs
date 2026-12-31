@@ -30,6 +30,7 @@ const PREPARED_TTL: Duration = Duration::from_secs(5);
 pub(crate) struct Prepared {
     alias: Vec<String>,
     alias_efforts: std::collections::HashMap<String, ModelEfforts>,
+    pub(crate) provider_endpoints: ox_desk_core::planner::ProviderEndpointClassifier,
     provider: Option<String>,
     pub routes: Vec<Route>,
     pub yolo_grant_projects: Vec<PathBuf>,
@@ -48,6 +49,7 @@ impl Prepared {
 struct CachedSnapshot {
     models: Vec<String>,
     alias_efforts: HashMap<String, ModelEfforts>,
+    provider_endpoints: ox_desk_core::planner::ProviderEndpointClassifier,
     api_provider: Option<String>,
     chatgpt_account: bool,
     claude_account: bool,
@@ -378,9 +380,11 @@ impl RuntimeConfig {
             let fresh = ox::snapshot(&self.ox, &self.path).map_err(io::Error::other)?;
             let after = read_after();
             let alias_efforts = ox::model_efforts_from_snapshot(&fresh);
+            let provider_endpoints = ox::provider_endpoints_from_snapshot(&fresh);
             let snap = CachedSnapshot {
                 models: fresh.models,
                 alias_efforts,
+                provider_endpoints,
                 api_provider: fresh.api_provider,
                 chatgpt_account: fresh.chatgpt_account.is_some(),
                 claude_account: fresh.claude_account,
@@ -398,9 +402,11 @@ impl RuntimeConfig {
             let fresh = ox::snapshot(&self.ox, &self.path).map_err(io::Error::other)?;
             let after = read_after();
             let alias_efforts = ox::model_efforts_from_snapshot(&fresh);
+            let provider_endpoints = ox::provider_endpoints_from_snapshot(&fresh);
             let snap = CachedSnapshot {
                 models: fresh.models,
                 alias_efforts,
+                provider_endpoints,
                 api_provider: fresh.api_provider,
                 chatgpt_account: fresh.chatgpt_account.is_some(),
                 claude_account: fresh.claude_account,
@@ -467,6 +473,7 @@ impl RuntimeConfig {
         Ok(Prepared {
             alias: models,
             alias_efforts,
+            provider_endpoints: s.provider_endpoints,
             provider: s.api_provider,
             routes,
             yolo_grant_projects: s.yolo_grant_projects,

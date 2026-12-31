@@ -88,10 +88,22 @@ struct ActiveSecret {
 /// In-memory vault owning a generation-scoped `0700` host-private temp directory
 /// protected by an exclusive `flock` lockfile, tracking active `0600` secret files
 /// without persisting any secret metadata to disk.
+/// Exclusive `flock` guard that explicitly unlocks (`LOCK_UN`) on drop before closing
+/// the file descriptor, so a sibling test's child between `fork` and `exec` cannot
+/// keep the OS lock alive via an inherited descriptor (`AGENTS.md`).
+struct FlockGuard(File);
+
+impl Drop for FlockGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0.as_raw_fd()` is a valid open file descriptor owned by this guard.
+        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 pub(crate) struct SecretVault {
     base_dir: PathBuf,
     dir: PathBuf,
-    lock: Option<File>,
+    lock: Option<FlockGuard>,
     active: Vec<ActiveSecret>,
 }
 
@@ -131,7 +143,7 @@ fn try_flock_exclusive(file: &File) -> io::Result<bool> {
     }
 }
 
-fn open_lifecycle_lock(base_dir: &Path) -> io::Result<File> {
+fn open_lifecycle_lock(base_dir: &Path) -> io::Result<FlockGuard> {
     let lock_path = base_dir.join(LIFECYCLE_LOCK_NAME);
     let file = OpenOptions::new()
         .read(true)
@@ -149,7 +161,7 @@ fn open_lifecycle_lock(base_dir: &Path) -> io::Result<File> {
         ));
     }
     flock_exclusive_blocking(&file)?;
-    Ok(file)
+    Ok(FlockGuard(file))
 }
 
 fn cleanup_inactive_generation(gen_dir: &Path) {
@@ -166,7 +178,7 @@ fn cleanup_inactive_generation(gen_dir: &Path) {
         .open(&lock_path)
     {
         Ok(file) => match try_flock_exclusive(&file) {
-            Ok(true) => Some(file),
+            Ok(true) => Some(FlockGuard(file)),
             // Another live engine generation holds `.vault.lock`: never touch its files!
             Ok(false) | Err(_) => return,
         },
@@ -292,7 +304,7 @@ impl SecretVault {
         Ok(Self {
             base_dir,
             dir,
-            lock: Some(lock_file),
+            lock: Some(FlockGuard(lock_file)),
             active: Vec::new(),
         })
     }

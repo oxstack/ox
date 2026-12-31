@@ -27,11 +27,26 @@ private let oxLiveActivityDispatcher = OXSessionLiveActivityDispatcher<OXSession
         _ = await OXSessionLiveActivityBridge.shared.start(startedAt: startedAt)
     case let .update(phase, startedAt):
         _ = await OXSessionLiveActivityBridge.shared.update(phase: phase, startedAt: startedAt)
+    case let .updateFleet(phase, startedAt, workingCount, needsYouCount, readyCount):
+        _ = await OXSessionLiveActivityBridge.shared.update(
+            OXSessionActivitySnapshot(
+                phase: phase,
+                startedAt: startedAt,
+                working_count: workingCount,
+                needs_you_count: needsYouCount,
+                ready_count: readyCount
+            )
+        )
     case let .remoteShow(generation, phase, startedAt):
         _ = await OXSessionLiveActivityBridge.shared.remoteShow(
             generation: generation,
             phase: phase,
             startedAt: startedAt
+        )
+    case let .remoteShowFleet(generation, snapshot):
+        _ = await OXSessionLiveActivityBridge.shared.remoteShow(
+            generation: generation,
+            snapshot: snapshot
         )
     case .end:
         _ = await OXSessionLiveActivityBridge.shared.end()
@@ -68,13 +83,49 @@ public func ox_live_activity_remote_show(
     guard let phase = OXSessionActivityPhase(rawValue: String(cString: phaseName)) else {
         return
     }
-    oxLiveActivityDispatcher.submit(
+    oxSubmitRemoteShow(
         .remoteShow(
             generation: generation,
             phase: phase,
             startedAt: oxLiveActivityDate(fromEpoch: startedAtEpoch)
         )
     )
+}
+
+@_cdecl("ox_live_activity_remote_show_fleet")
+public func ox_live_activity_remote_show_fleet(
+    _ generation: UInt64,
+    _ phaseName: UnsafePointer<CChar>,
+    _ startedAtEpoch: Double,
+    _ workingCount: Int32,
+    _ needsYouCount: Int32,
+    _ readyCount: Int32,
+    _ headlinePtr: UnsafePointer<CChar>?
+) {
+    // Copy and decode C strings synchronously before returning to Rust.
+    guard let phase = OXSessionActivityPhase(rawValue: String(cString: phaseName)) else {
+        return
+    }
+    let headline = headlinePtr
+        .map { String(cString: $0).trimmingCharacters(in: .whitespacesAndNewlines) }
+        .flatMap { $0.isEmpty ? nil : $0 }
+    oxSubmitRemoteShow(
+        .remoteShowFleet(
+            generation: generation,
+            snapshot: OXSessionActivitySnapshot(
+                phase: phase,
+                startedAt: oxLiveActivityDate(fromEpoch: startedAtEpoch),
+                working_count: max(0, Int(workingCount)),
+                needs_you_count: max(0, Int(needsYouCount)),
+                ready_count: max(0, Int(readyCount)),
+                headline: headline
+            )
+        )
+    )
+}
+
+private func oxSubmitRemoteShow(_ request: OXSessionLiveActivityRequest) {
+    oxLiveActivityDispatcher.submit(request)
 }
 
 @_cdecl("ox_live_activity_copy_push_token")
@@ -95,6 +146,28 @@ public func ox_live_activity_copy_push_token(
 @_cdecl("ox_live_activity_end")
 public func ox_live_activity_end() {
     oxLiveActivityDispatcher.submit(.end)
+}
+
+@_cdecl("ox_live_activity_update_fleet")
+public func ox_live_activity_update_fleet(
+    _ phaseName: UnsafePointer<CChar>,
+    _ startedAtEpoch: Double,
+    _ workingCount: Int32,
+    _ needsYouCount: Int32,
+    _ readyCount: Int32
+) {
+    guard let phase = OXSessionActivityPhase(rawValue: String(cString: phaseName)) else {
+        return
+    }
+    oxLiveActivityDispatcher.submit(
+        .updateFleet(
+            phase: phase,
+            startedAt: oxLiveActivityDate(fromEpoch: startedAtEpoch),
+            workingCount: max(0, Int(workingCount)),
+            needsYouCount: max(0, Int(needsYouCount)),
+            readyCount: max(0, Int(readyCount))
+        )
+    )
 }
 
 private func oxLiveActivityDate(fromEpoch epoch: Double) -> Date? {

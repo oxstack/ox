@@ -35,9 +35,7 @@ pub(crate) fn version() -> &'static str {
 
 /// Actions that would start a turn, a worker or a handoff.
 pub(crate) fn starts_work(action: &Action) -> bool {
-    matches!(
-        action,
-        Action::Fleet(_,op) if op.starts_work())
+    matches!(action, Action::Fleet(_, op) if op.starts_work())
         || matches!(
             action,
             Action::GenerateReviewGuide(..)
@@ -58,6 +56,7 @@ pub(crate) fn starts_work(action: &Action) -> bool {
                 | Action::WatchPr(..)
                 | Action::InvestigatePr(_)
                 | Action::CompactThread(_)
+                | Action::ManageMemoryLifecycle(..)
         )
 }
 
@@ -146,6 +145,19 @@ mod tests {
         )));
         assert!(!starts_work(&Action::Stop("t".into())));
         assert!(!starts_work(&Action::SelectThread("t".into())));
+        assert!(!starts_work(&Action::BuildExecutionPlan(
+            ox_desk_core::planner::ExecutionPlanRequest::default()
+        )));
+        assert!(!starts_work(&Action::PreflightPortableTask(Box::new(
+            ox_desk_core::portable_task::PortablePreflightRequest {
+                thread: "t".into(),
+                ..Default::default()
+            }
+        ))));
+        assert!(starts_work(&Action::ManageMemoryLifecycle(
+            None,
+            ox_desk_core::portable_task::MemoryLifecycleAction::Keep { id: "mem-1".into() }
+        )));
         assert!(!starts_work(&Action::AnswerAsk(
             serde_json::from_value(serde_json::json!(1)).unwrap(),
             0

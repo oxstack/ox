@@ -1,7 +1,8 @@
 //! Source-side validation at the boundary of the connected destination host.
 use super::{Change, Engine, Message, Scope, Server, target_moves::TargetMoves};
+pub(crate) use crate::move_ledger::PortableNegotiation;
 use crate::{
-    move_bundle::{Bundle, Presentation},
+    move_bundle::{Bundle, MoveSidecarExtras, Presentation},
     move_ledger::{
         Activated, ArchivePin, Cancelled, Commit, Ledger, Plan, Prepared, Proposal, Status,
     },
@@ -9,11 +10,12 @@ use crate::{
 use ox_desk_core::{
     actions::{Action, MoveSession},
     host_protocol::{SessionView, Timeline},
+    mentions::ComposerContext,
     store::Connection,
 };
 use ox_host_service::checkout::project_location;
 use ox_host_web::{
-    move_manifest::Manifest,
+    move_manifest::{Manifest, PORTABLE_MOVE_CAPABILITY, PORTABLE_MOVE_MEMORY_CAPABILITY},
     move_transport::{Cancellation, Offer, Reservation, Sender},
     paired_hosts::SavedHost,
 };
@@ -73,8 +75,8 @@ struct Request {
 }
 
 pub(crate) enum Outcome {
-    Reserved(Uuid, io::Result<Plan>),
-    Prepared(Plan, io::Result<(ArchivePin, Prepared)>),
+    Reserved(Uuid, io::Result<(Plan, PortableNegotiation)>),
+    Prepared(Plan, io::Result<(ArchivePin, Prepared, bool)>),
     Activated(Plan, io::Result<Activated>),
     Cancelled(Cancelled, io::Result<()>),
 }
@@ -149,18 +151,72 @@ impl Outgoing {
             .as_ref()
             .map_or("Connected host", |host| host.name.as_str());
         let origin = destination.as_ref().map(|host| host.origin.as_str());
-        let receipt = stage.filter(|_| status == Status::Confirmed).map(
-            |stage| json!({"operation":plan.id, "host":plan.target_host, "thread":stage.native, "scope":plan.target_scope}),
-        );
+        let portable_transferred = ledger.portable_transfer(plan.id).unwrap_or(false);
+        let portable_memory_transferred = ledger
+            .portable_memory_transfer(plan.id)
+            .unwrap_or(portable_transferred);
+        let fallback_note = if status == Status::Confirmed && error.is_none() {
+            if ledger.portable_transfer(plan.id) == Some(false) {
+                Some(format!(
+                    "Moved transcript and Git checkout to {name} (legacy host release: portable task sidecar was omitted)."
+                ))
+            } else if portable_transferred && !portable_memory_transferred {
+                Some(format!(
+                    "Moved session and portable task context to {name} (shared memories omitted: memory sharing is disabled on destination link)."
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let message = error.cloned().or(fallback_note);
+        let receipt = stage.filter(|_| status == Status::Confirmed).map(|stage| {
+            json!({
+                "operation": plan.id,
+                "host": plan.target_host,
+                "thread": stage.native,
+                "scope": plan.target_scope,
+                "portable_task_transferred": portable_transferred,
+                "portable_memory_transferred": portable_memory_transferred,
+                "portable_task": {
+                    "transferred": portable_transferred,
+                    "memories_transferred": portable_memory_transferred,
+                    "memory_transfer_omitted": portable_transferred && !portable_memory_transferred,
+                    "memory_omission_reason": (portable_transferred && !portable_memory_transferred)
+                        .then_some("Memory sharing (may_sync_memory) is disabled for this host link."),
+                },
+            })
+        });
         Ok(Some(
             json!({"id":plan.id, "destination":{"id":plan.target_host, "name":name, "origin":origin},
-            "phase":phase, "message":error, "receipt":receipt}),
+            "phase":phase, "message":message, "receipt":receipt}),
         ))
     }
 }
 
 impl Engine {
-    fn publish_move_progress(&mut self, scope: &Scope, native: &str) -> io::Result<()> {
+    pub(super) fn has_reserving_move(&self, scope: &Scope, thread: &str) -> bool {
+        self.move_send
+            .reserving
+            .values()
+            .any(|request| &request.scope == scope && request.thread == thread)
+    }
+
+    pub(super) fn has_reserving_move_blocking(
+        &self,
+        scope: &Scope,
+        thread: &str,
+        next_turn_effect: bool,
+    ) -> bool {
+        self.move_send.reserving.values().any(|request| {
+            &request.scope == scope
+                && request.thread == thread
+                && (next_turn_effect || request.turn.is_none())
+        })
+    }
+
+    pub(super) fn publish_move_progress(&mut self, scope: &Scope, native: &str) -> io::Result<()> {
         let Some(progress) =
             self.move_send
                 .progress(&self.source_moves.ledger, &self.host_dir, scope, native)?
@@ -245,7 +301,10 @@ impl Engine {
             }
             return Err(io::Error::other("The request ID belongs to another move."));
         }
-        self.check_move_queue(&scope, &action.thread)?;
+        // Reject only non-transferable queues (in-flight sends or local/binary attachments)
+        // before reservation negotiation; transferable follow-ups wait until `move-reserve`
+        // reveals whether the destination negotiates `portable_task_v1`.
+        self.check_move_queue_for_peer(&scope, &action.thread, true)?;
         if self
             .move_send
             .reserving
@@ -412,11 +471,27 @@ impl Engine {
                 let Some(request) = self.move_send.reserving.remove(&id) else {
                     return Ok(());
                 };
-                let result = result.and_then(|plan| {
-                    match request.turn {
-                        Some(turn) => self.queue_move_for_turn(&plan, turn)?,
-                        None => self.prepare_source_move(&plan, false)?,
+                let result = result.and_then(|(plan, negotiated)| {
+                    let prep = match request.turn {
+                        Some(turn) => {
+                            self.queue_move_for_turn_with_negotiation(&plan, turn, negotiated)
+                        }
+                        None => self.prepare_source_move_for_peer_with_negotiation(
+                            &plan, false, negotiated,
+                        ),
                     };
+                    if let Err(err) = prep {
+                        // Best-effort cleanup of the unused destination reservation so a
+                        // subsequent move attempt can reuse or replace the session cleanly.
+                        let links = self.host_dir.clone();
+                        let cancelled = Cancelled { plan };
+                        thread::spawn(move || {
+                            if let Ok(dest) = linked_host(&links, cancelled.plan.target_host) {
+                                let _ = deliver_cancellation(&dest, &cancelled);
+                            }
+                        });
+                        return Err(err);
+                    }
                     self.publish_move_progress(&plan.source.scope, &plan.source.native)
                 });
                 let frame = match result {
@@ -434,7 +509,17 @@ impl Engine {
                     self.move_send.transferring.remove(&plan.id);
                     return Ok(());
                 }
-                let result = result.and_then(|(archive, prepared)| {
+                let result = result.and_then(|(archive, prepared, memory_transferred)| {
+                    let supports_portable = self
+                        .source_moves
+                        .ledger
+                        .portable_transfer(plan.id)
+                        .unwrap_or(false);
+                    self.source_moves.ledger.set_portable_negotiation(
+                        plan.id,
+                        supports_portable,
+                        memory_transferred,
+                    )?;
                     self.bind_move_manifest(&plan, archive)?;
                     self.stage_source_move(plan.target_host, &prepared)
                         .map(|_| ())
@@ -503,6 +588,9 @@ impl Engine {
             }
             let work = match phase {
                 Status::Preparing => {
+                    if self.abort_unsafe_queued_prompt_move(&plan)? {
+                        continue;
+                    }
                     if !self.restore_source_move_history(&plan) {
                         continue;
                     }
@@ -541,7 +629,53 @@ impl Engine {
                     else {
                         continue;
                     };
-                    Work::Prepare(Presentation::from(row), timeline.clone())
+                    let presentation = Presentation::from(row);
+                    let context_chips = self.running[&plan.source.scope]
+                        .store
+                        .contexts(Some(&plan.source.native))
+                        .iter()
+                        .map(ComposerContext::label)
+                        .collect();
+                    let workers =
+                        self.collect_portable_workers(&plan.source.scope, &plan.source.native);
+                    let pr_watch_summary = self
+                        .pr_watches
+                        .get(&plan.source.scope, &plan.source.native)
+                        .map(|pr| pr.summary_line());
+                    let supports_portable = self
+                        .source_moves
+                        .ledger
+                        .portable_transfer(plan.id)
+                        .unwrap_or(false);
+                    let allow_memory_transfer = supports_portable
+                        && self
+                            .source_moves
+                            .ledger
+                            .portable_memory_transfer(plan.id)
+                            .unwrap_or(false);
+                    let queued_prompts = self
+                        .ledger
+                        .restore_queues(&plan.source.scope)
+                        .0
+                        .remove(&plan.source.native);
+                    let archive_already_bound =
+                        self.source_moves.ledger.source_archive(&plan)?.is_some();
+                    let extras = MoveSidecarExtras {
+                        host_dir: self.host_dir.clone(),
+                        codex_home: self.config.codex_home.clone(),
+                        context_chips,
+                        workers,
+                        pr_watch_summary,
+                        queued_prompts,
+                        allow_memory_transfer,
+                    };
+                    Work::Prepare {
+                        presentation,
+                        timeline: timeline.clone(),
+                        extras,
+                        supports_portable,
+                        archive_already_bound,
+                    }
                 }
                 Status::Committed => Work::Activate(self.committed_move(&plan)?),
                 _ => continue,
@@ -552,15 +686,79 @@ impl Engine {
             let actor = self.tx.clone();
             thread::spawn(move || {
                 let outcome = match work {
-                    Work::Prepare(presentation, timeline) => {
+                    Work::Prepare {
+                        presentation,
+                        timeline,
+                        mut extras,
+                        supports_portable,
+                        archive_already_bound,
+                    } => {
                         let result = (|| {
                             let destination = linked_host(&links, plan.target_host)?;
-                            let bundle = Bundle::capture(&state, &plan, presentation, &timeline)?;
-                            let archive = ArchivePin {
-                                manifest: bundle.manifest.sha256()?,
-                                transcript: bundle.manifest.transcript.sha256,
+                            if supports_portable
+                                && extras.allow_memory_transfer
+                                && !archive_already_bound
+                            {
+                                let local_ok = ox_host_web::local_peer_memory_policy_allows(
+                                    &links,
+                                    &plan.target_host.to_string(),
+                                )?;
+                                let peer_ok = if local_ok {
+                                    Sender {
+                                        destination: &destination,
+                                    }
+                                    .may_sync_memory(&plan.source.host.to_string())?
+                                } else {
+                                    false
+                                };
+                                if !local_ok || !peer_ok {
+                                    extras.allow_memory_transfer = false;
+                                }
+                            }
+                            let mut bundle = Bundle::capture_with_extras(
+                                &state,
+                                &plan,
+                                presentation,
+                                &timeline,
+                                extras.clone(),
+                            )?;
+                            let mut wire_manifest = bundle.manifest_for_peer(supports_portable);
+                            let prepared = match prepare_with_manifest(
+                                &destination,
+                                &plan,
+                                &bundle,
+                                &wire_manifest,
+                            ) {
+                                Ok(prepared) => prepared,
+                                Err(err)
+                                    if supports_portable
+                                        && extras.allow_memory_transfer
+                                        && !archive_already_bound
+                                        && ox_host_web::move_manifest::is_memory_sharing_disabled_error(
+                                            &err,
+                                        ) =>
+                                {
+                                    extras.allow_memory_transfer = false;
+                                    bundle = bundle.without_memories(&state, &plan)?;
+                                    wire_manifest = bundle.manifest_for_peer(true);
+                                    prepare_with_manifest(
+                                        &destination,
+                                        &plan,
+                                        &bundle,
+                                        &wire_manifest,
+                                    )?
+                                }
+                                Err(err) => return Err(err),
                             };
-                            Ok((archive, prepare(&destination, &plan, &bundle)?))
+                            let archive = ArchivePin {
+                                manifest: wire_manifest.sha256()?,
+                                transcript: wire_manifest.transcript.sha256,
+                            };
+                            Ok((
+                                archive,
+                                prepared,
+                                supports_portable && extras.allow_memory_transfer,
+                            ))
                         })();
                         Outcome::Prepared(plan, result)
                     }
@@ -677,7 +875,13 @@ fn is_owned_lead(row: &ox_desk_core::host_protocol::SessionView) -> bool {
 }
 
 enum Work {
-    Prepare(Presentation, Timeline),
+    Prepare {
+        presentation: Presentation,
+        timeline: Timeline,
+        extras: MoveSidecarExtras,
+        supports_portable: bool,
+        archive_already_bound: bool,
+    },
     Activate(Commit),
 }
 
@@ -761,7 +965,7 @@ pub(super) fn reserve(
     destination: &SavedHost,
     operation: Uuid,
     proposal: Proposal,
-) -> io::Result<Plan> {
+) -> io::Result<(Plan, PortableNegotiation)> {
     let sender = Sender { destination };
     let reserve = Reservation {
         source: proposal.source.host.to_string(),
@@ -769,7 +973,14 @@ pub(super) fn reserve(
         transfer: operation.to_string(),
         proposal: serde_json::to_string(&proposal)?,
     };
-    let receipt = sender.reserve(&reserve)?;
+    let (receipt, capabilities) = sender.reserve_negotiated(&reserve)?;
+    let supports_portable = capabilities
+        .iter()
+        .any(|cap| cap == PORTABLE_MOVE_CAPABILITY);
+    let supports_memory = supports_portable
+        && capabilities
+            .iter()
+            .any(|cap| cap == PORTABLE_MOVE_MEMORY_CAPABILITY);
     let raw = receipt
         .as_str()
         .ok_or_else(|| io::Error::other("The destination did not return a session move plan."))?;
@@ -784,15 +995,31 @@ pub(super) fn reserve(
             "The destination approved a different session move.",
         ));
     }
-    Ok(plan)
+    Ok((
+        plan,
+        PortableNegotiation {
+            sidecar: supports_portable,
+            memory: supports_memory,
+        },
+    ))
 }
 
+#[allow(dead_code)]
 pub(super) fn prepare(
     destination: &SavedHost,
     plan: &Plan,
     bundle: &Bundle,
 ) -> io::Result<Prepared> {
-    let offer = offer(destination, plan, &bundle.manifest)?;
+    prepare_with_manifest(destination, plan, bundle, &bundle.manifest)
+}
+
+pub(super) fn prepare_with_manifest(
+    destination: &SavedHost,
+    plan: &Plan,
+    bundle: &Bundle,
+    manifest: &Manifest,
+) -> io::Result<Prepared> {
+    let offer = offer(destination, plan, manifest)?;
     let prepared: Prepared = Sender { destination }.prepare(&offer, bundle.directory())?;
     if prepared.plan != *plan || prepared.stage.digest != offer.manifest.sha256()? {
         return Err(io::Error::other(
@@ -809,12 +1036,17 @@ pub(super) fn activate(
 ) -> io::Result<Activated> {
     let plan = &commit.prepared.plan;
     let bundle = Bundle::recover(state, plan)?;
-    let offer = offer(destination, plan, &bundle.manifest)?;
-    if offer.manifest.sha256()? != commit.prepared.stage.digest {
+    let legacy_manifest = bundle.manifest_for_peer(false);
+    let selected_manifest = if bundle.manifest.sha256()? == commit.prepared.stage.digest {
+        &bundle.manifest
+    } else if legacy_manifest.sha256()? == commit.prepared.stage.digest {
+        &legacy_manifest
+    } else {
         return Err(io::Error::other(
             "The staged files differ from the committed move.",
         ));
-    }
+    };
+    let offer = offer(destination, plan, selected_manifest)?;
     let activated: Activated =
         serde_json::from_value(Sender { destination }.activate(&offer, commit)?)?;
     if activated.commit != *commit {

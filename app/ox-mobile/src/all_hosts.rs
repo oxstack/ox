@@ -42,6 +42,7 @@ pub(crate) enum ScopeChoice {
 pub(crate) struct Preferences {
     scope: ScopeChoice,
     scene: bool,
+    mission_control: bool,
     limits: Limits,
     /// Pairings left out of the overview. Storing the exclusions means a
     /// newly paired host is included.
@@ -65,6 +66,7 @@ impl PartialEq for Preferences {
             && self.excluded == other.excluded
             && self.order == other.order
             && self.scene == other.scene
+            && self.mission_control == other.mission_control
             && self.extra == other.extra
     }
 }
@@ -75,6 +77,7 @@ const IDLE_ROWS: &str = "idle_rows";
 const EXCLUDED: &str = "excluded";
 const ORDER: &str = "order";
 const SCENE: &str = "home_scene";
+const MISSION_CONTROL: &str = "mission_control";
 
 /// Non-empty strings from a stored array, in their stored order.
 fn strings(value: Option<&Value>) -> impl Iterator<Item = String> + '_ {
@@ -96,7 +99,15 @@ impl Preferences {
             return Self::default();
         };
         let mut raw = Map::new();
-        for key in [SCOPE, IDLE_WINDOW, IDLE_ROWS, EXCLUDED, ORDER, SCENE] {
+        for key in [
+            SCOPE,
+            IDLE_WINDOW,
+            IDLE_ROWS,
+            EXCLUDED,
+            ORDER,
+            SCENE,
+            MISSION_CONTROL,
+        ] {
             if let Some(value) = map.remove(key) {
                 raw.insert(key.into(), value);
             }
@@ -121,6 +132,10 @@ impl Preferences {
             order,
             extra: map,
             scene: raw.get(SCENE).and_then(Value::as_bool).unwrap_or_default(),
+            mission_control: raw
+                .get(MISSION_CONTROL)
+                .and_then(Value::as_bool)
+                .unwrap_or_default(),
             raw,
             edited: BTreeSet::new(),
         }
@@ -147,6 +162,12 @@ impl Preferences {
         put(IDLE_WINDOW, self.limits.idle_window_secs.into());
         put(IDLE_ROWS, (self.limits.idle_per_host as u64).into());
         put(SCENE, self.scene.into());
+        if self.edited.contains(MISSION_CONTROL)
+            || self.raw.contains_key(MISSION_CONTROL)
+            || self.mission_control
+        {
+            put(MISSION_CONTROL, self.mission_control.into());
+        }
         put(
             EXCLUDED,
             Value::Array(self.excluded.iter().cloned().map(Value::String).collect()),
@@ -173,6 +194,23 @@ impl Preferences {
     pub(crate) fn toggle_scene(&mut self) {
         self.scene = !self.scene;
         self.edited.insert(SCENE);
+    }
+
+    #[cfg_attr(
+        not(any(target_os = "ios", target_os = "android", test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn mission_control(&self) -> bool {
+        self.mission_control
+    }
+
+    #[cfg_attr(
+        not(any(target_os = "ios", target_os = "android", test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn set_mission_control(&mut self, enabled: bool) {
+        self.mission_control = enabled;
+        self.edited.insert(MISSION_CONTROL);
     }
 
     pub(crate) fn limits(&self) -> Limits {
@@ -445,6 +483,16 @@ impl HostSessions {
 
     fn shows_live(&self, connection: Connection) -> bool {
         self.live.is_some() && matches!(connection, Connection::Online | Connection::Connecting)
+    }
+
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+    pub(crate) fn live(&self) -> Option<&LiveSessions> {
+        self.live.as_ref()
+    }
+
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+    pub(crate) fn saved_history(&self) -> &[(Scope, SessionView)] {
+        self.saved.as_ref().map_or(&[], |(_, rows)| rows.as_slice())
     }
 
     /// The rows to list and, when they are a saved copy, when it was saved.
@@ -2852,5 +2900,17 @@ mod tests {
         assert_eq!(rows[3].key(&hosts), RowKey::Drafts("b".into()));
         assert_eq!(drafts_label(1), "Approval waiting on a new thread");
         assert_eq!(drafts_label(2), "2 approvals waiting on new threads");
+    }
+
+    #[test]
+    fn mission_control_preference_round_trips_and_preserves_unknown_fields() {
+        let mut prefs = Preferences::parse(r#"{"scope":"all","future_key":42}"#);
+        assert!(!prefs.mission_control());
+        prefs.set_mission_control(true);
+        let encoded = prefs.encode();
+        let reloaded = Preferences::parse(&encoded);
+        assert!(reloaded.mission_control());
+        assert_eq!(reloaded.scope(), ScopeChoice::All);
+        assert!(reloaded.encode().contains(r#""future_key":42"#));
     }
 }

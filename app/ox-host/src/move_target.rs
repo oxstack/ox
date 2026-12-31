@@ -1,7 +1,7 @@
 //! Destination-owned checkout and transcript, verified before fencing the source.
 use crate::{
     move_archive::Archive,
-    move_bundle::{BundlePlan, Presentation, plan_digest, verified_file},
+    move_bundle::{BundlePlan, Presentation, plan_digest, read_portable_sidecar, verified_file},
     move_ledger::{Ledger, Plan, Prepared, Proposal, Stage},
 };
 use ox_desk_core::{
@@ -9,10 +9,12 @@ use ox_desk_core::{
     handoff::{self, HandoffSource, SelectionRefs, SourceHost, SourceItem},
     host_protocol::{Scope, SessionView},
     modes::Decision,
+    portable_task::{PORTABLE_TASK_SCHEMA_VERSION, PortableTaskBundle},
     runtime::Runtime,
 };
 use ox_host_service::checkout::receive_move;
-use ox_host_web::move_manifest::{CHECKOUT, Manifest, PLAN, TRANSCRIPT};
+use ox_host_web::move_manifest::{CHECKOUT, FileSpec, Manifest, PLAN, PORTABLE_TASK, TRANSCRIPT};
+use ox_memory::Sensitivity;
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsStr,
@@ -40,6 +42,8 @@ struct Saved {
     manifest_sha256: [u8; 32],
     transcript_sha256: [u8; 32],
     checkout_sha256: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    portable_task: Option<FileSpec>,
 }
 
 pub(crate) struct VerifiedTarget {
@@ -109,7 +113,27 @@ impl VerifiedTarget {
         }
         self.check_project()?;
         self.history()?;
+        let _ = self.portable_task()?;
         Ok(())
+    }
+
+    /// Return the checksum-verified and validated [`PortableTaskBundle`] sidecar if the move
+    /// negotiated `portable_task_v1`, or `Ok(None)` for a legacy 3-file peer move.
+    pub(crate) fn portable_task(&self) -> io::Result<Option<PortableTaskBundle>> {
+        let Some(spec) = &self.saved.portable_task else {
+            return Ok(None);
+        };
+        ox_host_web::move_manifest::check_portable_task_sidecar_size(spec.bytes)?;
+        verified_file(&self.directory.join(PORTABLE_TASK), spec)?;
+        let Some(parsed) = read_portable_sidecar(&self.directory)? else {
+            return Err(invalid("The staged portable task sidecar is missing."));
+        };
+        validate_ingested_portable_sidecar(
+            &parsed,
+            &self.saved.bundle.plan,
+            self.saved.bundle.plan.source.host,
+        )?;
+        Ok(Some(parsed))
     }
 
     /// Each move receives a fresh checkout in the destination state directory.
@@ -166,6 +190,7 @@ impl VerifiedTarget {
             manifest_sha256: files.manifest_sha256,
             transcript_sha256: files.manifest.transcript.sha256,
             checkout_sha256: files.manifest.checkout.sha256,
+            portable_task: files.manifest.portable_task.clone(),
         };
         let target = Self { directory, saved };
         match target.directory.symlink_metadata() {
@@ -175,6 +200,7 @@ impl VerifiedTarget {
                     return Err(invalid("This directory belongs to another move."));
                 }
                 target.history()?;
+                let _ = target.portable_task()?;
                 target.check_project()?;
                 File::open(workspace)?.sync_all()?;
                 return Ok(target);
@@ -203,6 +229,43 @@ impl VerifiedTarget {
             &target.saved.bundle.plan,
             target.saved.transcript_sha256,
         )?;
+
+        if let Some(portable_spec) = &files.manifest.portable_task {
+            ox_host_web::move_manifest::check_portable_task_sidecar_size(portable_spec.bytes)?;
+            let _ = verified_file(&files.directory.join(PORTABLE_TASK), portable_spec)?;
+            let Some(parsed) = read_portable_sidecar(files.directory)? else {
+                return Err(invalid("Portable task sidecar is missing from move stage."));
+            };
+            validate_ingested_portable_sidecar(
+                &parsed,
+                &target.saved.bundle.plan,
+                authenticated_source,
+            )?;
+            if !parsed.memories.is_empty() {
+                if !files.manifest.portable_task_has_memories {
+                    return Err(invalid(
+                        "Session move sidecar contains memories not declared in manifest.",
+                    ));
+                }
+                if ox_host_web::move_link_may_sync_memory(
+                    &workspace,
+                    &target.saved.bundle.plan.id.to_string(),
+                    &authenticated_source.to_string(),
+                )? == Some(false)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        ox_host_web::move_manifest::MEMORY_SHARING_DISABLED_ERROR,
+                    ));
+                }
+            }
+            let mut portable_src =
+                verified_file(&files.directory.join(PORTABLE_TASK), portable_spec)?;
+            let retained_portable_path = stage.path().join(PORTABLE_TASK);
+            let mut retained_portable = File::create_new(&retained_portable_path)?;
+            io::copy(&mut portable_src, &mut retained_portable)?;
+            retained_portable.sync_all()?;
+        }
 
         let checkout = verified_file(&files.directory.join(CHECKOUT), &files.manifest.checkout)?;
         let staged_checkouts = stage.path().join("checkout");
@@ -404,6 +467,58 @@ impl VerifiedTarget {
             unread: false,
             activity_order: 0,
         };
+        let mut detail = serde_json::json!({
+            "row": row,
+            "owned": true,
+            "logical_session_id": self.plan().session,
+            "last_result": presentation.last_result,
+        });
+        match self.portable_task()? {
+            Some(portable) => {
+                let ingestion = ledger.sidecar_ingestion(self.plan().id);
+                let memory_omitted = portable.memory_transfer_disabled
+                    || ingestion.is_some_and(|s| s.memories_omitted_reason.is_some());
+                let omitted_unshared = if !portable.memories.is_empty() && memory_omitted {
+                    portable.memories.len()
+                } else {
+                    portable.withheld_unshared_memories
+                };
+                let included_memories = if memory_omitted {
+                    0
+                } else {
+                    portable.memories.len()
+                };
+                let queued_count = if !portable.queued_prompt_items.is_empty() {
+                    portable.queued_prompt_items.len()
+                } else {
+                    portable.queued_prompts.len()
+                };
+                detail["portable_task_status"] = serde_json::json!("ingested");
+                detail["portable_task"] = serde_json::json!({
+                    "schema_version": portable.schema_version,
+                    "source_host_id": portable.source_host_id,
+                    "source_session": portable.source_session,
+                    "objective": portable.objective,
+                    "context_chips": portable.context_chips,
+                    "queued_prompt_count": queued_count,
+                    "workers": portable.workers,
+                    "verification_summary": portable.verification_summary,
+                    "included_memories": included_memories,
+                    "withheld_sensitive_memories": portable.withheld_sensitive_memories,
+                    "withheld_unshared_memories": omitted_unshared,
+                    "memory_transfer_omitted": memory_omitted,
+                    "memory_omission_reason": memory_omitted.then_some(
+                        "Memory sharing (may_sync_memory) is disabled for this host link."
+                    ),
+                    "head_commit": portable.workspace.head_commit,
+                    "branch": portable.workspace.branch,
+                    "dirty_files": portable.workspace.dirty_files,
+                });
+            }
+            None => {
+                detail["portable_task_status"] = serde_json::json!("legacy_move");
+            }
+        }
         Ok(SessionView {
             id: native.into(),
             title: presentation.title.clone(),
@@ -411,12 +526,7 @@ impl VerifiedTarget {
             status: "idle".into(),
             updated_at: presentation.updated_at,
             capabilities: vec!["open".into()],
-            detail: serde_json::json!({
-                "row": row,
-                "owned": true,
-                "logical_session_id": self.plan().session,
-                "last_result": presentation.last_result,
-            }),
+            detail,
         })
     }
 
@@ -495,4 +605,57 @@ fn sync_checkout(path: &Path) -> io::Result<()> {
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn validate_ingested_portable_sidecar(
+    portable: &PortableTaskBundle,
+    plan: &Plan,
+    authenticated_source: Uuid,
+) -> io::Result<()> {
+    if portable.schema_version != PORTABLE_TASK_SCHEMA_VERSION {
+        return Err(invalid("Unsupported portable task sidecar schema version."));
+    }
+    if portable.source_host_id != authenticated_source.to_string() {
+        return Err(invalid(
+            "Portable task sidecar belongs to another source host.",
+        ));
+    }
+    if portable.source_session != plan.source.native
+        && portable.source_session != plan.session.to_string()
+    {
+        return Err(invalid(
+            "Portable task sidecar belongs to another source session.",
+        ));
+    }
+    if portable.context_chips.len() > 64
+        || portable.queued_prompts.len() > 64
+        || portable.queued_prompt_items.len() > 64
+    {
+        return Err(invalid(
+            "Portable task sidecar exceeds composer or queue bounds.",
+        ));
+    }
+    for prompt in &portable.queued_prompt_items {
+        if !prompt.attachments.is_empty() || !prompt.valid() {
+            return Err(invalid(
+                "Portable task sidecar contains an invalid or non-transferable queued prompt.",
+            ));
+        }
+    }
+    for mem in &portable.memories {
+        match Sensitivity::parse(&mem.sensitivity) {
+            Ok(Sensitivity::LocalOnly) => {
+                return Err(invalid(
+                    "Refusing portable task sidecar containing LocalOnly memory.",
+                ));
+            }
+            Ok(Sensitivity::Public | Sensitivity::Private) => {}
+            Err(_) => {
+                return Err(invalid(
+                    "Portable task sidecar contains an invalid memory sensitivity.",
+                ));
+            }
+        }
+    }
+    Ok(())
 }

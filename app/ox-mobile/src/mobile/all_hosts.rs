@@ -298,13 +298,75 @@ impl Mobile {
         )
     }
 
-    fn save_all_hosts_preferences(&mut self) {
+    pub(super) fn save_all_hosts_preferences(&mut self) {
         if self.overview.fixture {
             return;
         }
         self.error = preferences::save_all_hosts(&self.overview.prefs)
             .err()
             .map(|_| "Could not save the All hosts choice for the next launch.".into());
+    }
+
+    pub(super) fn peer_mission_sources(
+        &self,
+    ) -> Vec<crate::mission_control_model::MissionHostSource<'_>> {
+        let mut out = Vec::new();
+        for host in self.ordered_hosts() {
+            if host.legacy
+                || Some(host.pairing.as_str()) == self.pairing.as_deref()
+                || !self.overview.prefs.includes(&host.pairing)
+            {
+                continue;
+            }
+            if let Some(feed) = self.overview.feeds.get(&host.pairing)
+                && (matches!(
+                    feed.connection,
+                    Some(Connection::Online | Connection::Connecting)
+                ) || (feed.connection.is_none() && feed.paused_at.is_some()))
+                && let Some(live) = feed.sessions.live()
+            {
+                let name = host.name.clone().unwrap_or_else(|| host.pairing.clone());
+                out.push(crate::mission_control_model::MissionHostSource {
+                    pairing: Some(host.pairing.clone()),
+                    host_name: name,
+                    live,
+                    saved_history: feed.sessions.saved_history(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Resolve a remote `PlanOption` host (`host_id` UUID or unique paired display name)
+    /// to an openable paired host on this device.
+    pub(super) fn resolve_paired_host_for_plan(
+        &self,
+        option: &ox_desk_core::planner::PlanOption,
+    ) -> Option<String> {
+        let eligible = || {
+            self.hosts
+                .iter()
+                .filter(|h| !h.legacy && Some(h.pairing.as_str()) != self.pairing.as_deref())
+        };
+        if let Some(host_id) = option.host_id.as_deref()
+            && let Some(pairing) = self
+                .overview
+                .host_ids
+                .pairing(host_id, eligible().map(|h| h.pairing.as_str()))
+        {
+            return Some(pairing.to_owned());
+        }
+        let target_name = option.host.trim();
+        if target_name.is_empty() {
+            return None;
+        }
+        let mut by_name = eligible().filter(|h| {
+            h.name
+                .as_deref()
+                .is_some_and(|n| n.trim().eq_ignore_ascii_case(target_name))
+        });
+        let first = by_name.next()?;
+        by_name.next().is_none().then(|| first.pairing.clone())
     }
 
     pub(super) fn set_home_scope(
@@ -414,7 +476,17 @@ impl Mobile {
         if self.overview.fixture {
             return;
         }
-        let shown = self.screen == Screen::Projects
+        let live_activity_fleet = {
+            #[cfg(all(target_os = "ios", feature = "live-activity"))]
+            {
+                self.screen == Screen::Conversation && self.preview.is_some()
+            }
+            #[cfg(not(all(target_os = "ios", feature = "live-activity")))]
+            {
+                false
+            }
+        };
+        let shown = (self.screen == Screen::Projects || live_activity_fleet)
             && self.all_hosts_selected()
             && window.is_window_active();
         let current = self.pairing.clone();
@@ -611,6 +683,8 @@ impl Mobile {
                                     feed.counts = None;
                                 }
                                 app.overview.revision += 1;
+                                #[cfg(all(target_os = "ios", feature = "live-activity"))]
+                                app.sync_live_activity(cx);
                                 cx.notify();
                                 open
                             }) else {
@@ -630,6 +704,8 @@ impl Mobile {
                                 feed.sessions.lose(now_ms());
                                 feed.connection = Some(Connection::Offline);
                                 app.overview.revision += 1;
+                                #[cfg(all(target_os = "ios", feature = "live-activity"))]
+                                app.sync_live_activity(cx);
                                 cx.notify();
                             }
                         }) else {
@@ -916,11 +992,15 @@ impl Mobile {
         if index == 0 {
             let tools = self.home_tools(entity, window, cx);
             let scene = self.home_scene(entity, window, cx);
+            let searching = !self.catalog.query.trim().is_empty();
             return column()
                 .pb_2()
                 .children(scene)
                 .children(tools)
                 .child(self.catalog.search_bar(entity, window, cx))
+                .when(!searching, |c| {
+                    c.child(self.home_mission_bar(entity, window, cx))
+                })
                 .into_any_element();
         }
         let Some(built) = &self.overview.built else {
@@ -1278,7 +1358,7 @@ impl Mobile {
 
     /// Open a thread from the overview. A thread on another host switches to
     /// that host first, as the Hosts tab does, and then opens it there.
-    fn open_overview_row(
+    pub(super) fn open_overview_row(
         &mut self,
         pairing: String,
         scope: Scope,

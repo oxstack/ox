@@ -62,16 +62,28 @@ private struct OXSessionLockScreenView: View {
             .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(showsStale ? "Status unavailable" : snapshot.phase.headline)
+                Text(showsStale ? "Status unavailable" : (snapshot.fleetSummaryHeadline ?? snapshot.phase.headline))
                     .font(.headline)
+                    .lineLimit(1)
                     .foregroundStyle(OXArcadePalette.fg)
                 if showsStale {
                     Text("OX Mobile")
                         .font(.subheadline)
                         .foregroundStyle(OXArcadePalette.muted)
                 } else if let startedAt = snapshot.startedAt, snapshot.phase != .ended {
-                    Text(timerInterval: startedAt...Date.distantFuture, countsDown: false)
-                        .font(.subheadline.monospacedDigit())
+                    HStack(spacing: 6) {
+                        Text(timerInterval: startedAt...Date.distantFuture, countsDown: false)
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(OXArcadePalette.muted)
+                        if snapshot.fleetSummaryHeadline != nil {
+                            Text("· OX Fleet")
+                                .font(.subheadline)
+                                .foregroundStyle(OXArcadePalette.muted)
+                        }
+                    }
+                } else if snapshot.fleetSummaryHeadline != nil {
+                    Text("OX Fleet · \(snapshot.phase.compactLabel)")
+                        .font(.subheadline)
                         .foregroundStyle(OXArcadePalette.muted)
                 } else {
                     Text("OX Mobile")
@@ -128,7 +140,7 @@ private func oxSessionDynamicIsland(
         }
 
         DynamicIslandExpandedRegion(.center) {
-            Text(showsStale ? "Status unavailable" : snapshot.phase.headline)
+            Text(showsStale ? "Status unavailable" : (snapshot.fleetSummaryHeadline ?? snapshot.phase.headline))
                 .font(.headline)
                 .lineLimit(1)
         }
@@ -147,13 +159,17 @@ private func oxSessionDynamicIsland(
     } compactLeading: {
         Image(systemName: showsStale ? "clock" : snapshot.phase.symbolName)
             .foregroundStyle(showsStale ? Color.secondary : snapshot.phase.tint)
-            .accessibilityLabel(showsStale ? "Status unavailable" : snapshot.phase.headline)
+            .accessibilityLabel(showsStale ? "Status unavailable" : (snapshot.fleetSummaryHeadline ?? snapshot.phase.headline))
     } compactTrailing: {
         if showsStale {
             Text("Unavailable")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
+        } else if snapshot.fleetTotalCount > 1 {
+            Text("\(snapshot.fleetTotalCount) active")
+                .font(.caption2.monospacedDigit().weight(.semibold))
+                .foregroundStyle(snapshot.phase.tint)
         } else if let startedAt = snapshot.startedAt, snapshot.phase != .ended {
             Text(timerInterval: startedAt...Date.distantFuture, countsDown: false)
                 .font(.caption2.monospacedDigit())
@@ -165,7 +181,7 @@ private func oxSessionDynamicIsland(
     } minimal: {
         Image(systemName: showsStale ? "clock" : snapshot.phase.symbolName)
             .foregroundStyle(showsStale ? Color.secondary : snapshot.phase.tint)
-            .accessibilityLabel(showsStale ? "Status unavailable" : snapshot.phase.headline)
+            .accessibilityLabel(showsStale ? "Status unavailable" : (snapshot.fleetSummaryHeadline ?? snapshot.phase.headline))
     }
     .keylineTint(showsStale ? Color.secondary : snapshot.phase.tint)
 }

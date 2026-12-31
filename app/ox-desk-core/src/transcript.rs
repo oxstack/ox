@@ -265,6 +265,89 @@ impl Transcript {
         Some((turn, self.reviews.get(turn)?.change_summary()?))
     }
 
+    /// Compute the latest finished turn's typed [`crate::mission_control::MissionDiffSummary`]
+    /// and whether that finished turn includes screenshots.
+    ///
+    /// Projected only once a turn has completed (`last_result` or `last_finished`) so
+    /// streaming mid-turn file-change deltas do not churn `Change::Session` catalog frames.
+    pub(crate) fn mission_diff_and_screenshots(
+        &self,
+        override_result: Option<&crate::host_protocol::SessionResult>,
+    ) -> (Option<crate::mission_control::MissionDiffSummary>, bool) {
+        let Some(finished_turn) = override_result
+            .or(self.last_result.as_ref())
+            .map(|r| r.turn.as_str())
+            .or_else(|| self.last_finished())
+            .filter(|t| !t.is_empty())
+        else {
+            return (None, false);
+        };
+        let review_summary = self
+            .reviews
+            .get(finished_turn)
+            .and_then(review::TurnReview::change_summary);
+
+        let diff_summary = review_summary
+            .map(|summary| crate::mission_control::MissionDiffSummary {
+                files: summary.files,
+                additions: summary.added,
+                deletions: summary.removed,
+            })
+            .or_else(|| {
+                let mut paths = std::collections::HashSet::new();
+                let (mut additions, mut deletions) = (0usize, 0usize);
+                for (key, entry) in &self.entries {
+                    if key.turn != finished_turn {
+                        continue;
+                    }
+                    if let item::Item::FileChange { changes, .. } = &entry.item {
+                        for change in changes {
+                            if !change.path.trim().is_empty() {
+                                paths.insert(change.path.as_str());
+                            }
+                            let (a, r) = change.diff_stats();
+                            additions += a;
+                            deletions += r;
+                        }
+                    }
+                }
+                let candidate = crate::mission_control::MissionDiffSummary {
+                    files: paths.len(),
+                    additions,
+                    deletions,
+                };
+                candidate.is_non_empty().then_some(candidate)
+            });
+
+        let has_image_path = |path: &str| {
+            let lower = path.trim().to_ascii_lowercase();
+            lower.ends_with(".png")
+                || lower.ends_with(".webp")
+                || lower.ends_with(".jpg")
+                || lower.ends_with(".jpeg")
+        };
+        let has_screenshots = self.entries.iter().any(|(key, entry)| {
+            if key.turn != finished_turn {
+                return false;
+            }
+            match &entry.item {
+                item::Item::UserMessage { content } => content
+                    .iter()
+                    .any(|c| c.path.as_deref().is_some_and(has_image_path)),
+                item::Item::McpToolCall { status, tool, .. }
+                | item::Item::ToolCall { status, tool } => {
+                    status != "failed" && tool.to_ascii_lowercase().contains("screenshot")
+                }
+                item::Item::AgentMessage { text, .. } => {
+                    text.contains(".png)") || text.contains(".webp)")
+                }
+                _ => false,
+            }
+        });
+
+        (diff_summary, has_screenshots)
+    }
+
     pub(crate) fn remeasure_turn_end(&mut self, turn: &str) {
         if let Some(index) = self.order.iter().rposition(|row| row.turn() == Some(turn)) {
             self.remeasure.insert(self.front + index as i64);

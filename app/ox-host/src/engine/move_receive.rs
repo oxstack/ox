@@ -218,15 +218,23 @@ impl Engine {
                 }
             }
             Request::Activate(activation, reply) => {
-                let result = activation.commit(|source, transfer, digest, raw| {
-                    let commit: Commit = serde_json::from_value(raw)?;
-                    if commit.prepared.plan.id != id(transfer)?
-                        || commit.prepared.stage.digest != digest
-                    {
-                        return Err(io::Error::other("The commit differs from the signed move."));
-                    }
-                    self.activate_move_target(id(source)?, &commit)
-                });
+                let result = activation.commit_with_grant(
+                    |source, transfer, digest, may_sync_memory, raw| {
+                        let commit: Commit = serde_json::from_value(raw)?;
+                        if commit.prepared.plan.id != id(transfer)?
+                            || commit.prepared.stage.digest != digest
+                        {
+                            return Err(io::Error::other(
+                                "The commit differs from the signed move.",
+                            ));
+                        }
+                        self.activate_move_target_with_grant(
+                            id(source)?,
+                            &commit,
+                            Some(may_sync_memory),
+                        )
+                    },
+                );
                 let _ = reply.send(result);
             }
             Request::Cancel(cancellation, reply) => {

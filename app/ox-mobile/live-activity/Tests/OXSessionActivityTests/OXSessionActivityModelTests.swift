@@ -50,4 +50,18 @@ final class OXSessionActivityModelTests: XCTestCase {
         let data = Data(#"{"phase":"command"}"#.utf8)
         XCTAssertThrowsError(try JSONDecoder().decode(OXSessionActivitySnapshot.self, from: data))
     }
+
+    func testFleetSummaryFormatsAggregateCountsAndRoundTrips() throws {
+        let snapshot = OXSessionActivitySnapshot(
+            phase: .needsApproval,
+            startedAt: Date(timeIntervalSince1970: 1_800_000_000),
+            working_count: 3,
+            needs_you_count: 1,
+            ready_count: 2
+        )
+        XCTAssertEqual(snapshot.fleetSummaryHeadline, "3 working · 1 needs you · 2 ready")
+        XCTAssertEqual(snapshot.fleetTotalCount, 6)
+        let data = try JSONEncoder().encode(snapshot)
+        XCTAssertEqual(try JSONDecoder().decode(OXSessionActivitySnapshot.self, from: data), snapshot)
+    }
 }

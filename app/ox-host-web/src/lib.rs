@@ -97,6 +97,50 @@ pub fn link_may_run_agent_routine_gates(
     }))
 }
 
+/// Check whether the incoming host link associated with move `transfer` from `source`
+/// holds `may_sync_memory` on `host_dir`.
+///
+/// Returns `Ok(None)` only when `host_dir` has no `remote.json` / `incoming-worker-hosts.json`
+/// registries (e.g. isolated engine-only unit tests without an `ox-host-web` pairing state).
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
+pub fn move_link_may_sync_memory(
+    host_dir: &std::path::Path,
+    transfer: &str,
+    source: &str,
+) -> std::io::Result<Option<bool>> {
+    if !host_dir.join("remote.json").is_file()
+        && !host_dir.join("incoming-worker-hosts.json").is_file()
+    {
+        return Ok(None);
+    }
+    let state = state::State::inspect(host_dir)?;
+    if let Some(allowed) = state.move_transfer_may_sync_memory(transfer, source)? {
+        return Ok(Some(allowed));
+    }
+    Ok(Some(state.any_worker_grant_may_sync_memory(source)))
+}
+
+/// Check whether local incoming link policy on `host_dir` permits outgoing memory transfer
+/// to `peer_host_id`. When no incoming grant exists for `peer_host_id` (a one-way outgoing
+/// link), returns `Ok(true)` so the destination host's live grant decides; when an incoming
+/// grant for `peer_host_id` exists locally, requires `may_sync_memory` to remain enabled.
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
+pub fn local_peer_memory_policy_allows(
+    host_dir: &std::path::Path,
+    peer_host_id: &str,
+) -> std::io::Result<bool> {
+    if !host_dir.join("remote.json").is_file()
+        && !host_dir.join("incoming-worker-hosts.json").is_file()
+    {
+        return Ok(true);
+    }
+    let state = state::State::inspect(host_dir)?;
+    if !state.has_worker_grant_for_source(peer_host_id) {
+        return Ok(true);
+    }
+    Ok(state.any_worker_grant_may_sync_memory(peer_host_id))
+}
+
 #[cfg(all(
     test,
     feature = "server",

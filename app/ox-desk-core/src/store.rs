@@ -35,6 +35,7 @@ pub const LINKED_SHELL_SETUP: [&str; 2] = [
     "then link it here under Settings → Hosts. For a host already linked, turn on Allow commands for this host there.",
 ];
 pub use moves::{MoveWriterPreparation, MoveWriterRelease};
+pub use replica::PortablePreflightState;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Profile {

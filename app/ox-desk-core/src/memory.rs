@@ -188,14 +188,23 @@ pub fn first_turn_brief(config: &MemoryConfig, project: &Path, route: &Route) ->
         let store = MemoryStore::open(&config.store_path);
         let project_id = canonical_project_id(project);
         let ceiling = route_sensitivity_ceiling(route);
-        store
-            .tier1_brief(
-                Some(&project_id),
-                Some(&config.host_id),
-                ceiling,
-                DEFAULT_BRIEF_CHARS,
-            )
-            .ok()??
+        let freshness = ox_memory::FreshnessContext::for_local_host(
+            &config.host_id,
+            [route.runtime.name().to_ascii_lowercase()],
+        );
+        let entries: Vec<_> = store
+            .list_for_project_id(&project_id, &config.host_id, ceiling)
+            .ok()?
+            .into_iter()
+            .map(|entry| entry.with_evaluated_freshness(&freshness))
+            .collect();
+        ox_memory::format_tier1_brief(
+            &entries,
+            Some(&project_id),
+            Some(&config.host_id),
+            ceiling,
+            DEFAULT_BRIEF_CHARS,
+        )?
     };
     Some(fit_utf8_bytes(&brief, MAX_BRIEF_BYTES))
 }

@@ -94,7 +94,32 @@ pub(crate) fn parse_tags(raw: &str) -> Vec<String> {
     tags
 }
 
+pub(crate) fn validate_capability(raw: &str) -> Result<Option<String>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 64 {
+        return Err("Capability names must be 64 characters or fewer.");
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/'))
+    {
+        return Err(
+            "Capability names may only use letters, numbers, '-', '_', '.', ':', or '/' (for example, ios-simulator).",
+        );
+    }
+    Ok(Some(trimmed.to_ascii_lowercase()))
+}
+
+#[cfg(test)]
+pub(crate) fn normalize_capability(raw: &str) -> Option<String> {
+    validate_capability(raw).ok().flatten()
+}
+
 /// A settings request this screen may send.
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
 #[derive(Serialize)]
 #[serde(tag = "action")]
 pub(crate) enum Request {
@@ -120,6 +145,8 @@ pub(crate) enum Request {
         pin: bool,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         tags: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        applies_to_capability: Option<String>,
     },
     #[serde(rename = "edit_project_memory")]
     Edit {
@@ -135,6 +162,18 @@ pub(crate) enum Request {
         project: Option<PathBuf>,
         id: String,
         pin: bool,
+    },
+    #[serde(rename = "reverify_project_memory")]
+    Reverify {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        project: Option<PathBuf>,
+        id: String,
+    },
+    #[serde(rename = "keep_project_memory")]
+    Keep {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        project: Option<PathBuf>,
+        id: String,
     },
     #[serde(rename = "forget_project_memory")]
     Forget {
@@ -159,6 +198,9 @@ pub(crate) enum EditStatus {
     Deleted,
     Stale,
     Unavailable,
+    Verified,
+    Kept,
+    StillStale,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -180,6 +222,16 @@ pub(crate) struct Entry {
     pub(crate) saved_here: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) edit: Option<Revision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) verified_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) verified_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) applies_to_capability: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stale_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stale_since: Option<i64>,
 }
 
 impl Entry {
@@ -228,6 +280,35 @@ impl Entry {
             || self.kind.to_lowercase().contains(&needle)
             || self.sensitivity.to_lowercase().contains(&needle)
             || self.detail_for(true).to_lowercase().contains(&needle)
+            || self
+                .applies_to_capability
+                .as_deref()
+                .is_some_and(|cap| cap.to_lowercase().contains(&needle))
+            || self
+                .verified_host
+                .as_deref()
+                .is_some_and(|h| h.to_lowercase().contains(&needle))
+            || self
+                .stale_reason
+                .as_deref()
+                .is_some_and(|r| r.to_lowercase().contains(&needle))
+            || (self.stale_reason.is_some() && "stale".contains(&needle))
+    }
+
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+    pub(crate) fn provenance_line(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(cap) = self
+            .applies_to_capability
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("Requires {cap}"));
+        }
+        if let Some(vhost) = self.verified_host.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(format!("Verified on {vhost}"));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
     }
 
     pub(crate) fn edit_target(&self) -> Option<EditTarget> {
