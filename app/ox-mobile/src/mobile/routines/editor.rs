@@ -458,6 +458,7 @@ impl Mobile {
                     .unwrap_or(Route::CODEX_SUBSCRIPTION),
             };
             RoutineDefinition {
+                steps: vec![],
                 id: String::new(),
                 revision: 0,
                 title: String::new(),

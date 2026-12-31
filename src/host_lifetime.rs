@@ -365,6 +365,14 @@ impl HostLink {
                     if routine && !supports("routines") {
                         return Err("Update the OX session host to manage routines.".into());
                     }
+                    if routine
+                        && !supports("multi_stage_routines")
+                        && frame["call"]["request"]["definition"]["steps"]
+                            .as_array()
+                            .is_some_and(|steps| !steps.is_empty())
+                    {
+                        return Err("Update the OX session host to save routine steps.".into());
+                    }
                     let supports_gates = supports("routine_gates");
                     if routine && !supports_gates {
                         let req = &frame["call"]["request"];

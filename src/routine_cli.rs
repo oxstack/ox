@@ -11,8 +11,8 @@ const USAGE: &str = "Usage: ox routine [--host HOST] [--json] COMMAND
 
   list [--project ID]          List routines, optionally in a registered project
   inspect ID                  Show the saved definition and run history
-  create                      Save a new definition from a JSON object on stdin
-  edit                        Save a changed definition from a JSON object on stdin
+  create                      Save a new definition from a JSON or TOML on stdin
+  edit                        Save a changed definition from a JSON or TOML on stdin
   pause ID REVISION           Pause future triggers
   resume ID REVISION          Enable future triggers
   archive ID REVISION         Archive a routine
@@ -35,8 +35,48 @@ before using recover. The local OX host owns routines by default. Use --host
 with the ID or name of a paired owner.
 
 Use --json for the full host response, including the current definition when an
-edit conflicts. Create, edit, preview and emit take JSON from stdin.";
+edit conflicts. Create and edit accept JSON or TOML with [[steps]]. Preview and emit take JSON.";
 
+fn parse_toml_definition(input: &str) -> Result<Value, RelayError> {
+    fn convert(value: &toml_edit::Value) -> Value {
+        use toml_edit::Value as T;
+        match value {
+            T::String(s) => json!(s.value()),
+            T::Integer(n) => json!(n.value()),
+            T::Float(n) => json!(n.value()),
+            T::Boolean(b) => json!(b.value()),
+            T::Datetime(d) => json!(d.value().to_string()),
+            T::Array(a) => Value::Array(a.iter().map(convert).collect()),
+            T::InlineTable(t) => Value::Object(
+                t.iter()
+                    .map(|(key, v)| (key.to_owned(), convert(v)))
+                    .collect(),
+            ),
+        }
+    }
+    let doc = input.parse::<toml_edit::DocumentMut>()?;
+    Ok(convert(&toml_edit::Value::InlineTable(
+        doc.into_table().into_inline_table(),
+    )))
+}
+#[test]
+fn declarative_steps_are_sent_as_an_ordered_array() {
+    let v = parse_toml_definition(
+        r#"
+ title="Release"
+ [primary.route]
+ runtime="codex"
+ [[steps]]
+ name="build"
+ [[steps]]
+ name="review"
+ after=["build"]
+ "#,
+    )
+    .unwrap();
+    assert_eq!(v["steps"][1]["after"][0], "build");
+    assert_eq!(v["primary"]["route"]["runtime"], "codex");
+}
 pub(crate) fn print_usage() {
     println!("{USAGE}");
 }
@@ -88,7 +128,15 @@ pub(crate) async fn run(args: &[OsString]) -> Result<u8, RelayError> {
         if input.len() as u64 == crate::ps::MAX_FRAME {
             return Err("Routine input exceeds the OX host frame size.".into());
         }
-        Some(serde_json::from_slice(&input)?)
+        Some(
+            if matches!(command.as_slice(), ["create" | "edit"])
+                && input.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{')
+            {
+                parse_toml_definition(std::str::from_utf8(&input)?)?
+            } else {
+                serde_json::from_slice(&input)?
+            },
+        )
     } else {
         None
     };

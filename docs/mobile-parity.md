@@ -5,6 +5,54 @@ for each capability the browser phone client provides today, either the native
 client owns it and has a place in the headless-first order, or there is a
 specific reason it stays elsewhere.
 
+## Fleet, Evidence and routine steps
+
+In the Desktop workbench header or the phone's conversation tools, open
+**Run on…**. Select at least two host, route and model combinations. Enter
+a prompt and run it across the fleet or choose **Explore alternatives**.
+Each worker starts from the same Git checkpoint, including eligible dirty
+and untracked files. Checkpoint exclusions and paired checkout policy apply.
+Inspect a candidate, send steering text, cancel it or open its local session.
+Linked sessions remain accessible through the paired host.
+
+Compare changed files, additions, deletions and evidence. **Apply winner**
+saves a rewind checkpoint first. Cherry-picking limits the change to the
+selected paths. If the checkout has changed since launch, the host reports a
+conflict. Inspect the current work before deciding whether to rewind.
+After an interrupted run, inspect workers before launching replacements.
+
+**Evidence** separates host command exits from assistant claims. Project
+actions, routine gates and supported command execution events contribute
+facts. A changed Git tree marks older evidence stale on refresh. Claims
+without a matching command remain unverified. Evidence is advisory and
+never gates sends, pushes or application of a candidate.
+
+Use `ox routine create` or `ox routine edit` with JSON or TOML on stdin.
+For example, append these tables to a TOML routine definition.
+
+```toml
+[[steps]]
+name = "build"
+instructions = "Build the application and report the result."
+
+[[steps]]
+name = "review"
+after = ["build"]
+instructions = "Review the build result and identify remaining work."
+```
+
+The host runs steps sequentially in dependency order. Each step receives
+the outputs of its declared dependencies. Names must be unique and cycles
+are rejected. A step may override the primary route and access, select a
+worker host or placement, and declare a gate command under the routine's
+verified gate authority. Desktop and Mobile show the pipeline in Routines.
+
+Hosts advertise `fleet`, `evidence_board` and `multi_stage_routines`
+independently. Check for each capability before sending new requests.
+Host defaults are 8 nodes per run (`OX_FLEET_MAX_NODES`), 64 retained runs
+(`OX_FLEET_RUNS_MAX`) and 128 evidence records (`OX_EVIDENCE_BOARDS_MAX`).
+Set the corresponding variable to 0 for unlimited capacity.
+
 ## Where the rows come from
 
 Issue #95 reviews the handoff plan “OX Mobile to PWA retirement”

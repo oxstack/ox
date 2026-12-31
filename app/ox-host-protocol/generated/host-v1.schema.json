@@ -287,6 +287,40 @@
         {
           "additionalProperties": false,
           "properties": {
+            "fleet": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "$ref": "#/$defs/FleetAction"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "fleet"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "evidence": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "evidence"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "generate_review_guide": {
               "maxItems": 2,
               "minItems": 2,
@@ -1731,6 +1765,15 @@
       ],
       "type": "object"
     },
+    "ClaimStatus": {
+      "enum": [
+        "verified_by_fact",
+        "unverified",
+        "stale",
+        "contradicted"
+      ],
+      "type": "string"
+    },
     "Client": {
       "oneOf": [
         {
@@ -3014,6 +3057,183 @@
       ],
       "type": "object"
     },
+    "EvidenceBoard": {
+      "properties": {
+        "claims": {
+          "items": {
+            "$ref": "#/$defs/EvidenceClaim"
+          },
+          "type": "array"
+        },
+        "facts": {
+          "items": {
+            "$ref": "#/$defs/EvidenceFact"
+          },
+          "type": "array"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "snapshot_fingerprint": {
+          "type": "string"
+        },
+        "thread_id": {
+          "type": "string"
+        },
+        "updated_at": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "scope",
+        "thread_id",
+        "snapshot_fingerprint",
+        "facts",
+        "claims",
+        "updated_at"
+      ],
+      "type": "object"
+    },
+    "EvidenceClaim": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "matched_fact_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recorded_at": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "route": {
+          "$ref": "#/$defs/Route"
+        },
+        "source_turn_id": {
+          "type": "string"
+        },
+        "statement": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/ClaimStatus"
+        }
+      },
+      "required": [
+        "id",
+        "source_turn_id",
+        "route",
+        "statement",
+        "status",
+        "recorded_at"
+      ],
+      "type": "object"
+    },
+    "EvidenceFact": {
+      "properties": {
+        "artifact_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "command": {
+          "type": "string"
+        },
+        "duration_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "exit_code": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "failed": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "host_id": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/FactKind"
+        },
+        "passed": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "recorded_at": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "snapshot_fingerprint": {
+          "type": "string"
+        },
+        "stale": {
+          "type": "boolean"
+        },
+        "summary": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "host_id",
+        "snapshot_fingerprint",
+        "kind",
+        "command",
+        "exit_code",
+        "duration_ms",
+        "summary",
+        "recorded_at",
+        "stale"
+      ],
+      "type": "object"
+    },
+    "EvidenceSummary": {
+      "properties": {
+        "failed": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stale": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "verified": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "verified",
+        "failed",
+        "stale"
+      ],
+      "type": "object"
+    },
     "ExternalCaller": {
       "additionalProperties": false,
       "description": "A worker gateway the host does not run, such as `ox claude` in a terminal.\nThe host can verify only the OS user. `launch` is a random token private to\nthat gateway; the host keeps only its digest. `session` is the native session\nthe gateway has observed, from its resume arguments or the stock client's own\nMCP request metadata.",
@@ -3052,6 +3272,369 @@
       ],
       "type": "object"
     },
+    "FactKind": {
+      "enum": [
+        "test_run",
+        "build",
+        "command",
+        "diff_check",
+        "screenshot"
+      ],
+      "type": "string"
+    },
+    "FleetAction": {
+      "oneOf": [
+        {
+          "enum": [
+            "list"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "evidence": {
+              "properties": {
+                "node": {
+                  "type": "string"
+                },
+                "run": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "run",
+                "node"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "evidence"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "start": {
+              "properties": {
+                "kind": {
+                  "$ref": "#/$defs/FleetKind"
+                },
+                "prompt": {
+                  "type": "string"
+                },
+                "targets": {
+                  "items": {
+                    "$ref": "#/$defs/FleetTarget"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "kind",
+                "prompt",
+                "targets"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "start"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "cancel": {
+              "properties": {
+                "node": {
+                  "type": "string"
+                },
+                "run": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "run",
+                "node"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "cancel"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "steer": {
+              "properties": {
+                "node": {
+                  "type": "string"
+                },
+                "run": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "run",
+                "node",
+                "text"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "steer"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "apply": {
+              "properties": {
+                "files": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "node": {
+                  "type": "string"
+                },
+                "run": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "run",
+                "node",
+                "files"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "apply"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "FleetDiffStats": {
+      "properties": {
+        "deletions": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "files": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "files_changed": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "insertions": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "files_changed",
+        "insertions",
+        "deletions",
+        "files"
+      ],
+      "type": "object"
+    },
+    "FleetKind": {
+      "enum": [
+        "fan_out",
+        "parallel_futures"
+      ],
+      "type": "string"
+    },
+    "FleetNode": {
+      "properties": {
+        "access": {
+          "$ref": "#/$defs/Access"
+        },
+        "diff_stats": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FleetDiffStats"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "elapsed_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "evidence_summary": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EvidenceSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "host": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "review_note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "route": {
+          "$ref": "#/$defs/Route"
+        },
+        "status": {
+          "$ref": "#/$defs/FleetStatus"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "worker_session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "worktree_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "host",
+        "route",
+        "access",
+        "status",
+        "summary",
+        "elapsed_ms"
+      ],
+      "type": "object"
+    },
+    "FleetRun": {
+      "properties": {
+        "base_checkpoint_ref": {
+          "type": "string"
+        },
+        "created_at": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/FleetKind"
+        },
+        "nodes": {
+          "items": {
+            "$ref": "#/$defs/FleetNode"
+          },
+          "type": "array"
+        },
+        "parent_scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "parent_thread_id": {
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "snapshot_fingerprint": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/FleetStatus"
+        },
+        "updated_at": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "winner_node_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "parent_scope",
+        "parent_thread_id",
+        "prompt",
+        "snapshot_fingerprint",
+        "base_checkpoint_ref",
+        "nodes",
+        "status",
+        "created_at",
+        "updated_at"
+      ],
+      "type": "object"
+    },
+    "FleetStatus": {
+      "enum": [
+        "queued",
+        "running",
+        "waiting_for_operator",
+        "completed",
+        "failed",
+        "cancelled"
+      ],
+      "type": "string"
+    },
     "FleetSummary": {
       "description": "A host's fleet card: the counts its live catalog shows, without the catalog. The\ncatalog snapshot this replaces carries every session's detail; this is a few\nhundred bytes.",
       "properties": {
@@ -3083,6 +3666,31 @@
       },
       "required": [
         "activity"
+      ],
+      "type": "object"
+    },
+    "FleetTarget": {
+      "properties": {
+        "access": {
+          "$ref": "#/$defs/Access"
+        },
+        "host": {
+          "type": "string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "route": {
+          "$ref": "#/$defs/Route"
+        }
+      },
+      "required": [
+        "host",
+        "route",
+        "access"
       ],
       "type": "object"
     },
@@ -5587,6 +6195,56 @@
         {
           "additionalProperties": false,
           "properties": {
+            "Fleet": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "items": {
+                    "$ref": "#/$defs/FleetRun"
+                  },
+                  "type": "array"
+                },
+                {
+                  "items": {
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "prefixItems": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ],
+                    "type": "array"
+                  },
+                  "type": "array"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "Fleet"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Evidence": {
+              "$ref": "#/$defs/EvidenceBoard"
+            }
+          },
+          "required": [
+            "Evidence"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "Guide": {
               "$ref": "#/$defs/ReviewGuide"
             }
@@ -5784,6 +6442,12 @@
               "type": "null"
             }
           ]
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/RoutineStep"
+          },
+          "type": "array"
         },
         "title": {
           "type": "string"
@@ -6139,6 +6803,12 @@
         "status": {
           "$ref": "#/$defs/RoutineStatus"
         },
+        "step_results": {
+          "items": {
+            "$ref": "#/$defs/StepResult"
+          },
+          "type": "array"
+        },
         "thread": {
           "type": [
             "string",
@@ -6189,6 +6859,66 @@
         "interrupted"
       ],
       "type": "string"
+    },
+    "RoutineStep": {
+      "properties": {
+        "access": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Access"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "after": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "gate_command": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "instructions": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "placement": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "route": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Route"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "instructions"
+      ],
+      "type": "object"
     },
     "RoutineSubscription": {
       "properties": {
@@ -7645,6 +8375,28 @@
       },
       "required": [
         "type"
+      ],
+      "type": "object"
+    },
+    "StepResult": {
+      "properties": {
+        "attempts": {
+          "items": {
+            "$ref": "#/$defs/RoutineAttempt"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "output": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "output",
+        "attempts"
       ],
       "type": "object"
     },

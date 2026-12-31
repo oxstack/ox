@@ -247,7 +247,7 @@ impl Smoke {
                 terminal: shown,
                 can_submit: shown,
                 running: false,
-                // The private question editor uses a GPUI field. UIKit's
+                // Fleet and side chat use GPUI fields. UIKit's
                 // terminal line never inherits the conversation draft.
                 queue_next: false,
                 editing: false,

@@ -80,6 +80,8 @@ actions! {
     ReadItems(String,Option<(String,String)>)=>Target::Host,
     Checkpoint(String,String,crate::host_protocol::CheckpointOperation)=>Target::Host,
     ReadGitDiff(Option<String>,crate::host_protocol::GitDiffScope)=>Target::Host,
+Fleet(String,Box<crate::fleet::FleetAction>)=>Target::Host,
+Evidence(String)=>Target::Host,
 GenerateReviewGuide(String,Box<crate::review_guide::ReviewGuideRequest>)=>Target::Host,
 CancelReviewGuide(String)=>Target::Host,
 AskSideChat(String,Box<crate::side_chat::SideChatRequest>)=>Target::Host,
@@ -228,7 +230,9 @@ impl Store {
                     "Turn checkpoints require the OX session host.",
                 ));
             }
-            Action::GenerateReviewGuide(..)
+            Action::Fleet(..)
+            | Action::Evidence(_)
+            | Action::GenerateReviewGuide(..)
             | Action::CancelReviewGuide(_)
             | Action::AskSideChat(..)
             | Action::CancelSideChat(_)
@@ -307,6 +311,7 @@ impl Action {
             side_chat::{valid_model, valid_route},
         };
         let (route, model) = match self {
+            Self::Fleet(_, r) => return r.valid(listed),
             Self::GenerateReviewGuide(_, r) => {
                 let checkpoint = matches!(r.scope, GitDiffScope::Checkpoint { .. });
                 if !git
@@ -331,6 +336,8 @@ impl Action {
     }
     pub fn review_capability(&self) -> Option<&'static str> {
         match self {
+            Self::Fleet(..) => Some(crate::host_protocol::FLEET_CAPABILITY),
+            Self::Evidence(_) => Some(crate::host_protocol::EVIDENCE_BOARD_CAPABILITY),
             Self::GenerateReviewGuide(..) | Self::CancelReviewGuide(_) => {
                 Some(crate::host_protocol::REVIEW_GUIDE_CAPABILITY)
             }

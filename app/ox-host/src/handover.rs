@@ -37,25 +37,28 @@ pub(crate) fn version() -> &'static str {
 pub(crate) fn starts_work(action: &Action) -> bool {
     matches!(
         action,
-        Action::GenerateReviewGuide(..)
-            | Action::AskSideChat(..)
-            | Action::Submit(_)
-            | Action::SendText(..)
-            | Action::QueuePrompt(..)
-            | Action::PromoteQueuedPrompt(..)
-            | Action::SendImages(..)
-            | Action::StartWorker(_)
-            | Action::StartHandoff(_)
-            | Action::Checkpoint(..)
-            | Action::MoveSession(_)
-            | Action::InjectHandoff(..)
-            | Action::ExecuteCommand(_)
-            | Action::NativeCommand(..)
-            | Action::PaletteCommand(..)
-            | Action::WatchPr(..)
-            | Action::InvestigatePr(_)
-            | Action::CompactThread(_)
-    )
+        Action::Fleet(_,op) if op.starts_work())
+        || matches!(
+            action,
+            Action::GenerateReviewGuide(..)
+                | Action::AskSideChat(..)
+                | Action::Submit(_)
+                | Action::SendText(..)
+                | Action::QueuePrompt(..)
+                | Action::PromoteQueuedPrompt(..)
+                | Action::SendImages(..)
+                | Action::StartWorker(_)
+                | Action::StartHandoff(_)
+                | Action::Checkpoint(..)
+                | Action::MoveSession(_)
+                | Action::InjectHandoff(..)
+                | Action::ExecuteCommand(_)
+                | Action::NativeCommand(..)
+                | Action::PaletteCommand(..)
+                | Action::WatchPr(..)
+                | Action::InvestigatePr(_)
+                | Action::CompactThread(_)
+        )
 }
 
 pub(crate) fn record(dir: &Path, reason: &str, running: usize) -> io::Result<()> {

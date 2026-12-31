@@ -784,7 +784,9 @@ impl Access {
                     Action::DismissError(id) => {
                         approval.is_none() && !id.is_empty() && id.len() <= 512
                     }
-                    Action::GenerateReviewGuide(id, _)
+                    Action::Fleet(id, _)
+                    | Action::Evidence(id)
+                    | Action::GenerateReviewGuide(id, _)
                     | Action::CancelReviewGuide(id)
                     | Action::AskSideChat(id, _)
                     | Action::CancelSideChat(id)
@@ -2279,6 +2281,8 @@ mod tests {
                 ox_desk_core::host_protocol::GIT_DIFF_SCOPES_CAPABILITY.into(),
                 ox_desk_core::host_protocol::REVIEW_GUIDE_CAPABILITY.into(),
                 ox_desk_core::host_protocol::SIDE_CHAT_CAPABILITY.into(),
+                ox_desk_core::host_protocol::FLEET_CAPABILITY.into(),
+                ox_desk_core::host_protocol::EVIDENCE_BOARD_CAPABILITY.into(),
             ],
             host: None,
         };
@@ -2297,6 +2301,11 @@ mod tests {
         for action in [
             Action::CancelReviewGuide("lead".into()),
             Action::CloseSideChat("lead".into()),
+            Action::Fleet(
+                "lead".into(),
+                Box::new(ox_desk_core::fleet::FleetAction::List),
+            ),
+            Action::Evidence("lead".into()),
         ] {
             let Client::Act { scope, .. } = &req else {
                 unreachable!()

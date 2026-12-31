@@ -504,6 +504,7 @@ impl Library {
             .unwrap_or(Route::CODEX_SUBSCRIPTION);
         self.edit(
             RoutineDefinition {
+                steps: vec![],
                 id: String::new(),
                 revision: 0,
                 title: String::new(),
@@ -691,6 +692,22 @@ impl Library {
                             .child(definition.title.clone()),
                     )
                     .child(small(p, definition.trigger()))
+                    .children(
+                        definition
+                            .pipeline(self.latest(&definition.id))
+                            .into_iter()
+                            .map(|(s, status)| {
+                                row()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(crate::kit::status_badge(
+                                        p,
+                                        status_color(p, status),
+                                        status_label(status),
+                                    ))
+                                    .child(small(p, s))
+                            }),
+                    )
                     .when_some(self.next.get(&definition.id), |header, time| {
                         header.child(small(p, format!("Next run · {}", datetime(*time))))
                     })

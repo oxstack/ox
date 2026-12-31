@@ -521,7 +521,9 @@ fn trim_allocator() {
 
 fn action_thread(action: &Action) -> Option<&str> {
     match action {
-        Action::GenerateReviewGuide(id, _)
+        Action::Fleet(id, _)
+        | Action::Evidence(id)
+        | Action::GenerateReviewGuide(id, _)
         | Action::CancelReviewGuide(id)
         | Action::AskSideChat(id, _)
         | Action::CancelSideChat(id)
@@ -601,6 +603,7 @@ pub(crate) struct Engine {
     worker_result_seq: u64,
     receipts: Receipts,
     reviews: review_guide::Jobs,
+    fleet: fleet::Fleet,
     action_journal: crate::action_journal::Journal,
     notice_attempts: HashMap<u64, Instant>,
     notice_history: HashMap<u64, notices::HistoryPage>,
@@ -667,6 +670,8 @@ mod linked_shell;
 mod maintenance;
 mod placement;
 use placement::HostQuery;
+pub(crate) mod evidence;
+pub(crate) mod fleet;
 mod mode_requests;
 mod move_receive;
 mod move_send;
@@ -817,6 +822,7 @@ impl Engine {
             worker_result_seq: 0,
             receipts: Receipts::default(),
             reviews: Default::default(),
+            fleet: fleet::Fleet::open(dir)?,
             action_journal: crate::action_journal::Journal::open(dir)?,
             notice_attempts: HashMap::new(),
             notice_history: HashMap::new(),
@@ -914,6 +920,7 @@ impl Engine {
                     // Rolling retirement also drains without an exec target.
                     running == 0
                         && self.reviews.is_empty()
+                        && self.fleet.active() == 0
                         && !self.running.values().any(Live::has_pending_promotion)
                         && self.subprocs.active_count() == 0
                 };
@@ -954,6 +961,7 @@ impl Engine {
                         .then_some(self.next_resources),
                 )
                 .chain(self.forward_deadline())
+                .chain(self.fleet.deadline())
                 .chain(self.held_alerts.iter().map(|held| held.due))
                 .chain((!self.ledger.data.routines.is_empty()).then_some(self.routine_clock.next))
                 .chain(Some(self.next_reap))
@@ -1033,6 +1041,7 @@ impl Engine {
                     }
                     self.poll_forwarded(now)?;
                     self.poll_routines(now)?;
+                    self.poll_fleet(now)?;
                     self.raise_held_alerts(now)?;
                     {
                         self.next_move_check = now + source_moves::CHECK_EVERY;
@@ -1433,6 +1442,9 @@ impl Engine {
                     wire::WORKSPACE_FILE_LITERALS,
                     wire::WORKSPACE_FILE_PNG,
                     wire::GIT_DIFF_SCOPES_CAPABILITY,
+                    wire::FLEET_CAPABILITY,
+                    wire::EVIDENCE_BOARD_CAPABILITY,
+                    wire::MULTI_STAGE_ROUTINES_CAPABILITY,
                     wire::REVIEW_GUIDE_CAPABILITY,
                     wire::SIDE_CHAT_CAPABILITY,
                     wire::PR_WATCH_CAPABILITY,
@@ -5810,6 +5822,7 @@ impl Engine {
         if live.opening.is_none() {
             live.fork_origin = None;
         }
+        self.observe_evidence(scope, &changes);
         for (client, frame) in &created {
             self.action_journal.observe(scope, frame)?;
             if *client == routines::ROUTINE_CLIENT {
@@ -6104,6 +6117,7 @@ impl Engine {
     /// connected scope.
     fn pending_sends(&self) -> usize {
         self.reviews.len()
+            + self.fleet.active()
             + self
                 .running
                 .values()
@@ -6148,7 +6162,8 @@ impl Engine {
     /// drain as soon as the turn finishes or starts, and an accepted send that
     /// has not become a turn needs the same room to become one.
     fn forced_grace(&self) -> Duration {
-        if !self.reviews.is_empty()
+        if self.fleet.active() > 0
+            || !self.reviews.is_empty()
             || self.running_turns() > 0
             || self.pending_turns() > 0
             || self.subprocs.active_count() > 0

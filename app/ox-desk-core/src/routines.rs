@@ -34,7 +34,22 @@ impl RoutineCheckout {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RoutineStep {
+    pub name: String,
+    pub route: Option<Route>,
+    pub host: Option<String>,
+    pub placement: Option<String>,
+    #[serde(default)]
+    pub after: Vec<String>,
+    pub instructions: String,
+    pub access: Option<Access>,
+    pub gate_command: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RoutineDefinition {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<RoutineStep>,
     #[serde(default)]
     pub id: String,
     #[serde(default)]
@@ -156,6 +171,21 @@ fn weekdays_label(weekdays: &[u8]) -> String {
     }
 }
 
+impl RoutineStep {
+    pub fn resolved_access(&self, primary: &RoutineRoute) -> Access {
+        self.access.unwrap_or_else(|| {
+            let runtime = self.route.as_ref().unwrap_or(&primary.route).runtime;
+            if runtime == primary.route.runtime {
+                primary.access
+            } else {
+                crate::modes::Level::of(primary.route.runtime, primary.access)
+                    .map(|level| level.preset(runtime))
+                    .unwrap_or(primary.access)
+            }
+        })
+    }
+}
+
 impl RoutineDefinition {
     /// Everything that starts it, the same on Desktop and on the phone.
     pub fn trigger(&self) -> String {
@@ -266,10 +296,14 @@ impl RoutineRequest {
         }
     }
 
+    pub fn uses_steps(&self) -> bool {
+        matches!(self,Self::Save{definition} if !definition.steps.is_empty())
+    }
     pub fn uses_gates_or_worktree(&self) -> bool {
         match self {
             Self::Save { definition } => {
-                definition.checkout == RoutineCheckout::Worktree
+                definition.has_step_gate()
+                    || definition.checkout == RoutineCheckout::Worktree
                     || definition
                         .gate_command
                         .as_deref()
@@ -305,7 +339,7 @@ impl RoutineResponse {
         let supports =
             |route: &RoutineRoute| crate::host_protocol::supports_route(version, &route.route);
         self.definitions.retain(|definition| {
-            if supports(&definition.primary) && definition.backup.as_ref().is_none_or(supports) {
+            if definition.execution_routes().all(|route| supports(&route)) {
                 return true;
             }
             self.runs.retain(|run| run.routine != definition.id);
@@ -358,6 +392,8 @@ impl RoutineResponse {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RoutineRun {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_results: Vec<StepResult>,
     pub id: String,
     pub routine: String,
     pub revision: u64,
@@ -683,5 +719,139 @@ mod tests {
         assert_eq!(resp.definitions[0].gate_command, None);
         assert_eq!(resp.definitions[0].gate_timeout_seconds, None);
         assert!(RoutineStatus::SkippedByGate.terminal());
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct StepResult {
+    pub name: String,
+    pub output: String,
+    pub attempts: Vec<RoutineAttempt>,
+}
+impl RoutineDefinition {
+    pub fn has_gate(&self) -> bool {
+        self.gate_command
+            .as_ref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self.has_step_gate()
+    }
+    pub fn has_step_gate(&self) -> bool {
+        self.steps.iter().any(|s| s.gate_command.is_some())
+    }
+    pub fn ordered_steps(&self) -> Result<Vec<RoutineStep>, String> {
+        let mut names = std::collections::BTreeSet::new();
+        for step in &self.steps {
+            if step.name.trim().is_empty()
+                || step.name != step.name.trim()
+                || !names.insert(&step.name)
+            {
+                return Err(format!(
+                    "Expected unique, non-empty step names. Check '{}'.",
+                    step.name
+                ));
+            }
+            if step.instructions.trim().is_empty()
+                || step.instructions.contains('\0')
+                || step.name.chars().any(char::is_control)
+                || step
+                    .gate_command
+                    .as_ref()
+                    .is_some_and(|g| g.trim().is_empty() || g.len() > 8192 || g.contains('\0'))
+                || step.host.is_some() && step.placement.is_some()
+                || step
+                    .host
+                    .iter()
+                    .chain(&step.placement)
+                    .any(|s| s.trim().is_empty())
+            {
+                return Err(format!(
+                    "Invalid instructions, gate or placement for step {}",
+                    step.name
+                ));
+            }
+            let route = step.route.as_ref().unwrap_or(&self.primary.route);
+            if !Access::choices(route.runtime).contains(&step.resolved_access(&self.primary))
+                || !crate::side_chat::valid_route(route, true)
+            {
+                return Err(format!("Invalid access or route for step {}", step.name));
+            }
+        }
+        let mut ordered = Vec::new();
+        for step in &self.steps {
+            for dep in &step.after {
+                let Some(parent) = self.steps.iter().find(|s| s.name == *dep) else {
+                    return Err(format!("Unknown dependency {dep} for {}", step.name));
+                };
+                let ceiling = |s: &RoutineStep| {
+                    crate::memory::route_sensitivity_ceiling(
+                        s.route.as_ref().unwrap_or(&self.primary.route),
+                    )
+                };
+                if ceiling(parent) > ceiling(step)
+                    || (ceiling(parent) == ox_memory::Sensitivity::LocalOnly
+                        && (step.host.as_deref().is_some_and(|h| h != "parent")
+                            || step.placement.is_some()))
+                {
+                    return Err(format!(
+                        "Step {} cannot receive sensitive output from {dep}",
+                        step.name
+                    ));
+                }
+            }
+        }
+        let mut done = std::collections::BTreeSet::new();
+        while ordered.len() < self.steps.len() {
+            let Some(step) = self
+                .steps
+                .iter()
+                .find(|s| !done.contains(&s.name) && s.after.iter().all(|d| done.contains(d)))
+            else {
+                return Err("Cycle in routine step dependencies".into());
+            };
+            done.insert(&step.name);
+            ordered.push(step.clone())
+        }
+        Ok(ordered)
+    }
+}
+
+impl RoutineDefinition {
+    pub fn pipeline(&self, run: Option<&RoutineRun>) -> Vec<(String, RoutineStatus)> {
+        let run = run.filter(|r| r.revision == self.revision);
+        self.steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let status = match run {
+                    Some(r) if i < r.step_results.len() => RoutineStatus::Completed,
+                    Some(r) if i == r.step_results.len() => r.status,
+                    _ => RoutineStatus::Queued,
+                };
+                let deps = if s.after.is_empty() {
+                    String::new()
+                } else {
+                    format!(" after {}", s.after.join(", "))
+                };
+                (format!("{}. {}{}", i + 1, s.name, deps), status)
+            })
+            .collect()
+    }
+}
+impl RoutineDefinition {
+    pub fn execution_routes(&self) -> impl Iterator<Item = RoutineRoute> + '_ {
+        std::iter::once(&self.primary)
+            .chain(&self.backup)
+            .cloned()
+            .chain(self.steps.iter().map(|s| {
+                RoutineRoute {
+                    route: s
+                        .route
+                        .clone()
+                        .unwrap_or_else(|| self.primary.route.clone()),
+                    access: s.resolved_access(&self.primary),
+                    model: None,
+                }
+            }))
     }
 }

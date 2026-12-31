@@ -212,6 +212,13 @@ async fn forward_routine(
         .any(|value| value == ox_desk_core::routines::ROUTINE_GATES_CAPABILITY);
     let client_supports_gates =
         client_capabilities.contains(ox_desk_core::routines::ROUTINE_GATES_CAPABILITY);
+    if request.uses_steps()
+        && !host_capabilities
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::MULTI_STAGE_ROUTINES_CAPABILITY)
+    {
+        return Ok(json!({"error":"Update this host to use routine steps."}));
+    }
     if !host_supports_gates && request.uses_gates_or_worktree() {
         return Ok(
             json!({"error": "Update OX on this host to use routine gate commands or per-run worktrees."}),

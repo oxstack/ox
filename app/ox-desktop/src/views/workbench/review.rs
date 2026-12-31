@@ -19,6 +19,7 @@ use ox_desk_core::{
     transcript::item::FileChange,
 };
 use std::{collections::HashMap, path::PathBuf};
+mod boards;
 mod patch;
 mod tour;
 use patch::{Excerpt, Selection, SplitCell, SplitKind, SplitRow};
@@ -133,6 +134,7 @@ pub(super) struct ReviewPane {
         ox_desk_core::review_guide::ReviewGuideStep,
         ScrollAnchor,
     )>,
+    fleet_input: HashMap<String, Entity<InputState>>,
     chat_input: HashMap<String, Entity<InputState>>,
     pub(super) open: bool,
     pub(super) scope: ReviewScope,

@@ -1104,6 +1104,7 @@ impl Ledger {
             Err(e) if e.kind() == io::ErrorKind::NotFound => RoutineGatesSidecar::default(),
             Err(e) => return Err(e),
         };
+        restore_steps(dir, &mut data)?;
         let queues = match File::open(dir.join(QUEUES)) {
             Ok(file) => serde_json::from_reader(BufReader::new(file))?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
@@ -1344,6 +1345,7 @@ impl Ledger {
         // 2. Commit `ownership-v1.json` (with inline `gate_aware_revision` markers).
         write_atomic(&self.path, &ledger_bytes)?;
         sync_dir(state_dir)?;
+        save_steps(state_dir, &self.data)?;
         #[cfg(test)]
         {
             writes_completed += 1;
@@ -1401,6 +1403,89 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_atomic(path, bytes)?;
     sync_dir(path.parent().expect("state directory"))
+}
+
+pub(crate) const STEPS: &str = "routine-steps-v1.json";
+fn save_steps(dir: &Path, data: &Owned) -> io::Result<()> {
+    let mut saves = std::collections::BTreeMap::new();
+    for def in data
+        .routines
+        .definitions
+        .values()
+        .chain(data.routines.revisions.values().flatten())
+        .filter(|d| !d.steps.is_empty())
+    {
+        saves.insert(
+            format!("def:{}:{}", def.id, def.revision),
+            serde_json::json!({"steps":def.steps,"authority":def.gate_authorized_by}),
+        );
+    }
+    for e in data
+        .routines
+        .runs
+        .iter()
+        .filter(|e| !e.definition.steps.is_empty())
+    {
+        saves.insert(
+            format!("run:{}", e.run.id),
+            serde_json::json!({
+            "steps":e.definition.steps, "results":e.run.step_results,
+            "authority":e.definition.gate_authorized_by, "job":e.step_job,
+            "sensitivity":e.step_sensitivity,
+            }),
+        );
+    }
+    if saves.is_empty() {
+        return Ok(());
+    }
+    let path = dir.join(STEPS);
+    let old = crate::engine::review_guide::read_records(&path)?;
+    saves.retain(|k, v| old.get(k).is_none_or(|r| r["value"] != *v));
+    if saves.is_empty() {
+        return Ok(());
+    }
+    crate::engine::review_guide::update(&path, |entries| {
+        for (key, v) in saves {
+            let row = entries.entry(key).or_insert_with(|| serde_json::json!({}));
+            row["updated"] = crate::engine::fleet::now().into();
+            row["value"] = v;
+        }
+    })
+}
+fn restore_steps(dir: &Path, data: &mut Owned) -> io::Result<()> {
+    let rows = crate::engine::review_guide::read_records(&dir.join(STEPS))?;
+    let restore = |def: &mut ox_desk_core::routines::RoutineDefinition,
+                   row: &serde_json::Value|
+     -> io::Result<()> {
+        def.steps = serde_json::from_value(row["steps"].clone())?;
+        def.gate_authorized_by = serde_json::from_value(row["authority"].clone())?;
+        Ok(())
+    };
+    for d in data
+        .routines
+        .definitions
+        .values_mut()
+        .chain(data.routines.revisions.values_mut().flatten())
+    {
+        if d.steps.is_empty()
+            && let Some(row) = rows.get(&format!("def:{}:{}", d.id, d.revision))
+        {
+            restore(d, &row["value"])?
+        }
+    }
+    for e in &mut data.routines.runs {
+        if e.definition.steps.is_empty()
+            && let Some(row) = rows.get(&format!("run:{}", e.run.id))
+        {
+            restore(&mut e.definition, &row["value"])?;
+            e.run.step_results = serde_json::from_value(row["value"]["results"].clone())?;
+            e.step_job = serde_json::from_value(row["value"]["job"].clone())?;
+            if let Some(levels) = row["value"].get("sensitivity") {
+                e.step_sensitivity = serde_json::from_value(levels.clone())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1900,6 +1985,7 @@ mod tests {
 
         db.change(|data| {
             let def = RoutineDefinition {
+                steps: vec![],
                 id: String::new(),
                 revision: 0,
                 title: "Hourly triage".into(),
@@ -2111,6 +2197,7 @@ mod tests {
 
         db.change(|data| {
             let def = RoutineDefinition {
+                steps: vec![],
                 id: String::new(),
                 revision: 0,
                 title: "Queued gated routine".into(),
@@ -2336,6 +2423,7 @@ mod tests {
         // Revision 1 (no gate) -> Revision 2 (gate + worktree configured on gate-aware host).
         db.change(|data| {
             let rev1_def = RoutineDefinition {
+                steps: vec![],
                 id: String::new(),
                 revision: 0,
                 title: "Nightly audit".into(),
@@ -2669,6 +2757,7 @@ mod tests {
             };
 
         let make_base_def = |folder: PathBuf, title: &str| RoutineDefinition {
+            steps: vec![],
             id: String::new(),
             revision: 0,
             title: title.into(),

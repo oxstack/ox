@@ -5,6 +5,8 @@
 /// The layers that can cover the screen itself.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Layers {
+    pub(crate) fleet: bool,
+    pub(crate) evidence: bool,
     pub(crate) review_sheet: bool,
     pub(crate) cabinet: bool,
     pub(crate) session_actions: bool,
@@ -30,6 +32,8 @@ pub(crate) enum Step {
     /// A request owns this screen, or an edit is open: Back stays in the app
     /// and changes nothing.
     Held,
+    Fleet,
+    Evidence,
     ReviewSheet,
     Cabinet,
     SessionActions,
@@ -53,6 +57,8 @@ pub(crate) enum Step {
 pub(crate) fn next(layers: Layers, leaves_screen: bool, held: bool) -> Option<Step> {
     let step = [
         (layers.cabinet, Step::Cabinet),
+        (layers.fleet, Step::Fleet),
+        (layers.evidence, Step::Evidence),
         (layers.review_sheet, Step::ReviewSheet),
         (layers.session_actions, Step::SessionActions),
         (layers.access_picker, Step::AccessPicker),

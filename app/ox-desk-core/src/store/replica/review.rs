@@ -4,6 +4,8 @@ use crate::{host_protocol::GitDiffScope, review_guide::*, side_chat::*};
 
 #[derive(Default)]
 pub struct ReviewTools {
+    pub boards: crate::fleet::BoardState,
+    pending_board: Option<String>,
     pub guide: Option<ReviewGuide>,
     pub chat: Option<SideChatSession>,
     pub step: usize,
@@ -18,9 +20,13 @@ pub struct ReviewTools {
 }
 impl ReviewTools {
     pub(super) fn disconnected(&mut self) {
-        for id in [self.pending_chat.clone(), self.pending_guide.clone()]
-            .into_iter()
-            .flatten()
+        for id in [
+            self.pending_board.clone(),
+            self.pending_chat.clone(),
+            self.pending_guide.clone(),
+        ]
+        .into_iter()
+        .flatten()
         {
             self.fail(
                 &id,
@@ -44,6 +50,15 @@ impl ReviewTools {
     }
     pub(super) fn receive(&mut self, id: &str, result: ReviewResult) {
         match result {
+            ReviewResult::Fleet(runs, hosts) if self.pending_board.as_deref() == Some(id) => {
+                self.boards.runs = runs;
+                self.boards.hosts = hosts;
+                self.pending_board = None;
+            }
+            ReviewResult::Evidence(b) if self.pending_board.as_deref() == Some(id) => {
+                self.boards.evidence = Some(*b);
+                self.pending_board = None;
+            }
             ReviewResult::Guide(g) if self.pending_guide.as_deref() == Some(id) => {
                 self.guide = Some(g);
                 self.pending_guide = None;
@@ -56,6 +71,10 @@ impl ReviewTools {
         }
     }
     pub(super) fn fail(&mut self, id: &str, error: &str) {
+        if self.pending_board.as_deref() == Some(id) {
+            self.boards.error = Some(error.into());
+            self.pending_board = None;
+        }
         if self.pending_guide.as_deref() == Some(id)
             && let Some(g) = &mut self.guide
         {
@@ -102,6 +121,35 @@ impl Store {
         }
         choices
     }
+    pub fn candidate_evidence(&mut self, owner: &str, run: String, node: String) {
+        let b = &mut self.review_tools_mut(owner).boards;
+        b.candidate = Some((run, node));
+        b.panel = Some(crate::fleet::Panel::Evidence);
+        b.evidence = None;
+        self.refresh_board(owner);
+    }
+    pub fn refresh_board(&mut self, owner: &str) {
+        let t = self.review_tools_mut(owner);
+        if t.pending_board.is_some() {
+            return;
+        }
+        match t.boards.panel {
+            Some(crate::fleet::Panel::Fleet) => {
+                self.fleet_command(owner, crate::fleet::FleetAction::List);
+            }
+            Some(crate::fleet::Panel::Evidence) => {
+                if let Some((run, node)) = t.boards.candidate.clone() {
+                    self.fleet_command(owner, crate::fleet::FleetAction::Evidence { run, node });
+                } else {
+                    self.review_command(owner, Action::Evidence(owner.into()));
+                }
+            }
+            None => {}
+        }
+    }
+    pub fn fleet_command(&mut self, owner: &str, op: crate::fleet::FleetAction) {
+        self.review_command(owner, Action::Fleet(owner.into(), Box::new(op)));
+    }
     pub fn review_command(&mut self, owner: &str, action: Action) -> bool {
         if !action
             .review_capability()
@@ -119,6 +167,17 @@ impl Store {
         let default_route = self.thread_route(Some(owner));
         let t = self.review_tools_mut(owner);
         match action {
+            Action::Fleet(..) | Action::Evidence(_) => {
+                if matches!(&action,Action::Fleet(_,op) if matches!(**op,crate::fleet::FleetAction::Start{..}))
+                {
+                    t.boards.picking = false;
+                    t.boards.selected = None;
+                    t.boards.paths.clear();
+                    t.boards.run_id = None;
+                }
+                t.pending_board = Some(id);
+                t.boards.error = None;
+            }
             Action::GenerateReviewGuide(_, request) => {
                 t.step = 0;
                 t.tour = true;

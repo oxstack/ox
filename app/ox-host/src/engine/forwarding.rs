@@ -120,6 +120,13 @@ impl Job {
             "completed" | "failed" | "cancelled" | "interrupted" | "declined" | "detached"
         )
     }
+    pub(super) fn fleet_report(&self) -> Value {
+        let mut report = self.summary();
+        if let Some(t) = &self.target {
+            report["session"] = json!(t.session);
+        }
+        report
+    }
     pub(super) fn summary(&self) -> Value {
         self.decorate(
             json!({"job_id":self.origin.job_id,"status":self.status,"runtime":self.origin.runtime,
@@ -598,6 +605,27 @@ impl Engine {
                 Err("Unknown worker job for this parent session.".into()),
             );
         }
+        self.control_forwarded(id, call, reply)
+    }
+    pub(super) fn control_fleet_job(
+        &mut self,
+        id: u64,
+        steer: Option<String>,
+        reply: Replier,
+    ) -> io::Result<()> {
+        let call = match steer {
+            Some(text) => ParentCall::Steer { job_id: id, text },
+            None => ParentCall::Cancel { job_id: id },
+        };
+        self.control_forwarded(id, call, reply)
+    }
+    fn control_forwarded(&mut self, id: u64, call: ParentCall, reply: Replier) -> io::Result<()> {
+        let j = self
+            .ledger
+            .data
+            .forwarded
+            .get(&id)
+            .ok_or_else(|| io::Error::other("Unknown linked worker"))?;
         if j.status == "detached" {
             return self.answer(
                 reply,
