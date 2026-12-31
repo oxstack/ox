@@ -723,16 +723,18 @@ impl Engine {
 
     fn start_routine(&mut self, entry: &Execution, now: i64) -> io::Result<()> {
         let recovering = entry.run.recovered_from.is_some();
-        let route = if entry.run.attempts.is_empty() && !recovering {
-            &entry.definition.primary
-        } else if let Some(route) = &entry.definition.backup {
-            route
-        } else {
-            return self.fail_routine(entry, "The primary route failed to start.".into(), false);
+        let route = match active_routine_route(entry) {
+            Ok(route) => route.clone(),
+            Err(reason) => return self.fail_routine(entry, reason.into(), false),
         };
         let mut stable_attempt_id = None;
         let mut from_preflight = false;
-        let mut lead = self.resolve_continuing_lead(entry, route, None);
+        let mut lead = self.resolve_continuing_lead(entry, &route, None);
+        let needs_worktree = entry.definition.checkout == RoutineCheckout::Worktree;
+        let gate_cmd = crate::routines::normalize_gate(entry.definition.gate_command.as_deref());
+        let needs_preflight = !recovering
+            && (needs_worktree || gate_cmd.is_some())
+            && entry.preflight_completed_folder.is_none();
         let folder = if recovering {
             match entry.run.folder.clone().filter(|path| path.is_dir()) {
                 Some(folder) => folder,
@@ -752,23 +754,26 @@ impl Engine {
                     false,
                 );
             }
-            let gate_cmd =
-                crate::routines::normalize_gate(entry.definition.gate_command.as_deref());
             if gate_cmd.is_some()
                 && let Err(error) = self.revalidate_gate_authority(&entry.definition, folder)
             {
                 return self.fail_routine(entry, error, false);
             }
-            lead = self.resolve_continuing_lead(entry, route, Some(folder));
+            lead = self.resolve_continuing_lead(entry, &route, Some(folder));
             if entry.run.attempts.is_empty() {
                 stable_attempt_id = entry.preflight_attempt.clone();
             }
             from_preflight = true;
             folder.clone()
-        } else if entry.run.attempts.is_empty() {
+        } else if entry.run.attempts.is_empty() || needs_preflight {
             let base_folder = match lead
                 .as_ref()
                 .map(|lead| lead.scope.project.clone())
+                .or_else(|| {
+                    (!entry.run.attempts.is_empty())
+                        .then(|| entry.run.folder.clone().filter(|path| path.is_dir()))
+                        .flatten()
+                })
                 .map(Ok)
                 .unwrap_or_else(|| {
                     self.routine_folder(&entry.definition, true)
@@ -777,14 +782,18 @@ impl Engine {
                 Ok(folder) => folder,
                 Err(error) => return self.fail_routine(entry, error, false),
             };
-            let needs_worktree = entry.definition.checkout == RoutineCheckout::Worktree;
-            let gate_cmd =
-                crate::routines::normalize_gate(entry.definition.gate_command.as_deref());
-            if needs_worktree || gate_cmd.is_some() {
+            if needs_preflight {
                 if let Err(error) =
-                    self.preflight_validate_route(&entry.definition, route, &base_folder)
+                    self.preflight_validate_route(&entry.definition, &route, &base_folder)
                 {
-                    return self.fail_routine(entry, error, false);
+                    return self.record_pre_preflight_route_failure(
+                        entry,
+                        base_folder,
+                        route,
+                        lead,
+                        now,
+                        error,
+                    );
                 }
                 if gate_cmd.is_some()
                     && let Err(error) =
@@ -810,13 +819,76 @@ impl Engine {
         self.begin_routine_attempt(
             entry,
             folder,
-            route.clone(),
+            route,
             lead,
             now,
             stable_attempt_id,
             from_preflight,
             None,
         )
+    }
+
+    fn record_pre_preflight_route_failure(
+        &mut self,
+        entry: &Execution,
+        base_folder: PathBuf,
+        route: RoutineRoute,
+        lead: Option<Lead>,
+        now: i64,
+        error: String,
+    ) -> io::Result<()> {
+        let id = entry.run.id.as_str();
+        let checkpoint = lead.as_ref().and_then(|lead| {
+            Some(Checkpoint {
+                text: lead.checkpoint.clone()?,
+                sensitivity: lead.checkpoint_sensitivity?,
+            })
+        });
+        let (lead_thread, previous_thread) = match lead {
+            Some(lead) if lead.retired => (None, Some(lead.thread)),
+            Some(lead) => (Some(lead.thread), None),
+            None => (None, None),
+        };
+        let dispatch = entry
+            .preflight_attempt
+            .clone()
+            .unwrap_or_else(|| format!("routine:{}", uuid::Uuid::new_v4()));
+        self.ledger.change(|data| {
+            let entry = data.routines.get_mut(id).expect("known run");
+            entry.preflight_phase = None;
+            entry.preflight_attempt = None;
+            entry.preflight_completed_folder = None;
+            entry.run.folder = Some(base_folder);
+            entry.run.thread = lead_thread.clone();
+            if let Some(thread) = previous_thread {
+                entry.run.previous_thread = Some(thread);
+                entry.checkpoint = checkpoint
+                    .as_ref()
+                    .map(|checkpoint| checkpoint.text.clone());
+                entry.run.error = Some("Starting a successor to the continuing thread.".into());
+            }
+            if checkpoint.is_some() {
+                entry.recovery_checkpoint = checkpoint;
+            }
+            entry.run.status = RoutineStatus::Starting;
+            entry.run.attempts.push(RoutineAttempt {
+                dispatch,
+                route,
+                started_at: now,
+                thread: lead_thread,
+                actual_model: None,
+                reason: entry.run.error.take(),
+                submitted_at: None,
+            });
+        })?;
+        let current = self
+            .ledger
+            .data
+            .routines
+            .get(id)
+            .expect("known run")
+            .clone();
+        self.fail_routine(&current, error, true)
     }
 
     fn preflight_validate_route(
@@ -1032,13 +1104,20 @@ impl Engine {
         let gate_cmd = crate::routines::normalize_gate(entry.definition.gate_command.as_deref());
         let Some(gate_cmd) = gate_cmd else {
             self.routine_clock.preflights.remove(run_id);
-            let route = entry.definition.primary.clone();
+            let route = match active_routine_route(&entry) {
+                Ok(route) => route.clone(),
+                Err(reason) => {
+                    self.cleanup_untouched_routine_worktree(&entry, &wt_path);
+                    return self.fail_routine(&entry, reason.into(), false);
+                }
+            };
+            let lead = self.resolve_continuing_lead(&entry, &route, Some(&wt_path));
             let now = crate::durable::unix_now();
             return self.begin_routine_attempt(
                 &entry,
                 wt_path,
                 route,
-                None,
+                lead,
                 now,
                 Some(attempt_id),
                 true,
@@ -1202,7 +1281,15 @@ impl Engine {
                 gate_output,
                 ..
             } => {
-                let route = entry.definition.primary.clone();
+                let route = match active_routine_route(&entry) {
+                    Ok(route) => route.clone(),
+                    Err(reason) => {
+                        if let Some(wt) = &created_wt {
+                            self.cleanup_untouched_routine_worktree(&entry, wt);
+                        }
+                        return self.fail_routine(&entry, reason.into(), false);
+                    }
+                };
                 let lead = self.resolve_continuing_lead(&entry, &route, Some(&folder));
                 self.begin_routine_attempt(
                     &entry,
@@ -2523,6 +2610,16 @@ fn forward_worker_event(
     exchange().unwrap_or_else(|e| Err(format!("The routine schedule is unavailable: {e}")))
 }
 
+fn active_routine_route(entry: &Execution) -> Result<&RoutineRoute, &'static str> {
+    if entry.run.attempts.is_empty() && entry.run.recovered_from.is_none() {
+        Ok(&entry.definition.primary)
+    } else if let Some(route) = &entry.definition.backup {
+        Ok(route)
+    } else {
+        Err("The primary route failed to start.")
+    }
+}
+
 fn retire_lead(live: &Live, thread: Option<&str>) -> bool {
     thread.is_some_and(|thread| {
         live.store.archived_threads().contains(thread)
@@ -3204,5 +3301,254 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn preflight_primary_route_rejection_records_attempt_and_falls_back_to_backup() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let bin_dir = root.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        // Install only `codex` (backup runtime); leave `antigravity` (primary) and `claude` uninstalled.
+        let codex_bin = bin_dir.join("codex");
+        std::fs::write(&codex_bin, "#!/bin/sh\ncat >/dev/null\n").unwrap();
+        let mut perms = std::fs::metadata(&codex_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&codex_bin, perms).unwrap();
+
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.email", "ox@example.com"][..],
+            &["config", "user.name", "OX"][..],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        std::fs::write(repo.join("README.md"), "# Fallback Repo\n").unwrap();
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["add", "README.md"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["commit", "-m", "init"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let canon_repo = repo.canonicalize().unwrap();
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let mut engine = Engine::open(
+            RuntimeConfig {
+                ox: "/usr/bin/false".into(),
+                path: bin_dir.as_os_str().to_owned(),
+                desktop: state_dir.clone(),
+                home: None,
+                codex_home: None,
+                stock_clients: None,
+            },
+            &state_dir,
+            tx,
+        )
+        .unwrap();
+
+        let drain_preflight = |engine: &mut Engine, expected_run_id: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while engine
+                .routine_clock
+                .preflights
+                .contains_key(expected_run_id)
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for preflight of {expected_run_id}"
+                );
+                match rx
+                    .recv_timeout(Duration::from_millis(250))
+                    .expect("preflight message")
+                {
+                    Message::RoutineWorktreeReady(id, attempt, res) => {
+                        engine.routine_worktree_ready(&id, attempt, res).unwrap();
+                    }
+                    Message::RoutinePreflight(id, attempt, out) => {
+                        engine.finish_routine_preflight(&id, attempt, *out).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        // 1. Worktree + gate_command routine with unavailable primary (`antigravity`) and
+        //    installed backup (`codex`) records primary failure and falls back cleanly.
+        let definition: RoutineDefinition = serde_json::from_value(serde_json::json!({
+            "title": "Guarded backup fallback",
+            "instructions": "Audit nightly build.",
+            "folder": canon_repo,
+            "checkout": "worktree",
+            "gate_command": "echo 'gate ok on backup'",
+            "primary": {"route": {"runtime": "antigravity", "billing": "subscription"}, "access": "default"},
+            "backup": {"route": {"runtime": "codex", "billing": "subscription"}, "access": "workspace"},
+        }))
+        .unwrap();
+        let saved = engine.routine_request(
+            RoutineRequest::Save {
+                definition: Box::new(definition),
+            },
+            "local-operator",
+        );
+        assert!(saved.error.is_none(), "{saved:?}");
+        let routine_id = saved.definitions[0].id.clone();
+
+        let triggered = engine.routine_request(
+            RoutineRequest::Run {
+                routine: routine_id,
+            },
+            "local-operator",
+        );
+        let run_id = triggered.runs[0].id.clone();
+
+        // First poll rejects unavailable primary before preflight, records primary attempt,
+        // and re-queues immediately for backup without spawning preflight yet.
+        engine.poll_routines(Instant::now()).unwrap();
+        let after_primary = engine.ledger.data.routines.get(&run_id).unwrap().clone();
+        assert_eq!(after_primary.run.status, RoutineStatus::Queued);
+        assert_eq!(after_primary.run.attempts.len(), 1);
+        assert_eq!(
+            after_primary.run.attempts[0].route.route.runtime,
+            Runtime::Antigravity
+        );
+        assert!(
+            after_primary
+                .run
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Antigravity is unavailable")),
+            "unexpected primary error: {:?}",
+            after_primary.run.error
+        );
+        assert!(
+            !engine.routine_clock.preflights.contains_key(&run_id),
+            "preflight must not spawn when primary fails preflight_validate_route"
+        );
+
+        // Second poll validates backup route, spawns worktree + gate preflight, and begins backup attempt.
+        engine.poll_routines(Instant::now()).unwrap();
+        assert!(engine.routine_clock.preflights.contains_key(&run_id));
+        drain_preflight(&mut engine, &run_id);
+
+        let after_backup = engine.ledger.data.routines.get(&run_id).unwrap();
+        assert_eq!(after_backup.run.status, RoutineStatus::Starting);
+        assert_eq!(after_backup.run.attempts.len(), 2);
+        assert_eq!(
+            after_backup.run.attempts[1].route.route.runtime,
+            Runtime::Codex
+        );
+        assert!(
+            after_backup.run.attempts[1]
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("Antigravity is unavailable")),
+            "backup attempt must record primary failure reason: {:?}",
+            after_backup.run.attempts[1].reason
+        );
+        assert_eq!(
+            after_backup.run.output.as_deref(),
+            Some("gate ok on backup")
+        );
+        let wt_folder = after_backup.run.folder.as_ref().expect("worktree folder");
+        assert!(
+            wt_folder.starts_with(canon_repo.join(".worktrees")),
+            "backup attempt must run in isolated worktree, got {}",
+            wt_folder.display()
+        );
+        assert!(
+            engine.running.contains_key(&Scope {
+                project: wt_folder.clone(),
+                route: ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
+            }),
+            "backup scope must be opened in engine.running"
+        );
+
+        // 2. When BOTH primary (`antigravity`) and backup (`claude`) are unavailable,
+        //    both attempts are recorded, the run fails permanently, and neither a worktree
+        //    nor `gate_command` ever executes.
+        let untouched_marker = root.path().join("must-not-run-gate");
+        let both_bad: RoutineDefinition = serde_json::from_value(serde_json::json!({
+            "title": "Both routes unavailable",
+            "instructions": "Never reaches preflight.",
+            "folder": canon_repo,
+            "checkout": "worktree",
+            "gate_command": format!("touch '{}'", untouched_marker.display()),
+            "primary": {"route": {"runtime": "antigravity", "billing": "subscription"}, "access": "default"},
+            "backup": {"route": {"runtime": "claude", "billing": "subscription"}, "access": "default"},
+        }))
+        .unwrap();
+        let saved_bad = engine.routine_request(
+            RoutineRequest::Save {
+                definition: Box::new(both_bad),
+            },
+            "local-operator",
+        );
+        let bad_routine_id = saved_bad.definitions[0].id.clone();
+        let bad_run = engine
+            .routine_request(
+                RoutineRequest::Run {
+                    routine: bad_routine_id,
+                },
+                "local-operator",
+            )
+            .runs[0]
+            .id
+            .clone();
+
+        engine.poll_routines(Instant::now()).unwrap();
+        assert_eq!(
+            engine
+                .ledger
+                .data
+                .routines
+                .get(&bad_run)
+                .unwrap()
+                .run
+                .status,
+            RoutineStatus::Queued
+        );
+        engine.poll_routines(Instant::now()).unwrap();
+        let finished_bad = engine.ledger.data.routines.get(&bad_run).unwrap();
+        assert_eq!(finished_bad.run.status, RoutineStatus::Failed);
+        assert_eq!(finished_bad.run.attempts.len(), 2);
+        assert!(
+            finished_bad
+                .run
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Claude Code is unavailable")),
+            "unexpected backup error: {:?}",
+            finished_bad.run.error
+        );
+        assert!(
+            !untouched_marker.exists(),
+            "gate_command must never execute when both primary and backup fail route validation"
+        );
     }
 }
