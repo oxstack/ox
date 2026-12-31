@@ -250,6 +250,14 @@ impl EnterKey {
     }
 }
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn queue_next() -> bool {
+    store::queue_next().is_ok_and(|s| s == "queue")
+}
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn save_queue_next(queue: bool) -> std::io::Result<()> {
+    store::save_queue(if queue { "queue" } else { "steer" })
+}
 pub(crate) fn load_enter_key() -> EnterKey {
     store::load_enter_key()
         .ok()
@@ -522,6 +530,12 @@ mod store {
         write(REDUCE_MOTION_KEY, reduce_motion.key())
     }
 
+    pub(super) fn queue_next() -> io::Result<String> {
+        read("OXPhoneQueueNext")
+    }
+    pub(super) fn save_queue(value: &str) -> io::Result<()> {
+        write("OXPhoneQueueNext", value)
+    }
     pub(super) fn load_enter_key() -> io::Result<String> {
         read(ENTER_KEY)
     }
@@ -723,6 +737,12 @@ mod store {
         write_cached(REDUCE_MOTION_FILE, reduce_motion.key())
     }
 
+    pub(super) fn queue_next() -> io::Result<String> {
+        read("phone-queue-next.json")
+    }
+    pub(super) fn save_queue(value: &str) -> io::Result<()> {
+        write_cached("phone-queue-next.json", value)
+    }
     pub(super) fn load_enter_key() -> io::Result<String> {
         read(ENTER_KEY_FILE)
     }

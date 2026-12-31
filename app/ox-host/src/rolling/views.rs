@@ -28,6 +28,7 @@ struct Rows {
 /// engines' archived threads, whichever engine's detail it holds.
 #[derive(Clone, Default)]
 struct Head {
+    notices: [Option<String>; 2],
     archived: [Vec<String>; 2],
     /// The connection and capabilities of the engine whose detail the client holds.
     connection: String,
@@ -35,6 +36,19 @@ struct Head {
 }
 
 impl Head {
+    fn notice(&self) -> serde_json::Value {
+        let messages = self
+            .notices
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        if messages.is_empty() {
+            return serde_json::Value::Null;
+        }
+        messages.join("\n").into()
+    }
+
     fn archived(&self) -> serde_json::Value {
         let mut all = self.archived[0].clone();
         for id in &self.archived[1] {
@@ -465,11 +479,25 @@ impl Views {
                         old.transcripts.insert(thread, timeline);
                     }
                 }
+                // Queue entries are keyed by their owning thread. Keep both
+                // maps even when admission switches the rest of the detail.
+                let mut queues = old
+                    .detail
+                    .get("prompt_queue")
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(other) = new.detail.get("prompt_queue").and_then(|v| v.as_object()) {
+                    queues.extend(other.clone());
+                }
                 if backend.admission == Slot::Secondary {
                     self.details.insert(new.scope.clone(), 1);
                     old.detail = new.detail;
                     old.capabilities = new.capabilities;
                     old.connection = new.connection;
+                }
+                if !queues.is_empty() {
+                    old.detail["prompt_queue"] = queues.into();
                 }
             } else {
                 for thread in new.transcripts.keys() {
@@ -485,6 +513,9 @@ impl Views {
             let head = self.heads.entry(s.scope.clone()).or_default();
             head.connection = s.connection.clone();
             head.capabilities = s.capabilities.clone();
+            if head.notices.iter().any(Option::is_some) {
+                s.detail["notice"] = head.notice();
+            }
             if head.archived.iter().any(|a| !a.is_empty()) {
                 s.detail["archived"] = head.archived();
             }
@@ -540,8 +571,9 @@ impl Views {
                             asks: s.asks.clone(),
                         },
                     );
-                    self.heads.entry(s.scope.clone()).or_default().archived[side] =
-                        archived(&s.detail).unwrap_or_default();
+                    let head = self.heads.entry(s.scope.clone()).or_default();
+                    head.notices[side] = s.detail["notice"].as_str().map(str::to_owned);
+                    head.archived[side] = archived(&s.detail).unwrap_or_default();
                 }
                 self.snapshots[side] = Some(std::mem::take(scopes));
                 if self.snapshots.iter().any(Option::is_none) {
@@ -574,6 +606,11 @@ impl Views {
                     {
                         let head = self.heads.entry(scope.clone()).or_default();
                         let ours = archived(detail);
+                        let notice = detail.get("notice").is_some();
+                        if notice {
+                            head.notices[side] = detail["notice"].as_str().map(str::to_owned);
+                            detail["notice"] = head.notice();
+                        }
                         if let Some(ours) = &ours {
                             head.archived[side] = ours.clone();
                         }
@@ -583,13 +620,24 @@ impl Views {
                             if ours.is_some() {
                                 detail["archived"] = head.archived();
                             }
-                        } else if ours.is_some() && !head.connection.is_empty() {
-                            // The other engine's detail stays; only its archive
-                            // acknowledgment joins the client's list.
+                        } else if (notice || ours.is_some() || detail.get("prompt_queue").is_some())
+                            && !head.connection.is_empty()
+                        {
+                            // Forward per-thread merge patches, including null removals.
+                            let mut shared = serde_json::json!({});
+                            if ours.is_some() {
+                                shared["archived"] = head.archived();
+                            }
+                            if notice {
+                                shared["notice"] = detail["notice"].take();
+                            }
+                            if let Some(queue) = detail.get_mut("prompt_queue") {
+                                shared["prompt_queue"] = queue.take();
+                            }
                             change = Change::State {
                                 connection: head.connection.clone(),
                                 capabilities: head.capabilities.clone(),
-                                detail: serde_json::json!({"archived": head.archived()}),
+                                detail: shared,
                             };
                         } else {
                             continue;

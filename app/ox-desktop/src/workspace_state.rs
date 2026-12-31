@@ -55,6 +55,7 @@ enum WriteTask {
     Checkout(String, Checkout),
     Sidebar(String, crate::sidebar_state::SidebarState),
     SeenResult(String, Scope, String, SessionResult),
+    Stash(PathBuf, ox_desk_core::mentions::PromptStash),
     Drafts(
         PathBuf,
         Option<ox_desk_core::conversation_drafts::DraftFile>,
@@ -78,6 +79,7 @@ fn coalesce_segment(tasks: Vec<WriteTask>) -> Vec<WriteTask> {
         std::collections::HashMap::new();
     let mut last_drafts: std::collections::HashMap<PathBuf, usize> =
         std::collections::HashMap::new();
+    let mut last_stash = std::collections::HashMap::new();
     let mut last_host: Option<usize> = None;
 
     for (idx, task) in tasks.iter().enumerate() {
@@ -100,6 +102,11 @@ fn coalesce_segment(tasks: Vec<WriteTask>) -> Vec<WriteTask> {
             }
             WriteTask::Host(_) => {
                 if let Some(prev) = last_host.replace(idx) {
+                    keep[prev] = false;
+                }
+            }
+            WriteTask::Stash(path, _) => {
+                if let Some(prev) = last_stash.insert(path, idx) {
                     keep[prev] = false;
                 }
             }
@@ -201,6 +208,11 @@ fn writer() -> &'static std::sync::mpsc::Sender<WriteTask> {
                                 )
                             {
                                 eprintln!("Could not remember viewed session result: {e}");
+                            }
+                        }
+                        WriteTask::Stash(path, stash) => {
+                            if let Err(error) = stash.save(&path) {
+                                eprintln!("Could not save prompt stash: {error}");
                             }
                         }
                         WriteTask::Drafts(path, drafts, on_removed) => {
@@ -378,6 +390,9 @@ pub(crate) fn remember_seen_result(
     result: SessionResult,
 ) {
     let _ = writer().send(WriteTask::SeenResult(name, scope, thread, result));
+}
+pub(crate) fn save_stash(path: PathBuf, stash: ox_desk_core::mentions::PromptStash) {
+    let _ = writer().send(WriteTask::Stash(path, stash));
 }
 pub(crate) fn save_draft_file(
     path: PathBuf,
@@ -586,6 +601,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stash_writes_coalesce_only_for_the_same_path() {
+        let tasks = ["a", "b", "a"]
+            .into_iter()
+            .map(|p| WriteTask::Stash(p.into(), Default::default()))
+            .collect();
+        let result = coalesce_write_tasks(tasks);
+        assert!(
+            matches!(&result[..],[WriteTask::Stash(b,_),WriteTask::Stash(a,_)] if b==Path::new("b") && a==Path::new("a"))
+        );
+    }
     #[test]
     fn coalesce_write_tasks_collapses_drag_bursts_and_respects_flush_barriers() {
         let mut tasks = Vec::new();

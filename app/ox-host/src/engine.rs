@@ -17,7 +17,7 @@ use ox_desk_core::{
     modes::{Level, YoloAllowance},
     origin::{Origin, ParentCall, WorkerMode, WorkerStart},
     runtime::{RequestId, Runtime},
-    store::{Connection, Store},
+    store::{Connection, PromotionResult, Store},
     surface::Sender,
 };
 use serde_json::{Value, json};
@@ -311,9 +311,75 @@ struct Live {
     held_handoff: Option<(String, Server, Instant)>,
 }
 
+impl Live {
+    fn has_pending_promotion(&self) -> bool {
+        self.awaiting_input
+            .values()
+            .any(|input| input.promotion.is_some())
+    }
+
+    fn promoting(&self, thread: &str) -> bool {
+        self.awaiting_input.values().any(|input| {
+            input
+                .promotion
+                .as_ref()
+                .is_some_and(|(owner, _)| owner == thread)
+        })
+    }
+
+    fn persist_queue(
+        &self,
+        ledger: &mut Ledger,
+        thread: &str,
+        sending: Option<String>,
+    ) -> io::Result<()> {
+        let prompts = self
+            .store
+            .prompt_queues
+            .get(thread)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        ledger.save_queue(&self.state.scope, thread, prompts, sending)
+    }
+
+    fn finish_promotion(
+        &mut self,
+        ledger: &mut Ledger,
+        (thread, pid): (String, String),
+        outcome: &PromotionResult,
+    ) -> io::Result<()> {
+        let mut sending = None;
+        if !matches!(outcome, PromotionResult::Accepted) {
+            self.store
+                .change_queue(Action::ReorderQueuedPrompt(thread.clone(), pid.clone(), 0))?;
+            if let PromotionResult::Rejected(error) = outcome {
+                self.store.post_notice(format!("Follow-up paused: {error}"));
+            } else {
+                sending = Some(pid);
+                self.store.post_notice(UNCERTAIN_QUEUE);
+            }
+        } else {
+            self.store
+                .change_queue(Action::RemoveQueuedPrompt(thread.clone(), pid))?;
+        }
+        self.persist_queue(ledger, &thread, sending)
+    }
+}
+
+const UNCERTAIN_QUEUE: &str = "Follow-up delivery unknown. Check the conversation before promoting or removing the paused follow-up.";
+
+fn promotion_delivery(outcome: &PromotionResult) -> Result<(), String> {
+    match outcome {
+        PromotionResult::Accepted => Ok(()),
+        PromotionResult::Rejected(error) => Err(error.clone()),
+        PromotionResult::Unknown => Err(UNCERTAIN_QUEUE.into()),
+    }
+}
+
 struct AwaitingInput {
+    promotion: Option<(String, String)>,
     client: u64,
-    codex_thread: Option<String>,
+    native_thread: Option<String>,
     digest: [u8; 32],
 }
 
@@ -436,7 +502,12 @@ fn trim_allocator() {
 
 fn action_thread(action: &Action) -> Option<&str> {
     match action {
-        Action::SelectThread(id)
+        Action::QueuePrompt(id, _)
+        | Action::EditQueuedPrompt(id, ..)
+        | Action::ReorderQueuedPrompt(id, ..)
+        | Action::RemoveQueuedPrompt(id, _)
+        | Action::PromoteQueuedPrompt(id, _)
+        | Action::SelectThread(id)
         | Action::GenerateTitle(id)
         | Action::RenameThread(id, _)
         | Action::ArchiveThread(id)
@@ -632,6 +703,13 @@ impl Engine {
             .iter()
             .map(|saved| {
                 let mut state = saved.recover();
+                let (queues, uncertain) = ledger.restore_queues(&saved.scope);
+                if !queues.is_empty() {
+                    state.detail["prompt_queue"] = json!(Store::queue_detail(&queues));
+                }
+                if uncertain {
+                    state.detail["notice"] = json!(UNCERTAIN_QUEUE);
+                }
                 ledger.data.worker_notices.apply_to(&mut state);
                 forwarding::restore_roster(&ledger.data, &mut state);
                 (saved.scope.clone(), state)
@@ -754,7 +832,8 @@ impl Engine {
                 let settled = if self.replacement.is_some() {
                     self.settled_for_replacement()
                 } else {
-                    running == 0
+                    // Rolling retirement also drains without an exec target.
+                    running == 0 && !self.running.values().any(Live::has_pending_promotion)
                 };
                 if settled || Instant::now() >= at {
                     crate::handover::record(&self.state_dir, "upgrade", running)?;
@@ -1252,6 +1331,7 @@ impl Engine {
                 ]
                 .map(str::to_owned)
                 .into();
+                capabilities.push(wire::PROMPT_QUEUE_CAPABILITY.into());
                 capabilities.push("worker_inventory".into());
                 capabilities.push("worker_codex_subscription".into());
                 capabilities.push("worker_placement".into());
@@ -1784,6 +1864,7 @@ impl Engine {
                 }
                 let result = match self.act(id, &key, &scope, action, approval) {
                     Ok(()) => Server::Ack { id: key.clone() },
+                    Err(e) if self.ledger.failed() => return Err(e),
                     Err(e) => fail(e.to_string()),
                 };
                 // An action the host answered without the store leaves its key unused.
@@ -1794,8 +1875,10 @@ impl Engine {
                 // Only accepted actions are receipts. A refusal is often transient, so a corrected
                 // retry with the same key must run again rather than replay the refusal.
                 let awaiting_input = accepted
-                    && (scope.route.runtime.api_only() || input_thread.is_some())
                     && self.running.get_mut(&scope).is_some_and(|live| {
+                        if live.awaiting_input.contains_key(&key) {
+                            return true;
+                        }
                         let waiting = if scope.route.runtime.api_only() {
                             live.store.opencode_has_pending(&key)
                         } else {
@@ -1807,8 +1890,9 @@ impl Engine {
                             live.awaiting_input.insert(
                                 key.clone(),
                                 AwaitingInput {
+                                    promotion: None,
                                     client: id,
-                                    codex_thread: input_thread,
+                                    native_thread: input_thread,
                                     digest: hash,
                                 },
                             );
@@ -2601,6 +2685,64 @@ impl Engine {
         }
         Ok(())
     }
+    fn restore_prompt_queues(&self, scope: &Scope, store: &mut Store) {
+        let (queues, uncertain) = self.ledger.restore_queues(scope);
+        store.prompt_queues = queues;
+        if uncertain {
+            store.post_notice(UNCERTAIN_QUEUE);
+        }
+    }
+
+    fn settle_replaced_inputs(&mut self, scope: &Scope) -> io::Result<()> {
+        let Some(live) = self.running.get_mut(scope) else {
+            return Ok(());
+        };
+        let keys: Vec<_> = live.awaiting_input.keys().cloned().collect();
+        for key in keys {
+            let live = self.running.get_mut(scope).unwrap();
+            let input = live.awaiting_input.remove(&key).unwrap();
+            if let Some(thread) = &input.native_thread {
+                live.store.retire_input(thread);
+            }
+            let result = if let Some(promotion) = input.promotion {
+                let outcome = live
+                    .store
+                    .take_promotion_result(&promotion.0)
+                    .unwrap_or(PromotionResult::Unknown);
+                live.finish_promotion(&mut self.ledger, promotion, &outcome)?;
+                if input.client == 0 {
+                    continue;
+                }
+                promotion_delivery(&outcome)
+            } else {
+                input
+                    .native_thread
+                    .as_deref()
+                    .and_then(|thread| live.store.take_codex_input_delivery(thread))
+                    .unwrap_or_else(|| {
+                        Err("Delivery unknown. Check the conversation before retrying.".into())
+                    })
+            };
+            let frame = match result {
+                Ok(()) => Server::Ack { id: key.clone() },
+                Err(message) => Server::Error {
+                    id: Some(key.clone()),
+                    message,
+                },
+            };
+            self.receipts.insert(
+                scope.clone(),
+                key,
+                live.generation,
+                input.digest,
+                frame.clone(),
+            );
+            self.action_journal.observe(scope, &frame)?;
+            self.reply(input.client, frame)?;
+        }
+        Ok(())
+    }
+
     fn ensure(
         &mut self,
         scope: &Scope,
@@ -2666,6 +2808,11 @@ impl Engine {
             self.config
                 .open(scope, prepared, move |event| into.push(event))?
         };
+        // Only retire the old route after opening succeeds. Settle its
+        // receipts before transferring drafts or projecting the durable queues.
+        self.withdraw_activations(|r| &r.scope == scope, "The session host closed this route.")?;
+        self.withdraw_shell_asks(|a| &a.scope == scope, "The session host closed this route.")?;
+        self.settle_replaced_inputs(scope)?;
         // Opening the route also subscribes it for stop, approval and recovery.
         // Actual launches read the policy again and report an unreadable file.
         store.use_host_policy(
@@ -2696,6 +2843,7 @@ impl Engine {
         if let Some(previous) = previous {
             store.recover_from(&mut previous.store);
         }
+        self.restore_prompt_queues(scope, &mut store);
         for (operation, native) in self.source_moves.ledger.unpublished_writers(scope) {
             store.recover_prepared_move_writer(operation.to_string(), native);
         }
@@ -2765,8 +2913,6 @@ impl Engine {
                 }),
         );
         let _ = store.drain(vec![], Instant::now());
-        self.withdraw_activations(|r| &r.scope == scope, "The session host closed this route.")?;
-        self.withdraw_shell_asks(|a| &a.scope == scope, "The session host closed this route.")?;
         self.swap.remove_scope(scope);
         self.running.insert(
             scope.clone(),
@@ -2886,6 +3032,89 @@ impl Engine {
             return Ok(());
         }
         self.check_source_move_action(scope, &action)?;
+        match action {
+            Action::QueuePrompt(..)
+            | Action::EditQueuedPrompt(..)
+            | Action::ReorderQueuedPrompt(..)
+            | Action::RemoveQueuedPrompt(..) => {
+                let thread = action_thread(&action).unwrap().to_owned();
+                let mut keep = self
+                    .ledger
+                    .queue(scope, &thread)
+                    .and_then(|q| q.sending.clone());
+                let live = self.running.get_mut(scope).unwrap();
+                if matches!(&action, Action::EditQueuedPrompt(_, pid, _) | Action::ReorderQueuedPrompt(_, pid, _) | Action::RemoveQueuedPrompt(_, pid) if Some(pid) == keep.as_ref())
+                {
+                    if live.promoting(&thread) {
+                        return Err(io::Error::other("This follow-up is being sent."));
+                    }
+                    if matches!(action, Action::RemoveQueuedPrompt(..)) {
+                        keep = None;
+                    }
+                }
+                live.store.change_queue(action)?;
+                if let Err(error) = live.persist_queue(&mut self.ledger, &thread, keep) {
+                    live.store.prompt_queues = self.ledger.restore_queues(scope).0;
+                    return Err(error);
+                }
+                return Ok(());
+            }
+            Action::PromoteQueuedPrompt(thread, pid) => {
+                let live = &self.running[scope];
+                if live.promoting(&thread) {
+                    return Err(io::Error::other("A follow-up is already being sent."));
+                }
+                let prompt = live
+                    .store
+                    .prompt_queues
+                    .get(&thread)
+                    .and_then(|q| q.iter().find(|p| p.id == pid))
+                    .ok_or_else(|| io::Error::other("Follow-up no longer available."))?;
+                let send = prompt.send(thread.clone());
+                let hash = digest(
+                    &Action::PromoteQueuedPrompt(thread.clone(), pid.clone()),
+                    &approval,
+                )?;
+                let prior = self
+                    .ledger
+                    .queue(scope, &thread)
+                    .and_then(|q| q.sending.clone());
+                if prior.as_ref().is_some_and(|pending| pending != &pid) {
+                    return Err(io::Error::other(UNCERTAIN_QUEUE));
+                }
+                live.persist_queue(&mut self.ledger, &thread, Some(pid.clone()))?;
+                let result =
+                    self.act_with_mode_approval(id, key, scope, send, approval, approved_mode);
+                let held = self.waiting_open_client(scope, key).is_some();
+                let live = self.running.get_mut(scope).unwrap();
+                if let Err(error) = result {
+                    live.persist_queue(&mut self.ledger, &thread, prior)?;
+                    return Err(error);
+                }
+                let native = !scope.route.runtime.api_only();
+                if native && !held {
+                    live.store.track_promotion(&thread);
+                }
+                if held || native || live.store.opencode_has_pending(key) {
+                    live.awaiting_input.insert(
+                        key.into(),
+                        AwaitingInput {
+                            client: id,
+                            digest: hash,
+                            native_thread: (native && !held).then(|| thread.clone()),
+                            promotion: Some((thread, pid)),
+                        },
+                    );
+                    return Ok(());
+                }
+                return live.finish_promotion(
+                    &mut self.ledger,
+                    (thread, pid),
+                    &PromotionResult::Accepted,
+                );
+            }
+            _ => {}
+        }
         match &action {
             Action::LoadOlder(thread) if self.load_moved_history(scope, thread, true)? => {
                 return Ok(());
@@ -3338,6 +3567,22 @@ impl Engine {
             }
         }
         let live = self.running.get_mut(scope).expect("live scope");
+        let watching: Vec<_> = live
+            .store
+            .prompt_queues
+            .iter()
+            .filter_map(|(thread, q)| {
+                let sending = self
+                    .ledger
+                    .queue(scope, thread)
+                    .and_then(|q| q.sending.as_ref());
+                Some((
+                    thread.clone(),
+                    live.store.transcript(thread)?.active_turn()?.to_owned(),
+                    q.iter().find(|p| Some(&p.id) != sending)?.id.clone(),
+                ))
+            })
+            .collect();
         // A stock request ID may be cancelled and reused in one input batch.
         // Retire the old incarnation before considering the batch's resulting asks.
         for event in events {
@@ -3355,6 +3600,8 @@ impl Engine {
                     .retain(|id, _| live.store.asks().iter().any(|a| &a.id == id));
             }
         }
+        let live = self.running.get_mut(scope).unwrap();
+        live.store.opencode_forget_key();
         // A worker still delegated only to read reports its plan. After the
         // operator raises the worker, native plan exits return to normal approvals.
         let plan_exits: Vec<_> = live
@@ -3610,6 +3857,183 @@ impl Engine {
             live.state.asks = native;
             yolo
         };
+        // Resolve deliveries before projection so subscribers see the queue
+        // and any rejection notice in this same batch.
+        let mut created = Vec::new();
+        if scope.route.runtime.api_only() {
+            for (key, result) in live.store.take_opencode_completions() {
+                let Some(input) = live.awaiting_input.remove(&key) else {
+                    // Approval-held starts have a receipt but reach the native queue only
+                    // after the answer. A routine's host dispatch has no client receipt.
+                    if live
+                        .opening
+                        .as_ref()
+                        .is_some_and(|(_, opening)| *opening == key)
+                        && let Some((client, key)) = live.opening.take()
+                    {
+                        let response = match result {
+                            Ok(Some(thread)) => {
+                                self.receipts.opened(scope, &key, &thread);
+                                created.push((
+                                    client,
+                                    Server::Opened {
+                                        id: key.clone(),
+                                        scope: scope.clone(),
+                                        thread,
+                                    },
+                                ));
+                                Server::Ack { id: key.clone() }
+                            }
+                            Ok(None) => Server::Error {
+                                id: Some(key.clone()),
+                                message: format!(
+                                    "{} did not report the opened session.",
+                                    scope.route.runtime.name()
+                                ),
+                            },
+                            Err(message) => Server::Error {
+                                id: Some(key.clone()),
+                                message,
+                            },
+                        };
+                        if self.receipts.finish(scope, &key, response.clone()) {
+                            created.push((client, response));
+                        }
+                    }
+                    continue;
+                };
+                if let Some(promotion) = input.promotion {
+                    live.finish_promotion(
+                        &mut self.ledger,
+                        promotion,
+                        &match &result {
+                            Ok(_) => PromotionResult::Accepted,
+                            Err(_)
+                                if matches!(
+                                    live.store.state(),
+                                    Connection::Closed(_) | Connection::SignInRequired
+                                ) =>
+                            {
+                                PromotionResult::Unknown
+                            }
+                            Err(error) => PromotionResult::Rejected(error.clone()),
+                        },
+                    )?;
+                    if input.client == 0 {
+                        continue;
+                    }
+                }
+                let (thread, frame) = match result {
+                    Ok(thread) => (thread, Server::Ack { id: key.clone() }),
+                    Err(message) => (
+                        None,
+                        Server::Error {
+                            id: Some(key.clone()),
+                            message,
+                        },
+                    ),
+                };
+                self.receipts.insert(
+                    scope.clone(),
+                    key.clone(),
+                    live.generation,
+                    input.digest,
+                    frame.clone(),
+                );
+                if let Some(thread) = thread {
+                    self.receipts.opened(scope, &key, &thread);
+                    created.push((
+                        input.client,
+                        Server::Opened {
+                            id: key,
+                            scope: scope.clone(),
+                            thread,
+                        },
+                    ));
+                }
+                created.push((input.client, frame));
+            }
+        } else {
+            let mut promotions = Vec::new();
+            live.awaiting_input.retain(|key, input| {
+                let Some(thread) = input.native_thread.as_deref() else {
+                    return true;
+                };
+                let result = if input.promotion.is_some() {
+                    let Some(outcome) = live.store.take_promotion_result(thread) else {
+                        return true;
+                    };
+                    let result = promotion_delivery(&outcome);
+                    promotions.push((input.promotion.take().unwrap(), outcome));
+                    if input.client == 0 {
+                        return false;
+                    }
+                    result
+                } else if let Some(result) = live.store.take_codex_input_delivery(thread) {
+                    result
+                } else {
+                    return true;
+                };
+                let frame = match result {
+                    Ok(()) => Server::Ack { id: key.clone() },
+                    Err(message) => Server::Error {
+                        id: Some(key.clone()),
+                        message,
+                    },
+                };
+                self.receipts.insert(
+                    scope.clone(),
+                    key.clone(),
+                    live.generation,
+                    input.digest,
+                    frame.clone(),
+                );
+                created.push((input.client, frame));
+                false
+            });
+            for (promotion, outcome) in promotions {
+                live.finish_promotion(&mut self.ledger, promotion, &outcome)?;
+            }
+        }
+        // ACP may acknowledge a prompt only when its turn completes. Resolve
+        // receipts first. A rejected prompt retakes the front and pauses the queue.
+        for (thread, turn, pid) in watching {
+            if self.draining.is_none()
+                && !self.update_reserved()
+                && self
+                    .ledger
+                    .queue(scope, &thread)
+                    .is_none_or(|q| q.sending.is_none())
+                && self.running[scope]
+                    .store
+                    .prompt_queues
+                    .get(&thread)
+                    .and_then(|queue| queue.first())
+                    .is_some_and(|p| p.id == pid)
+                && self.running[scope].store.settled_cleanly(&thread, &turn)
+                && self.source_moves.ledger.can_start_turn(scope, &thread)
+            {
+                let key = format!("follow-up-{}", uuid::Uuid::new_v4());
+                if let Err(error) = self.act(
+                    0,
+                    &key,
+                    scope,
+                    Action::PromoteQueuedPrompt(thread, pid),
+                    None,
+                ) {
+                    if self.ledger.failed() {
+                        return Err(error);
+                    }
+                    self.running
+                        .get_mut(scope)
+                        .unwrap()
+                        .store
+                        .post_notice(format!("Follow-up paused: {error}"));
+                }
+            }
+        }
+        let live = self.running.get_mut(scope).unwrap();
+        live.store.opencode_forget_key();
         dirty.merge(live.store.drain(vec![], Instant::now()));
         for thread in dirty.dirty_threads() {
             live.tracker.touch(thread);
@@ -3705,105 +4129,6 @@ impl Engine {
         {
             changes.push(Change::Asks {
                 asks: live.state.asks.clone(),
-            });
-        }
-        let mut created = Vec::new();
-        if scope.route.runtime.api_only() {
-            for (key, result) in live.store.take_opencode_completions() {
-                let Some(input) = live.awaiting_input.remove(&key) else {
-                    // Approval-held starts have a receipt but reach the native queue only
-                    // after the answer. A routine's host dispatch has no client receipt.
-                    if live
-                        .opening
-                        .as_ref()
-                        .is_some_and(|(_, opening)| *opening == key)
-                        && let Some((client, key)) = live.opening.take()
-                    {
-                        let response = match result {
-                            Ok(Some(thread)) => {
-                                self.receipts.opened(scope, &key, &thread);
-                                created.push((
-                                    client,
-                                    Server::Opened {
-                                        id: key.clone(),
-                                        scope: scope.clone(),
-                                        thread,
-                                    },
-                                ));
-                                Server::Ack { id: key.clone() }
-                            }
-                            Ok(None) => Server::Error {
-                                id: Some(key.clone()),
-                                message: format!(
-                                    "{} did not report the opened session.",
-                                    scope.route.runtime.name()
-                                ),
-                            },
-                            Err(message) => Server::Error {
-                                id: Some(key.clone()),
-                                message,
-                            },
-                        };
-                        if self.receipts.finish(scope, &key, response.clone()) {
-                            created.push((client, response));
-                        }
-                    }
-                    continue;
-                };
-                let (thread, frame) = match result {
-                    Ok(thread) => (thread, Server::Ack { id: key.clone() }),
-                    Err(message) => (
-                        None,
-                        Server::Error {
-                            id: Some(key.clone()),
-                            message,
-                        },
-                    ),
-                };
-                self.receipts.insert(
-                    scope.clone(),
-                    key.clone(),
-                    live.generation,
-                    input.digest,
-                    frame.clone(),
-                );
-                if let Some(thread) = thread {
-                    self.receipts.opened(scope, &key, &thread);
-                    created.push((
-                        input.client,
-                        Server::Opened {
-                            id: key,
-                            scope: scope.clone(),
-                            thread,
-                        },
-                    ));
-                }
-                created.push((input.client, frame));
-            }
-        } else {
-            live.awaiting_input.retain(|key, input| {
-                let Some(thread) = input.codex_thread.as_deref() else {
-                    return true;
-                };
-                let Some(result) = live.store.take_codex_input_delivery(thread) else {
-                    return true;
-                };
-                let frame = match result {
-                    Ok(()) => Server::Ack { id: key.clone() },
-                    Err(message) => Server::Error {
-                        id: Some(key.clone()),
-                        message,
-                    },
-                };
-                self.receipts.insert(
-                    scope.clone(),
-                    key.clone(),
-                    live.generation,
-                    input.digest,
-                    frame.clone(),
-                );
-                created.push((input.client, frame));
-                false
             });
         }
         let antigravity = scope.route.runtime == ox_desk_core::runtime::Runtime::Antigravity;
@@ -4105,7 +4430,8 @@ impl Engine {
     /// (`live.terminal`), a worker with a preparing forwarded job, and a live
     /// terminal.
     ///
-    /// A parked session row and a held approval are state, not work: the ledger
+    /// A promotion awaiting mode approval still owns a pending send.
+    /// A parked session row and a held tool approval are state, not work: the ledger
     /// keeps them and the next send reopens them. Waiting for those never ended,
     /// so a staged update stayed unapplied and every agent on the host sat
     /// parked until someone spoke to it by hand, which is the restart this
@@ -4121,19 +4447,15 @@ impl Engine {
         self.running
             .values()
             .filter(|live| {
-                !matches!(
-                    live.store.state(),
-                    Connection::Closed(_) | Connection::SignInRequired
-                )
-            })
-            .map(|live| {
-                usize::from(
-                    live.store.has_pending_turn()
+                live.has_pending_promotion()
+                    || (!matches!(
+                        live.store.state(),
+                        Connection::Closed(_) | Connection::SignInRequired
+                    ) && (live.store.has_pending_turn()
                         || live.opening.is_some()
-                        || live.terminal.is_some(),
-                )
+                        || live.terminal.is_some()))
             })
-            .sum()
+            .count()
     }
 
     /// Sends a runtime accepted that have not yet become a running turn, per
@@ -5477,7 +5799,8 @@ impl Engine {
         let Some(live) = self.running.get(scope) else {
             return Ok(());
         };
-        let idle = live.store.live_threads().is_empty()
+        let idle = live.store.prompt_queues.is_empty()
+            && live.store.live_threads().is_empty()
             && live.store.active_turns() == 0
             && live.store.asks().is_empty()
             && !live.store.opening_thread()
@@ -8318,6 +8641,66 @@ mod tests {
         }
 
         #[test]
+        fn prompt_queue_blocks_immediate_and_after_turn_moves_even_after_preflight() {
+            use ox_desk_core::actions::MoveSession;
+            for after_turn in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let state = root.path().canonicalize().unwrap();
+                let (tx, _mailbox) = std::sync::mpsc::sync_channel(32);
+                let (scope, _) = scopes(&state);
+                let mut engine = Engine::open(config(&state), &state, tx).unwrap();
+                let plan = move_plan(&engine, &scope, "lead");
+                let Action::QueuePrompt(_, prompt) = queued("lead") else {
+                    unreachable!()
+                };
+                let sending = (!after_turn).then(|| prompt.id.clone());
+                engine
+                    .ledger
+                    .save_queue(&scope, "lead", &[prompt], sending)
+                    .unwrap();
+                let active = after_turn.then_some("t1");
+                let status = if after_turn { "running" } else { "idle" };
+                let timeline = Timeline {
+                    detail: json!({"active": active, "ready": true}),
+                    ..Default::default()
+                };
+                let (mut source, _) = live_with(
+                    &scope,
+                    vec![view(&scope, "lead", status, "default")],
+                    vec![("lead", timeline)],
+                    vec![],
+                );
+                engine.restore_prompt_queues(&scope, &mut source.store);
+                engine.running.insert(scope.clone(), source);
+                let action = MoveSession {
+                    thread: "lead".into(),
+                    destination: plan.target_host.to_string(),
+                    operation: plan.id.to_string(),
+                    after_turn,
+                };
+                let error = engine
+                    .start_move(1, "move".into(), scope.clone(), action)
+                    .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("Send or clear queued follow-ups")
+                );
+                // A follow-up can also arrive while the destination checks the move.
+                let result = match active {
+                    Some(turn) => engine.queue_move_for_turn(&plan, turn.into()),
+                    None => engine.prepare_source_move(&plan, false),
+                };
+                assert_eq!(result.unwrap_err().to_string(), error.to_string());
+                assert_eq!(engine.source_move_status(plan.id).unwrap(), None);
+                assert_eq!(
+                    Ledger::open(&state).unwrap().restore_queues(&scope).0["lead"][0].id,
+                    "q"
+                );
+            }
+        }
+
+        #[test]
         fn queued_source_move_reserves_the_next_turn_until_the_exact_result_is_idle() {
             use crate::move_ledger::Status;
             let root = tempfile::tempdir().unwrap();
@@ -8336,6 +8719,12 @@ mod tests {
                 engine.prepare_source_move(&plan, true).unwrap(),
                 Status::Queued
             );
+            let error = engine
+                .act(0, "enqueue", &scope, queued("lead"), None)
+                .unwrap_err();
+            assert!(error.to_string().contains("reserved for the host move"));
+            assert!(engine.ledger.queue(&scope, "lead").is_none());
+            assert!(engine.running[&scope].store.prompt_queues.is_empty());
             let send = || Action::SendText(Some("lead".into()), "existing turn".into());
             assert!(engine.check_source_move_action(&scope, &send()).is_ok());
             assert!(
@@ -12563,6 +12952,7 @@ mod tests {
                 send,
             );
             store.use_preferences_in(engine.config.desktop.clone());
+            engine.restore_prompt_queues(scope, &mut store);
             store.apply(LinkEvent::OpenCode(Event::Ready(vec![])));
             engine.running.insert(
                 scope.clone(),
@@ -13167,6 +13557,915 @@ mod tests {
             assert_eq!(saved.outgoing(&sender, "peer-source")[0]["text"], "review");
         }
 
+        fn working_codex(engine: &mut Engine, codex: &Scope, codex_id: &str) {
+            use ox_desk_core::codex::{
+                frame::RequestId,
+                reply::{Reply, TurnStatus},
+            };
+            let frame = |id, reply| {
+                LinkEvent::Frame(Frame::Reply {
+                    id: RequestId::Number(id),
+                    result: Ok(reply),
+                })
+            };
+            let account = || {
+                Reply::Account(
+                    serde_json::from_value(json!({
+                        "account":{"type":"chatgpt","email":"fixture@example.test"}
+                    }))
+                    .unwrap(),
+                )
+            };
+            let mut live = local_live(codex);
+            live.store.apply(frame(1, Reply::Acknowledged));
+            live.store.apply(frame(2, account()));
+            live.store
+                .dispatch(Action::SendText(None, "codex first turn".into()))
+                .unwrap();
+            live.store.apply(frame(
+                4,
+                Reply::Opened(
+                    serde_json::from_value(json!({
+                        "thread":{"id":codex_id,"modelProvider":"openai","cwd":codex.project},
+                        "modelProvider":"openai","model":"stock-model",
+                        "sandbox":{"type":"readOnly"},"approvalPolicy":"on-request",
+                        "approvalsReviewer":"user","activePermissionProfile":null
+                    }))
+                    .unwrap(),
+                ),
+            ));
+            live.store.apply(frame(5, account()));
+            live.store.apply(frame(
+                6,
+                Reply::Turn(TurnStatus {
+                    id: "working".into(),
+                    status: "inProgress".into(),
+                }),
+            ));
+            assert!(live.store.thread_busy(codex_id));
+            engine.running.insert(codex.clone(), live);
+            engine.process(codex, vec![], true).unwrap();
+        }
+        fn queued(thread: &str) -> Action {
+            Action::QueuePrompt(
+                thread.into(),
+                ox_desk_core::mentions::QueuedPrompt {
+                    id: "q".into(),
+                    text: "follow up".into(),
+                    ..Default::default()
+                },
+            )
+        }
+
+        fn promote(thread: &str) -> Action {
+            Action::PromoteQueuedPrompt(thread.into(), "q".into())
+        }
+
+        fn reject_codex(id: i64) -> LinkEvent {
+            LinkEvent::Frame(Frame::Reply {
+                id: RequestId::Number(id),
+                result: Err(ox_desk_core::codex::frame::RpcError {
+                    invalid_reply: false,
+                    code: -32603,
+                    message: "refused".into(),
+                    data: None,
+                }),
+            })
+        }
+
+        #[test]
+        fn prompt_queue_disk_errors_escape_client_and_auto_drain() {
+            use ox_desk_core::codex::activity::{Activity, Change as ActivityChange};
+            for auto in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let state = root.path().canonicalize().unwrap();
+                let (tx, _rx) = std::sync::mpsc::sync_channel(32);
+                let mut engine = Engine::open(config(&state), &state, tx).unwrap();
+                let scope = Scope {
+                    project: state.clone(),
+                    route: Route::CODEX_SUBSCRIPTION,
+                };
+                working_codex(&mut engine, &scope, "t");
+                let _frames = subscriber(&mut engine, 1, &scope);
+                let path = state.join(crate::durable::QUEUES);
+                if auto {
+                    engine.act(1, "enqueue", &scope, queued("t"), None).unwrap();
+                    std::fs::remove_file(&path).unwrap();
+                }
+                std::fs::create_dir(path).unwrap();
+                let result = if auto {
+                    engine.process(
+                        &scope,
+                        vec![LinkEvent::Frame(Frame::Activity(Activity {
+                            thread: "t".into(),
+                            turn: "working".into(),
+                            change: ActivityChange::TurnCompleted {
+                                error: None,
+                                interrupted: false,
+                            },
+                        }))],
+                        false,
+                    )
+                } else {
+                    engine.request(
+                        1,
+                        Client::Act {
+                            id: "enqueue".into(),
+                            scope: scope.clone(),
+                            action: queued("t"),
+                            approval: None,
+                        },
+                    )
+                };
+                assert!(result.is_err());
+                assert!(engine.ledger.failed());
+                assert!(!engine.running[&scope].has_pending_promotion());
+            }
+        }
+
+        #[test]
+        fn prompt_queue_codex_rejection_and_lost_receipts() {
+            use ox_desk_core::codex::reply::Reply;
+            for outcome in [
+                "accept",
+                "reject",
+                "timeout",
+                "disconnect",
+                "end",
+                "replace",
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let (tx, _rx) = std::sync::mpsc::sync_channel(32);
+                let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+                let scope = Scope {
+                    project: root.path().canonicalize().unwrap(),
+                    route: Route::CODEX_SUBSCRIPTION,
+                };
+                working_codex(&mut engine, &scope, "t");
+                engine.act(1, "enqueue", &scope, queued("t"), None).unwrap();
+                engine
+                    .act(
+                        1,
+                        "next",
+                        &scope,
+                        Action::QueuePrompt(
+                            "t".into(),
+                            ox_desk_core::mentions::QueuedPrompt {
+                                id: "next".into(),
+                                text: "next input".into(),
+                                ..Default::default()
+                            },
+                        ),
+                        None,
+                    )
+                    .unwrap();
+                engine
+                    .act(1, "promote", &scope, promote("t"), None)
+                    .unwrap();
+                engine
+                    .process(
+                        &scope,
+                        vec![LinkEvent::Frame(Frame::Reply {
+                            id: RequestId::Number(7),
+                            result: Ok(Reply::Account(
+                                serde_json::from_value(json!({"account":{"type":"chatgpt"}}))
+                                    .unwrap(),
+                            )),
+                        })],
+                        false,
+                    )
+                    .unwrap();
+                assert!(engine.running[&scope].promoting("t"));
+                let events = match outcome {
+                    "accept" | "reject" => {
+                        use ox_desk_core::codex::activity::{Activity, Change as ActivityChange};
+                        let receipt = if outcome == "accept" {
+                            LinkEvent::Frame(Frame::Reply {
+                                id: RequestId::Number(8),
+                                result: Ok(Reply::Steered("working".into())),
+                            })
+                        } else {
+                            reject_codex(8)
+                        };
+                        vec![
+                            receipt,
+                            LinkEvent::Frame(Frame::Activity(Activity {
+                                thread: "t".into(),
+                                turn: "working".into(),
+                                change: ActivityChange::TurnCompleted {
+                                    error: None,
+                                    interrupted: false,
+                                },
+                            })),
+                        ]
+                    }
+                    "replace" => {
+                        engine
+                            .running
+                            .get_mut(&scope)
+                            .unwrap()
+                            .store
+                            .apply(LinkEvent::SignInRequired);
+                        assert!(engine.ensure(&scope, None).unwrap());
+                        assert!(!engine.running[&scope].store.sending(Some("t")));
+                        vec![]
+                    }
+                    "disconnect" => vec![LinkEvent::Closed {
+                        reason: "lost".into(),
+                        stderr_tail: vec![],
+                    }],
+                    "timeout" => {
+                        engine
+                            .running
+                            .get_mut(&scope)
+                            .unwrap()
+                            .store
+                            .tick(Instant::now() + Duration::from_secs(91));
+                        vec![]
+                    }
+                    _ => {
+                        engine
+                            .act(1, "end", &scope, Action::ForceEndSession("t".into()), None)
+                            .unwrap();
+                        vec![]
+                    }
+                };
+                engine.process(&scope, events, false).unwrap();
+                let live = &engine.running[&scope];
+                let disk = Ledger::open(root.path()).unwrap();
+                let queue = disk.queue(&scope, "t").unwrap();
+                if outcome == "accept" {
+                    assert!(live.promoting("t"));
+                    assert_eq!(queue.sending.as_deref(), Some("next"));
+                    assert_eq!(live.store.prompt_queues["t"].len(), 1);
+                    continue;
+                }
+                assert!(!live.has_pending_promotion(), "{outcome}");
+                assert_eq!(
+                    queue.sending.as_deref(),
+                    (outcome != "reject").then_some("q"),
+                    "{outcome}"
+                );
+                assert_eq!(live.store.prompt_queues["t"][0].id, "q");
+                assert_eq!(
+                    live.store.notice() == Some(UNCERTAIN_QUEUE),
+                    outcome != "reject",
+                    "{outcome}"
+                );
+                assert_eq!(live.store.draft(Some("t")), "");
+            }
+        }
+
+        #[test]
+        fn prompt_queue_restored_codex_waits_for_resume() {
+            for events in [
+                vec![LinkEvent::Closed {
+                    reason: "resume failed".into(),
+                    stderr_tail: vec![],
+                }],
+                vec![LinkEvent::SignInRequired],
+                vec![reject_codex(1)],
+                vec![
+                    LinkEvent::Frame(Frame::Reply {
+                        id: RequestId::Number(1),
+                        result: Ok(ox_desk_core::codex::reply::Reply::Acknowledged),
+                    }),
+                    reject_codex(2),
+                ],
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let (tx, _rx) = std::sync::mpsc::sync_channel(32);
+                let scope = Scope {
+                    project: root.path().canonicalize().unwrap(),
+                    route: Route::CODEX_SUBSCRIPTION,
+                };
+                let mut engine =
+                    Engine::open(config(root.path()), root.path(), tx.clone()).unwrap();
+                working_codex(&mut engine, &scope, "t");
+                engine.act(1, "enqueue", &scope, queued("t"), None).unwrap();
+                drop(engine);
+                let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+                let mut live = local_live(&scope);
+                engine.restore_prompt_queues(&scope, &mut live.store);
+                live.store.restore_ended("t", "saved", 1, None);
+                engine.running.insert(scope.clone(), live);
+                engine
+                    .act(1, "promote", &scope, promote("t"), None)
+                    .unwrap();
+                engine.process(&scope, vec![], true).unwrap();
+                assert!(!engine.settled_for_replacement());
+                assert!(Ledger::open(root.path()).unwrap().restore_queues(&scope).1);
+                engine.process(&scope, events, false).unwrap();
+                assert!(engine.settled_for_replacement());
+                assert!(engine.running[&scope].awaiting_input.is_empty());
+                let live = &engine.running[&scope];
+                assert!(!live.has_pending_promotion());
+                assert_eq!(live.store.draft(Some("t")), "");
+                assert_eq!(live.store.prompt_queues["t"][0].id, "q");
+                assert!(!Ledger::open(root.path()).unwrap().restore_queues(&scope).1);
+            }
+        }
+
+        #[test]
+        fn replacing_claude_settles_held_and_resuming_promotions_before_snapshot() {
+            use ox_desk_core::settings_protocol::{VERSION, model::Snapshot};
+            for (held, disk_error) in [(true, false), (false, false), (false, true)] {
+                let root = tempfile::tempdir().unwrap();
+                let (scope, lead, mut engine, _rx) = warm_claude(root.path());
+                engine.end_thread(&scope, &lead, false).unwrap();
+                HostPolicy::YoloAsksEveryTime.save(root.path()).unwrap();
+                let live = engine.running.get_mut(&scope).unwrap();
+                live.store
+                    .restore_ended(&lead, "saved", 1, Some(Access::BypassPermissions));
+                let Action::QueuePrompt(_, prompt) = queued(&lead) else {
+                    unreachable!()
+                };
+                let mut other = prompt.clone();
+                other.id = "other".into();
+                live.store
+                    .prompt_queues
+                    .insert(lead.clone(), vec![other, prompt]);
+                live.persist_queue(&mut engine.ledger, &lead, None).unwrap();
+                let generation = live.generation;
+                let frames = subscriber(&mut engine, 1, &scope);
+                engine
+                    .request(
+                        1,
+                        Client::Act {
+                            id: "promote".into(),
+                            scope: scope.clone(),
+                            action: promote(&lead),
+                            approval: None,
+                        },
+                    )
+                    .unwrap();
+                let job = *engine.mode_requests.keys().next().unwrap();
+                if !held {
+                    engine.answer_activation(1, &scope, job, 0).unwrap();
+                }
+                assert_eq!(engine.mode_requests.contains_key(&job), held);
+                assert!(engine.running[&scope].promoting(&lead));
+                assert!(engine.ledger.restore_queues(&scope).1);
+                engine
+                    .running
+                    .get_mut(&scope)
+                    .unwrap()
+                    .store
+                    .apply(LinkEvent::SignInRequired);
+
+                // Supply the replacement launcher's settings and profile directories.
+                engine.config.ox = root.path().join("ox");
+                let settings = serde_json::to_string(&Snapshot {
+                    version: VERSION,
+                    ..Default::default()
+                })
+                .unwrap();
+                let profiles = json!({"subscription":scope.project.join("native"), "api":scope.project.join("api")});
+                crate::executable::write(
+                    &engine.config.ox,
+                    &format!(
+                        r#"#!/bin/sh
+case "$(cat)" in
+  *claude_profiles*) echo '{profiles}' ;;
+  *read_rows*) echo '{settings}' ;;
+  *) echo '[]' ;;
+esac
+"#
+                    ),
+                );
+                if disk_error {
+                    let path = root.path().join(crate::durable::QUEUES);
+                    std::fs::remove_file(&path).unwrap();
+                    std::fs::create_dir(path).unwrap();
+                    assert!(engine.ensure(&scope, None).is_err());
+                    assert!(engine.ledger.failed());
+                    assert_eq!(
+                        engine.running[&scope].store.state(),
+                        &Connection::SignInRequired
+                    );
+                    continue;
+                }
+                assert!(engine.ensure(&scope, None).unwrap());
+                let live = &engine.running[&scope];
+                assert!(live.awaiting_input.is_empty());
+                assert!(engine.mode_requests.is_empty());
+                let (queues, unknown) = Ledger::open(root.path()).unwrap().restore_queues(&scope);
+                assert!(!unknown);
+                assert_eq!(
+                    queues[&lead]
+                        .iter()
+                        .map(|p| p.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["q", "other"]
+                );
+                assert_eq!(
+                    engine.ledger.restore_queues(&scope),
+                    (queues.clone(), false)
+                );
+                assert_eq!(live.store.prompt_queues, queues);
+                assert_eq!(
+                    live.state.detail["prompt_queue"],
+                    json!(Store::queue_detail(&queues))
+                );
+                assert_ne!(live.store.notice(), Some(UNCERTAIN_QUEUE));
+                assert_ne!(live.state.detail["notice"], UNCERTAIN_QUEUE);
+                let hash = digest(&promote(&lead), &None).unwrap();
+                let receipt = engine
+                    .receipts
+                    .get(&scope, "promote", generation, hash)
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(receipt.result, Server::Error { .. }));
+                assert!(
+                    engine
+                        .action_journal
+                        .claim(&scope, "promote", hash)
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("earlier request failed")
+                );
+                let replies = frames
+                    .try_iter()
+                    .filter_map(
+                        |packet| match serde_json::from_slice::<Server>(&packet).unwrap() {
+                            Server::Error { id: Some(id), .. } if id == "promote" => Some(false),
+                            Server::Ack { id } if id == "promote" => Some(true),
+                            _ => None,
+                        },
+                    )
+                    .collect::<Vec<_>>();
+                assert_eq!(replies, [false]);
+            }
+        }
+
+        #[test]
+        fn prompt_queue_claude_resume_tracks_approval_and_echo() {
+            for choice in [2, 0, 1] {
+                let root = tempfile::tempdir().unwrap();
+                let (scope, lead, mut engine, rx) = warm_claude(root.path());
+                let Action::QueuePrompt(_, prompt) = queued(&lead) else {
+                    unreachable!()
+                };
+                engine
+                    .ledger
+                    .save_queue(&scope, &lead, &[prompt], None)
+                    .unwrap();
+                engine.end_thread(&scope, &lead, false).unwrap();
+                HostPolicy::YoloAsksEveryTime.save(root.path()).unwrap();
+                let mut live = engine.running.remove(&scope).unwrap();
+                live.store
+                    .restore_ended(&lead, "saved", 1, Some(Access::BypassPermissions));
+                engine.restore_prompt_queues(&scope, &mut live.store);
+                engine.running.insert(scope.clone(), live);
+                let frames = subscriber(&mut engine, 1, &scope);
+                let request = || Client::Act {
+                    id: "promote".into(),
+                    scope: scope.clone(),
+                    action: promote(&lead),
+                    approval: None,
+                };
+                let replies = || {
+                    frames
+                        .try_iter()
+                        .filter_map(|packet| {
+                            match serde_json::from_slice::<Server>(&packet).unwrap() {
+                                Server::Ack { id } if id == "promote" => Some(true),
+                                Server::Error { id: Some(id), .. } if id == "promote" => {
+                                    Some(false)
+                                }
+                                _ => None,
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                };
+                engine.request(1, request()).unwrap();
+                engine.request(1, request()).unwrap();
+                assert!(replies().is_empty());
+                assert_eq!(engine.mode_requests.len(), 1);
+                assert!(!engine.settled_for_replacement());
+                assert!(Ledger::open(root.path()).unwrap().restore_queues(&scope).1);
+                let job = *engine.mode_requests.keys().next().unwrap();
+                engine.answer_activation(1, &scope, job, choice).unwrap();
+                if choice != 2 {
+                    assert!(replies().is_empty());
+                    assert!(engine.running[&scope].promoting(&lead));
+                    assert!(Ledger::open(root.path()).unwrap().restore_queues(&scope).1);
+                    if choice == 1 {
+                        engine.end_thread(&scope, &lead, true).unwrap();
+                    }
+                }
+                pump_engine(&mut engine, &scope, &rx, &|e| {
+                    !e.running[&scope].has_pending_promotion()
+                });
+                let (queues, unknown) = Ledger::open(root.path()).unwrap().restore_queues(&scope);
+                assert!(!unknown);
+                assert_eq!(replies(), [choice == 0]);
+                assert_eq!(queues.is_empty(), choice == 0);
+                if choice != 0 {
+                    assert_eq!(queues[&lead][0].id, "q");
+                }
+                assert_eq!(engine.running[&scope].store.draft(Some(&lead)), "");
+            }
+        }
+
+        #[test]
+        fn prompt_queue_mutations_are_durable_before_acknowledgment() {
+            use ox_desk_core::mentions::QueuedPrompt;
+            let root = tempfile::tempdir().unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(32);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let scope = Scope {
+                project: root.path().canonicalize().unwrap(),
+                route: Route::CODEX_SUBSCRIPTION,
+            };
+            working_codex(&mut engine, &scope, "t");
+            let enqueue = |id: &str| {
+                Action::QueuePrompt(
+                    "t".into(),
+                    QueuedPrompt {
+                        id: id.into(),
+                        text: id.into(),
+                        ..Default::default()
+                    },
+                )
+            };
+            for action in [
+                enqueue("one"),
+                enqueue("two"),
+                Action::EditQueuedPrompt("t".into(), "one".into(), "edited".into()),
+                Action::ReorderQueuedPrompt("t".into(), "one".into(), 1),
+                Action::RemoveQueuedPrompt("t".into(), "two".into()),
+                Action::RemoveQueuedPrompt("t".into(), "one".into()),
+            ] {
+                engine.act(1, "change", &scope, action, None).unwrap();
+                let disk = Ledger::open(root.path()).unwrap();
+                assert_eq!(
+                    disk.restore_queues(&scope).0,
+                    engine.running[&scope].store.prompt_queues
+                );
+            }
+            assert!(engine.running[&scope].store.prompt_queues.is_empty());
+        }
+
+        #[test]
+        fn prompt_queue_opencode_delivery() {
+            use ox_desk_core::{
+                mentions::{ComposerContext, ImageInput, QueuedPrompt},
+                store::opencode::{Command, Event},
+            };
+            for (manual, success, closed) in [
+                (true, false, false),
+                (false, false, false),
+                (false, true, false),
+                (true, true, false),
+                (false, false, true),
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let scope = Scope {
+                    project: root.path().canonicalize().unwrap(),
+                    route: Runtime::OpenCode.route(Some("fixture/model".into())),
+                };
+                let (mut engine, commands, _mailbox) = opencode_route(root.path(), &scope);
+                let frames = subscriber(&mut engine, 1, &scope);
+                let snapshot = |active: bool| {
+                    let mut event = opencode_snapshot("t", &[("user", "first")]);
+                    if let Event::Snapshot {
+                        session,
+                        transcript,
+                        ..
+                    } = &mut event
+                    {
+                        if active {
+                            session.status = "running".into();
+                            transcript.detail["active"] = json!("turn-0");
+                        } else {
+                            session.detail["last_result"] =
+                                json!({"turn":"turn-0","completed_at":1,"outcome":"completed"});
+                        }
+                    }
+                    event
+                };
+                opencode_answer(&mut engine, &scope, vec![snapshot(true)]);
+                let prompt = QueuedPrompt {
+                    id: "promoted".into(),
+                    text: "check this".into(),
+                    created_at: 123,
+                    contexts: vec![ComposerContext::TerminalExcerpt {
+                        command: None,
+                        exit_code: None,
+                        excerpt: "example".into(),
+                    }],
+                    attachments: vec![ImageInput::Clipboard(
+                        "image/png".into(),
+                        "data:image/png;base64,AAAA".into(),
+                    )],
+                };
+                let other = QueuedPrompt {
+                    id: "other".into(),
+                    text: "later".into(),
+                    ..Default::default()
+                };
+                let enqueue = |p: QueuedPrompt| Client::Act {
+                    id: format!("enqueue-{}", p.id),
+                    scope: scope.clone(),
+                    action: Action::QueuePrompt("t".into(), p),
+                    approval: None,
+                };
+                for p in [prompt.clone(), other.clone()] {
+                    engine.request(1, enqueue(p)).unwrap();
+                }
+                let retried = enqueue(prompt.clone());
+                assert_eq!(
+                    frames
+                        .try_iter()
+                        .filter(|packet| matches!(
+                            serde_json::from_slice::<Server>(packet).unwrap(),
+                            Server::Ack { .. }
+                        ))
+                        .count(),
+                    2
+                );
+                let promote = || Action::PromoteQueuedPrompt("t".into(), "promoted".into());
+                if manual {
+                    engine
+                        .act(
+                            1,
+                            "move",
+                            &scope,
+                            Action::ReorderQueuedPrompt("t".into(), "promoted".into(), 1),
+                            None,
+                        )
+                        .unwrap();
+                    engine.draining = Some(Instant::now());
+                }
+                opencode_answer(&mut engine, &scope, vec![snapshot(false)]);
+                if manual {
+                    engine.draining = None;
+                    assert!(commands.try_recv().is_err());
+                    let request = || Client::Act {
+                        id: "manual".into(),
+                        scope: scope.clone(),
+                        action: promote(),
+                        approval: None,
+                    };
+                    engine.request(1, request()).unwrap();
+                    engine.request(1, request()).unwrap();
+                }
+                let (key, command) = commands.try_recv().unwrap_or_else(|e| {
+                    panic!("{manual} {e} {:?}", engine.running[&scope].store.notice())
+                });
+                assert!(
+                    matches!(command,Command::Send{id:Some(id),images,..} if id=="t" && images==prompt.attachments)
+                );
+                assert!(!engine.settled_for_replacement());
+                assert!(engine.act(1, "again", &scope, promote(), None).is_err());
+                assert!(
+                    engine
+                        .act(
+                            1,
+                            "cancel",
+                            &scope,
+                            Action::RemoveQueuedPrompt("t".into(), "promoted".into()),
+                            None
+                        )
+                        .is_err()
+                );
+                assert!(commands.try_recv().is_err());
+                let disk = Ledger::open(root.path()).unwrap();
+                assert_eq!(
+                    disk.queue(&scope, "t").unwrap().sending.as_deref(),
+                    Some("promoted")
+                );
+                assert!(disk.restore_queues(&scope).0["t"].contains(&prompt));
+                let event = if closed {
+                    Event::Closed("offline".into())
+                } else {
+                    Event::Finished {
+                        key,
+                        result: if success {
+                            Ok(None)
+                        } else {
+                            Err("rejected".into())
+                        },
+                    }
+                };
+                opencode_answer(&mut engine, &scope, vec![event]);
+                let live = &engine.running[&scope];
+                assert!(live.awaiting_input.is_empty());
+                let expected = if success {
+                    vec![other]
+                } else {
+                    vec![prompt, other]
+                };
+                assert_eq!(live.store.prompt_queues["t"], expected);
+                assert_eq!(
+                    live.state.detail["prompt_queue"]["t"][0]["id"],
+                    expected[0].id
+                );
+                if !success {
+                    assert!(
+                        live.state.detail["notice"]
+                            .as_str()
+                            .unwrap()
+                            .contains(if closed { "unknown" } else { "rejected" })
+                    );
+                }
+                if manual {
+                    let replies = frames
+                        .try_iter()
+                        .map(|p| serde_json::from_slice::<Server>(&p).unwrap())
+                        .filter(|f| !matches!(f, Server::Delta { .. }))
+                        .collect::<Vec<_>>();
+                    assert_eq!(replies.len(), 1, "{replies:?}");
+                    if success {
+                        assert!(matches!(&replies[0],Server::Ack{id} if id=="manual"));
+                    } else {
+                        assert!(
+                            matches!(&replies[0],Server::Error{id:Some(id),message} if id=="manual" && message=="rejected")
+                        );
+                    }
+                }
+                if !closed {
+                    opencode_answer(&mut engine, &scope, vec![snapshot(false), snapshot(false)]);
+                }
+                assert!(commands.try_recv().is_err());
+                drop(engine);
+                let (mut replacement, new_commands, _mailbox) = opencode_route(root.path(), &scope);
+                assert_eq!(
+                    replacement.running[&scope].store.prompt_queues["t"],
+                    expected
+                );
+                if success {
+                    // Replay a lost enqueue acknowledgment after the original
+                    // prompt has already left the queue on the old host.
+                    let replies = subscriber(&mut replacement, 1, &scope);
+                    opencode_answer(&mut replacement, &scope, vec![snapshot(true)]);
+                    replacement.request(1, retried).unwrap();
+                    assert!(replies.try_iter().any(|packet|matches!(serde_json::from_slice::<Server>(&packet).unwrap(),Server::Ack{id} if id=="enqueue-promoted")));
+                    assert!(new_commands.try_recv().is_err());
+                }
+                if closed {
+                    opencode_answer(
+                        &mut replacement,
+                        &scope,
+                        vec![snapshot(true), snapshot(false)],
+                    );
+                    opencode_answer(&mut replacement, &scope, vec![snapshot(true)]);
+                    opencode_answer(&mut replacement, &scope, vec![snapshot(false)]);
+                    assert!(new_commands.try_recv().is_err());
+                }
+                let (queues, uncertain) = replacement.ledger.restore_queues(&scope);
+                assert_eq!(uncertain, closed);
+                assert_eq!(queues["t"], expected);
+                assert_eq!(
+                    replacement.cold[&scope].detail["prompt_queue"]["t"][0]["id"],
+                    expected[0].id
+                );
+            }
+        }
+        #[test]
+        fn prompt_queue_advances_once_only_on_success() {
+            use ox_desk_core::{
+                codex::activity::{Activity, Change as ActivityChange},
+                mentions::QueuedPrompt,
+            };
+            for (stopped, error, draining, reserved) in [
+                (false, None, false, false),
+                (true, None, false, false),
+                (false, Some("turn failed".to_string()), false, false),
+                (false, None, true, false),
+                (false, None, false, true),
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let (tx, _rx) = std::sync::mpsc::sync_channel(32);
+                let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+                let scope = Scope {
+                    project: root.path().canonicalize().unwrap(),
+                    route: Route::CODEX_SUBSCRIPTION,
+                };
+                let (peer, _frames) = crate::transport::test_peer();
+                engine.clients.insert(
+                    1,
+                    ClientState {
+                        update_lease: None,
+                        peer,
+                        version: Some(wire::VERSION),
+                        prepared: None,
+                        subscription: None,
+                        catalog: false,
+                        watch_resources: false,
+                        terminal: false,
+                        surface: None,
+                    },
+                );
+
+                if reserved {
+                    assert_eq!(engine.reserve_idle_update(1), (true, None));
+                }
+                working_codex(&mut engine, &scope, "thread");
+                for id in ["first", "second"] {
+                    engine
+                        .act(
+                            0,
+                            id,
+                            &scope,
+                            Action::QueuePrompt(
+                                "thread".into(),
+                                QueuedPrompt {
+                                    id: id.into(),
+                                    text: id.into(),
+                                    ..Default::default()
+                                },
+                            ),
+                            None,
+                        )
+                        .unwrap();
+                }
+                engine.process(&scope, vec![], true).unwrap();
+                assert_eq!(
+                    engine.running[&scope].state.detail["prompt_queue"]["thread"][1]["id"],
+                    "second"
+                );
+                if draining {
+                    engine.draining = Some(Instant::now());
+                }
+                let finished = || {
+                    LinkEvent::Frame(Frame::Activity(Activity {
+                        thread: "thread".into(),
+                        turn: "working".into(),
+                        change: ActivityChange::TurnCompleted {
+                            error: error.clone(),
+                            interrupted: stopped,
+                        },
+                    }))
+                };
+                engine.process(&scope, vec![finished()], false).unwrap();
+                engine.process(&scope, vec![finished()], false).unwrap();
+                let clean = !stopped && error.is_none() && !draining && !reserved;
+                assert_eq!(engine.running[&scope].store.sending(Some("thread")), clean);
+                assert_eq!(
+                    engine.running[&scope].store.prompt_queues["thread"].len(),
+                    2
+                );
+                if clean {
+                    use ox_desk_core::codex::reply::{Reply, TurnStatus};
+                    let reply = |id, result| {
+                        LinkEvent::Frame(Frame::Reply {
+                            id: RequestId::Number(id),
+                            result: Ok(result),
+                        })
+                    };
+                    engine
+                        .process(
+                            &scope,
+                            vec![
+                                reply(
+                                    7,
+                                    Reply::Account(
+                                        serde_json::from_value(
+                                            json!({"account":{"type":"chatgpt"}}),
+                                        )
+                                        .unwrap(),
+                                    ),
+                                ),
+                                reply(
+                                    8,
+                                    Reply::Turn(TurnStatus {
+                                        id: "next".into(),
+                                        status: "inProgress".into(),
+                                    }),
+                                ),
+                            ],
+                            false,
+                        )
+                        .unwrap();
+                }
+                let store = &engine.running[&scope].store;
+                assert_eq!(
+                    store.prompt_queues["thread"].len(),
+                    if clean { 1 } else { 2 },
+                    "{:?}",
+                    store.notice()
+                );
+                assert_eq!(
+                    store.prompt_queues["thread"][0].id,
+                    if clean { "second" } else { "first" }
+                );
+                let expected = store.prompt_queues.clone();
+                if draining {
+                    assert!(engine.settled_for_replacement());
+                }
+                drop(engine);
+                let (tx, _rx) = std::sync::mpsc::sync_channel(32);
+                let next = Engine::open(config(root.path()), root.path(), tx).unwrap();
+                assert_eq!(next.ledger.restore_queues(&scope), (expected, false));
+                assert_eq!(
+                    next.cold[&scope].detail["prompt_queue"]["thread"][0]["id"],
+                    if clean { "second" } else { "first" }
+                );
+            }
+        }
         #[test]
         fn hosted_codex_and_claude_exchange_session_messages_at_turn_boundaries() {
             use ox_desk_core::codex::{
@@ -13197,36 +14496,7 @@ mod tests {
                     .unwrap(),
                 )
             };
-            let mut live = local_live(&codex);
-            live.store.apply(frame(1, Reply::Acknowledged));
-            live.store.apply(frame(2, account()));
-            live.store
-                .dispatch(Action::SendText(None, "codex first turn".into()))
-                .unwrap();
-            live.store.apply(frame(
-                4,
-                Reply::Opened(
-                    serde_json::from_value(json!({
-                        "thread":{"id":codex_id,"modelProvider":"openai","cwd":codex.project},
-                        "modelProvider":"openai","model":"stock-model",
-                        "sandbox":{"type":"readOnly"},"approvalPolicy":"on-request",
-                        "approvalsReviewer":"user","activePermissionProfile":null
-                    }))
-                    .unwrap(),
-                ),
-            ));
-            live.store.apply(frame(5, account()));
-            live.store.apply(frame(
-                6,
-                Reply::Turn(TurnStatus {
-                    id: "working".into(),
-                    status: "inProgress".into(),
-                }),
-            ));
-            assert!(live.store.thread_busy(codex_id));
-            engine.running.insert(codex.clone(), live);
-            engine.process(&codex, vec![], true).unwrap();
-
+            working_codex(&mut engine, &codex, codex_id);
             let claude_access = engine.running[&claude]
                 .store
                 .applied_access(Some(&claude_id));

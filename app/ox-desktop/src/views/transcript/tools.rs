@@ -164,7 +164,7 @@ pub(super) fn occurrences(text: &str, query: &str) -> Vec<Range<usize>> {
 }
 
 /// What an entry copies as. A picture without a path has no words to copy.
-fn entry_text(entry: &Entry) -> Cow<'_, str> {
+pub(super) fn entry_text(entry: &Entry) -> Cow<'_, str> {
     text_of(entry, None)
 }
 

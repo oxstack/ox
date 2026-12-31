@@ -176,6 +176,37 @@ impl State {
         }
     }
 
+    pub(crate) fn context(
+        &self,
+        path: &str,
+        offset: usize,
+        page: &Page,
+    ) -> Option<ox_desk_core::mentions::ComposerContext> {
+        let (rows, excerpt) = if let Some(line) = self.selected_line(page) {
+            (line.rows.clone(), line.text.clone())
+        } else {
+            (0..page.lines.len(), page.plain()?)
+        };
+        // A mixed hunk refers to the new file. Deletion-only selections
+        // refer to the old file, whose coordinates can be much larger.
+        let lines = &page.lines[rows.clone()];
+        let deleted = lines
+            .iter()
+            .all(|line| line.kind == file_change::Kind::Removed || line.source.is_none());
+        let mut numbers = lines
+            .iter()
+            .filter(|line| deleted || line.kind != file_change::Kind::Removed)
+            .filter_map(|line| line.source);
+        let first = numbers.next();
+        let last = numbers.next_back().or(first);
+        Some(ox_desk_core::mentions::ComposerContext::DiffRange {
+            path: path.into(),
+            start_line: first.unwrap_or(offset + rows.start + 1),
+            end_line: last.unwrap_or(offset + rows.end),
+            excerpt,
+            note: first.is_none().then(|| "Visible patch rows".into()),
+        })
+    }
     pub(crate) fn selected_line(&self, page: &Page) -> Option<&VisibleLine> {
         let LineSelection::Selected(line) = &self.line_selection else {
             return None;
@@ -541,6 +572,29 @@ mod tests {
     }
 
     #[test]
+    fn selected_patch_rows_follow_hunks_across_pages() {
+        let mut state = State::new(binding());
+        state.toggle("src/a.rs");
+        state.toggle_line_selection();
+        let page = file_change::page(
+            ["@@ -40,2 +90,2 @@\n context\n-old\n+new\n@@ -180 +210 @@\n+more"],
+            2,
+            PAGE_LINES,
+        );
+        for (row, number) in [(0, 41), (1, 91), (3, 210)] {
+            state.select_line(page.visible_line(row).unwrap());
+            let Some(ox_desk_core::mentions::ComposerContext::DiffRange {
+                start_line,
+                end_line,
+                ..
+            }) = state.context("src/a.rs", 2, &page)
+            else {
+                panic!()
+            };
+            assert_eq!((start_line, end_line), (number, number));
+        }
+    }
+    #[test]
     fn selection_requires_its_mode_current_page_bytes_and_open_file() {
         let mut state = State::new(binding());
         let original = file_change::page(["+before\n-next\n"], 0, PAGE_LINES);
@@ -553,6 +607,10 @@ mod tests {
         state.toggle_line_selection();
         state.select_line(line.clone());
         assert_eq!(state.selected_line(&original), Some(&line));
+        assert_eq!(
+            state.context("src/a.rs", 0, &original).unwrap().excerpt(),
+            "+before"
+        );
         assert!(state.selected_line(&changed).is_none());
         state.record_copy(CopyKind::Line, true);
         assert!(state.copied(CopyKind::Line));

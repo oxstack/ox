@@ -24,6 +24,7 @@ pub(crate) enum Kind {
 pub(crate) struct Line {
     pub text: String,
     pub kind: Kind,
+    pub source: Option<usize>,
     /// The row begins a line of the patch. A row that continues a line split
     /// at [`BYTES_PER_LINE`] is `false`, so a copy can rejoin the fragments
     /// without inventing a line break inside the original line.
@@ -95,6 +96,19 @@ pub(crate) fn has_text(diff: &str) -> bool {
     diff.bytes().any(|byte| !byte.is_ascii_whitespace())
 }
 
+fn hunk_start(header: &str) -> Option<(usize, usize)> {
+    let mut parts = header.strip_prefix("@@ -")?.split_whitespace();
+    let old = parts.next()?.split(',').next()?.parse().ok()?;
+    let new = parts
+        .next()?
+        .strip_prefix('+')?
+        .split(',')
+        .next()?
+        .parse()
+        .ok()?;
+    (parts.next()? == "@@").then_some((old, new))
+}
+
 /// At most `limit` display rows after `skip`, across the files' patches.
 /// Each raw line keeps its classification when split into display rows.
 pub(crate) fn page<'a>(
@@ -104,7 +118,30 @@ pub(crate) fn page<'a>(
 ) -> Page {
     let mut lines = Vec::new();
     for diff in patches {
+        let mut hunk = None;
         for raw in diff.lines() {
+            let source = if raw.starts_with("@@") {
+                hunk = hunk_start(raw);
+                None
+            } else if let Some((old, new)) = hunk.as_mut() {
+                let number = match raw.as_bytes().first() {
+                    Some(b'-') => Some(*old),
+                    Some(b'+' | b' ') => Some(*new),
+                    _ => None,
+                };
+                if raw.starts_with(['-', ' ']) {
+                    *old = old.saturating_add(1);
+                }
+                if raw.starts_with(['+', ' ']) {
+                    *new = new.saturating_add(1);
+                }
+                if number.is_none() && !raw.starts_with('\\') {
+                    hunk = None;
+                }
+                number
+            } else {
+                None
+            };
             let kind = kind(raw);
             let mut rest = raw;
             let mut starts_line = true;
@@ -123,6 +160,7 @@ pub(crate) fn page<'a>(
                     lines.push(Line {
                         text: rest[..end].to_owned(),
                         kind,
+                        source,
                         starts_line,
                     });
                 }

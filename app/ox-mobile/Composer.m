@@ -21,6 +21,7 @@ typedef NS_ENUM(uint32_t, OXComposerAction) {
     OXComposerFocus,
     OXComposerReturn,
     OXComposerBackspace,
+    OXComposerPasteDocument,
 };
 
 // One suggestion row is an array of these fields. A command row has an empty
@@ -46,6 +47,9 @@ enum {
              terminal:(BOOL)terminal
             canSubmit:(BOOL)canSubmit
               running:(BOOL)running
+            queueNext:(BOOL)queueNext
+              editing:(BOOL)editing
+        canAttachFile:(BOOL)canAttachFile
           enterSends:(BOOL)enterSends
          attachments:(BOOL)attachments
            canAttach:(BOOL)canAttach
@@ -55,7 +59,9 @@ enum {
 - (void)showTranscript:(NSArray<NSString *> *)rows limited:(BOOL)limited epoch:(uint64_t)epoch;
 - (void)setTextSize:(int32_t)size;
 - (BOOL)acceptsImages;
+- (BOOL)acceptsDocuments;
 - (void)pasteImage;
+- (void)pasteDocument:(NSString *)text;
 @end
 
 // The actions stack can change the editor width after the composer's layout
@@ -86,7 +92,12 @@ enum {
     if ([self pastesImage]) {
         [self.composerView pasteImage];
     } else {
-        [super paste:sender];
+        NSString *text = self.composerView.acceptsDocuments ? UIPasteboard.generalPasteboard.string : nil;
+        if ([text lengthOfBytesUsingEncoding:NSUTF8StringEncoding] >= 32768) {
+            [self.composerView pasteDocument:text];
+        } else {
+            [super paste:sender];
+        }
     }
 }
 
@@ -199,6 +210,7 @@ static __weak OXComposer *composer;
     BOOL _enterSends;
     BOOL _hasAttachments;
     BOOL _canAttach;
+    BOOL _canAttachFile;
     BOOL _canReadTranscript;
     BOOL _mentionRows;
     // The editor was asked to take the keyboard before it was shown.
@@ -902,6 +914,9 @@ static __weak OXComposer *composer;
              terminal:(BOOL)terminal
             canSubmit:(BOOL)canSubmit
               running:(BOOL)running
+            queueNext:(BOOL)queueNext
+              editing:(BOOL)editing
+        canAttachFile:(BOOL)canAttachFile
           enterSends:(BOOL)enterSends
          attachments:(BOOL)attachments
            canAttach:(BOOL)canAttach
@@ -945,8 +960,9 @@ static __weak OXComposer *composer;
     }
     _canSubmit = canSubmit;
     _enterSends = enterSends;
-    _hasAttachments = attachments;
+    _hasAttachments = attachments || editing;
     _canAttach = canAttach;
+    _canAttachFile = canAttachFile;
     _canReadTranscript = canReadTranscript;
     [self voiceOverChanged:nil];
 #if TARGET_OS_SIMULATOR
@@ -969,12 +985,12 @@ static __weak OXComposer *composer;
     _placeholder.text = terminal ? @"Write to the terminal"
         : conversation ? @"Message" : @"Type, dictate or paste a prompt";
     _editor.accessibilityLabel = _placeholder.text;
-    NSString *expectedTitle = running ? @"Steer" : @"Send";
+    NSString *expectedTitle = editing ? @"Save" : running ? (queueNext ? @"Queue" : @"Steer") : @"Send";
     if (![_send.accessibilityLabel isEqualToString:expectedTitle]) {
         UIButtonConfiguration *sendConfig = [_send.configuration copy];
         if (sendConfig) {
-            sendConfig.title = running ? expectedTitle : nil;
-            sendConfig.image = running ? nil : [UIImage systemImageNamed:@"arrow.up"];
+            sendConfig.title = (editing || running) ? expectedTitle : nil;
+            sendConfig.image = (editing || running) ? nil : [UIImage systemImageNamed:@"arrow.up"];
             _send.accessibilityLabel = expectedTitle;
             _send.configuration = sendConfig;
         }
@@ -1158,8 +1174,16 @@ static __weak OXComposer *composer;
     }
 }
 
+- (BOOL)acceptsDocuments {
+    return _canAttachFile && _pendingSubmit == 0;
+}
+
 - (BOOL)acceptsImages {
     return !_attach.hidden && _attach.enabled;
+}
+
+- (void)pasteDocument:(NSString *)text {
+    [self emit:OXComposerPasteDocument text:text];
 }
 
 - (void)pasteImage {
@@ -1261,7 +1285,7 @@ static __weak OXComposer *composer;
 @end
 
 void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
-                          bool conversation, bool terminal, bool can_submit, bool running, bool enter_sends,
+                          bool conversation, bool terminal, bool can_submit, bool running, bool queue_next, bool editing, bool can_attach_file, bool enter_sends,
                           bool attachments, bool can_attach, bool can_read_transcript,
                           const uint8_t *text, size_t text_len,
                           const OXComposerSuggestion *suggestions, size_t suggestion_count) {
@@ -1291,7 +1315,8 @@ void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
     dispatch_async(dispatch_get_main_queue(), ^{
         [composer showWithEpoch:epoch revision:revision visible:visible conversation:conversation
                        terminal:terminal
-                      canSubmit:can_submit running:running enterSends:enter_sends
+                      canSubmit:can_submit running:running queueNext:queue_next
+                        editing:editing canAttachFile:can_attach_file enterSends:enter_sends
                     attachments:attachments canAttach:can_attach canReadTranscript:can_read_transcript
                            text:value ?: @"" suggestions:rows];
     });

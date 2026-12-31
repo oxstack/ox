@@ -333,7 +333,9 @@ impl Workbench {
         };
         let inline_images = store.replica_can_attach_image(owner);
         let documents = store.replica_can_attach_file(owner);
-        if store.selected() != owner || !store.can_compose(owner) {
+        if store.selected() != owner
+            || !(store.can_compose(owner) || owner.is_some_and(|t| store.can_queue(t)))
+        {
             return;
         }
         if self.link.remote().is_some() {
@@ -470,11 +472,34 @@ impl Workbench {
         let Some(store) = &self.store else {
             return false;
         };
-        if store.selected() != owner.as_deref() || !store.can_compose(owner.as_deref()) {
+        if store.selected() != owner.as_deref()
+            || !(store.can_compose(owner.as_deref())
+                || owner
+                    .as_deref()
+                    .is_some_and(|thread| store.can_queue(thread)))
+        {
             return false;
         }
         let inline_images = store.replica_can_attach_image(owner.as_deref());
         let can_pick = self.can_pick_files(store, owner.as_deref());
+        if store.replica_can_attach_file(owner.as_deref())
+            && let Some(text) = clip.text()
+            && let Some(store) = self.store.as_mut()
+        {
+            match store.attach_pasted_document(owner.as_deref(), &text) {
+                Ok(false) => {}
+                Ok(true) => {
+                    self.schedule_draft_save(cx);
+                    cx.notify();
+                    return true;
+                }
+                Err(error) => {
+                    self.launch_error = Some(error.to_string());
+                    cx.notify();
+                    return true;
+                }
+            }
+        }
         let mut images = vec![];
         let mut handled = false;
         for entry in clip.entries() {

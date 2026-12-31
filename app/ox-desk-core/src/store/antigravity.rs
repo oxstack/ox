@@ -1010,9 +1010,23 @@ impl Store {
         Ok(())
     }
 
+    pub(super) fn antigravity_pending_prompt(&self, id: &str) -> Option<i64> {
+        let session = &self.agy().sessions[&self.agy_generation(id)?];
+        session.prompts.keys().next_back().copied()
+    }
+
     fn antigravity_remove(&mut self, generation: i64) -> Option<Session> {
         self.antigravity_clear_asks(generation, false);
         let session = self.agy_mut().sessions.remove(&generation)?;
+        if let Some(id) = &session.owner
+            && let Some(super::Promotion::Antigravity(seq)) = self.promotions.get(id)
+            && session.prompts.contains_key(seq)
+        {
+            self.promotions.insert(
+                id.clone(),
+                super::Promotion::Finished(super::PromotionResult::Unknown),
+            );
+        }
         if let Some(id) = &session.owner
             && let Some(t) = self.transcripts.get_mut(id)
         {
@@ -1990,6 +2004,15 @@ impl Store {
         {
             self.remember_memory_attachment(id, attachment);
         }
+        let promoted = matches!(self.promotions.get(id),Some(super::Promotion::Antigravity(request)) if *request == seq);
+        if promoted {
+            let outcome = match &result {
+                Ok(_) => super::PromotionResult::Accepted,
+                Err(error) => super::PromotionResult::Rejected(error.clone()),
+            };
+            self.promotions
+                .insert(id.into(), super::Promotion::Finished(outcome));
+        }
         let tracked = prompt.image_request.is_some();
         if let Some(request) = prompt.image_request {
             self.antigravity_record_image(id, number, request, result.is_ok());
@@ -2003,7 +2026,7 @@ impl Store {
             });
         }
         if let Err(error) = &result {
-            if prompt.worker_notice.is_none() {
+            if !promoted && prompt.worker_notice.is_none() {
                 if !tracked {
                     self.restored_drafts
                         .entry(id.into())
@@ -2421,6 +2444,79 @@ mod image_tests {
             prompt[2],
             json!({"type": "image", "mimeType": "image/jpeg", "data": "/9j/"})
         );
+    }
+
+    #[test]
+    fn promoted_antigravity_resume_waits_for_its_prompt_result() {
+        use crate::settings_protocol::{VERSION, model::Snapshot};
+        use crate::store::PromotionResult;
+        for outcome in ["startup", "reject", "closed", "accepted"] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path();
+            let id = "antigravity:saved";
+            let row = serde_json::from_value(json!({"id":id,"cwd":dir,"modelProvider":PROVIDER}))
+                .unwrap();
+            save_row(&dir.join("agy-sessions.json"), &row, 0).unwrap();
+            let mut store = open_agy(dir);
+            let settings = serde_json::to_string(&Snapshot {
+                version: VERSION,
+                ..Default::default()
+            })
+            .unwrap();
+            crate::executable::write(
+                &dir.join("ox"),
+                &format!("#!/bin/sh\n/bin/cat >/dev/null\necho '{settings}'\n"),
+            );
+            crate::executable::write(&dir.join("agy"), "#!/bin/sh\nexec /bin/cat >/dev/null\n");
+            store.agy_mut().ox = dir.join("ox");
+            store.agy_mut().path = dir.into();
+            store.restore_ended(id, "saved", 1, None);
+            store
+                .send_client_message(Some(id.into()), "continue".into(), vec![])
+                .unwrap();
+            store.track_promotion(id);
+            assert!(store.take_promotion_result(id).is_none());
+            let generation = store.agy_generation(id).unwrap();
+            if outcome == "startup" {
+                store.antigravity_failed(generation, "startup failed".into());
+            } else {
+                store
+                    .agy_mut()
+                    .sessions
+                    .get_mut(&generation)
+                    .unwrap()
+                    .pending = None;
+                store.antigravity_ready(generation).unwrap();
+                assert!(store.take_promotion_result(id).is_none());
+                let seq = store.antigravity_pending_prompt(id).unwrap();
+                if outcome == "closed" {
+                    store.antigravity_failed(generation, "connection lost".into());
+                } else {
+                    let result = if outcome == "reject" {
+                        Err("refused".into())
+                    } else {
+                        Ok(json!({"stopReason":"end_turn"}))
+                    };
+                    store
+                        .antigravity_event(Event(EventKind::Pipe {
+                            generation,
+                            event: pipe::Event::Reply { id: seq, result },
+                        }))
+                        .unwrap();
+                }
+            }
+            assert!(
+                matches!(
+                    (outcome, store.take_promotion_result(id)),
+                    ("startup" | "reject", Some(PromotionResult::Rejected(_)))
+                        | ("closed", Some(PromotionResult::Unknown))
+                        | ("accepted", Some(PromotionResult::Accepted))
+                ),
+                "{outcome}"
+            );
+            assert!(store.draft(Some(id)).is_empty());
+            assert!(!store.restored_drafts.contains_key(id));
+        }
     }
 
     #[test]

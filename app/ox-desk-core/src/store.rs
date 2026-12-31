@@ -149,6 +149,7 @@ pub struct Store {
     ended_threads: HashSet<String>,
     /// Ended threads a message is waiting on: reopened, and the draft is sent once ready.
     resume_sends: HashSet<String>,
+    promotions: HashMap<String, Promotion>,
     /// The host's stamp on the action being dispatched now. Each submit copies it, so a
     /// queued or deferred message keeps the sender that was current when it was accepted.
     sender: Option<crate::surface::Sender>,
@@ -205,6 +206,11 @@ pub struct Store {
     held_yolo_resumes: HashMap<String, bool>,
     worker_ceilings: HashMap<String, crate::modes::Level>,
     selection: u64,
+    pub prompt_queues: std::collections::BTreeMap<String, Vec<crate::mentions::QueuedPrompt>>,
+    editing: Option<String>,
+    preview_context: Option<usize>,
+    show_stash: bool,
+    stashes: HashMap<Option<String>, Vec<compose::Draft>>,
     drafts: HashMap<Option<String>, compose::Draft>,
     changed: Changed,
     profile: Profile,
@@ -305,6 +311,7 @@ impl Store {
             terminal_threads: Default::default(),
             ended_threads: Default::default(),
             resume_sends: Default::default(),
+            promotions: Default::default(),
             sender: None,
             memory: None,
             memory_attachments: HashMap::new(),
@@ -331,6 +338,11 @@ impl Store {
             start_models: None,
             automated_launch: false,
             selection: 0,
+            prompt_queues: Default::default(),
+            editing: None,
+            preview_context: None,
+            show_stash: false,
+            stashes: Default::default(),
             drafts: HashMap::new(),
             changed: Changed::default(),
             profile,
@@ -410,6 +422,7 @@ impl Store {
             return false;
         }
         if self.is_opencode() {
+            self.stashes = std::mem::take(&mut previous.stashes);
             self.drafts = std::mem::take(&mut previous.drafts);
             self.selected.clone_from(&previous.selected);
             return false;
@@ -449,6 +462,7 @@ impl Store {
         self.reopen.retain(|id| !self.moving_threads.contains(id));
         self.reopen.sort_unstable();
         self.reopen.dedup();
+        self.stashes = std::mem::take(&mut previous.stashes);
         self.drafts = std::mem::take(&mut previous.drafts);
         self.next_preset = previous.next_preset;
         self.catalog = std::mem::take(&mut previous.catalog);
@@ -735,6 +749,7 @@ impl Store {
         for id in expired {
             if let Some((_, pending)) = self.pending.remove(&id) {
                 self.link.forget(id);
+                self.forget_delivery(&pending);
                 self.failed(pending, "Codex request timed out".into());
             }
         }
@@ -915,6 +930,7 @@ impl Store {
                 let sign_in = self.state == Connection::SignInRequired;
                 self.changed.mark(Changed::CONNECTION | Changed::ASK);
                 for (_, (_, pending)) in std::mem::take(&mut self.pending) {
+                    self.forget_delivery(&pending);
                     self.failed(pending, reason.clone());
                 }
                 for id in std::mem::take(&mut self.pending_codex_moves).into_keys() {
@@ -978,6 +994,9 @@ impl Store {
                 let value = match result {
                     Ok(v) => v,
                     Err(err) => {
+                        if err.invalid_reply {
+                            self.forget_delivery(&pending);
+                        }
                         self.rpc_failed(pending, err);
                         return Ok(());
                     }
@@ -1275,6 +1294,8 @@ mod history;
 
 mod async_questions;
 mod compose;
+use compose::Promotion;
+pub use compose::PromotionResult;
 pub use compose::WorkerNoticeReceipt;
 
 mod notifications;

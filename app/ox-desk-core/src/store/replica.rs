@@ -52,6 +52,7 @@ pub struct Remote {
     /// The newest host draft restore applied per session.
     restored_seen: HashMap<String, String>,
     /// Submitted input awaiting its host acknowledgement or Antigravity image result.
+    queue_receipts: HashMap<String, (String, QueueReceipt)>,
     pending: HashMap<String, PendingInput>,
     /// Input a replacement replica got back from its predecessor because the host never
     /// acknowledged it. The host may still have received it, so it waits in the composer
@@ -127,6 +128,17 @@ pub struct UnconfirmedSend {
     pub after: Option<crate::transcript::ItemKey>,
 }
 
+enum QueueReceipt {
+    Enqueue {
+        prompt: crate::mentions::QueuedPrompt,
+        seen: usize,
+        after: Option<crate::transcript::ItemKey>,
+    },
+    Edit {
+        text: String,
+    },
+}
+
 struct Unconfirmed {
     request: String,
     owner: Option<String>,
@@ -134,6 +146,7 @@ struct Unconfirmed {
     images: Vec<crate::mentions::ImageInput>,
     seen: usize,
     after: Option<crate::transcript::ItemKey>,
+    queued_id: Option<String>,
 }
 
 impl Unconfirmed {
@@ -141,12 +154,13 @@ impl Unconfirmed {
         store
             .drafts
             .get(&self.owner)
-            .filter(|d| d.text == self.text && d.images == self.images)
+            .filter(|d| d.rendered() == self.text && d.images == self.images)
     }
 }
 
 /// Local composer state that a client can keep while a scope is disconnected.
 pub struct ReplicaDrafts {
+    stashes: HashMap<Option<String>, Vec<compose::Draft>>,
     awaiting_image_results: HashMap<String, PendingInput>,
     drafts: HashMap<Option<String>, compose::Draft>,
     unconfirmed: Vec<Unconfirmed>,
@@ -187,6 +201,7 @@ fn lost_stops(stops: HashMap<String, StopRequest>) -> HashMap<String, StopReques
 impl Remote {
     pub(super) fn has_pending(&self) -> bool {
         !self.pending.is_empty()
+            || !self.queue_receipts.is_empty()
             || !self.sending.is_empty()
             || !self.answering_asks.is_empty()
             || !self.unconfirmed.is_empty()
@@ -223,6 +238,7 @@ impl Store {
             await_new: None,
             stopping: HashMap::new(),
             restore: None,
+            queue_receipts: Default::default(),
             pending: HashMap::new(),
             unconfirmed: vec![],
             restored_notice: None,
@@ -331,8 +347,19 @@ impl Store {
     pub fn has_owner_capability(&self, owner: Option<&str>, capability: &str) -> bool {
         self.replica_composer_capability(owner, capability)
     }
-    /// Whether the active turn on `id` accepts a steer message.
-    /// Remote stores follow the host's advertised `"steer"` capability directly.
+    pub fn prefers_queue(&self, owner: Option<&str>, preferred: bool) -> bool {
+        owner.is_some_and(|id| self.can_queue(id) && (preferred || !self.can_steer(id)))
+    }
+    pub fn can_queue(&self, id: &str) -> bool {
+        self.state == Connection::Ready
+            && self.has_capability(id, crate::host_protocol::PROMPT_QUEUE_CAPABILITY)
+            && self
+                .transcript(id)
+                .is_some_and(|t| t.active_turn().is_some())
+            && !self
+                .remote()
+                .is_some_and(|r| r.queue_receipts.values().any(|(owner, _)| owner == id))
+    }
     pub fn can_steer(&self, id: &str) -> bool {
         if let Some(remote) = self.remote() {
             return remote.can(id, "steer");
@@ -432,9 +459,12 @@ impl Store {
     }
     pub(super) fn pending_input(&self, owner: Option<&str>) -> bool {
         self.remote().is_some_and(|r| {
-            r.pending
+            r.queue_receipts
                 .values()
-                .any(|p| p.owner.as_deref() == owner && !p.acknowledged)
+                .any(|(id, _)| Some(id.as_str()) == owner)
+                || r.pending
+                    .values()
+                    .any(|p| p.owner.as_deref() == owner && !p.acknowledged)
         })
     }
     fn send_input(
@@ -486,7 +516,7 @@ impl Store {
         let (seen, after) = self.send_mark(owner, Some(draft));
         Some(UnconfirmedSend {
             thread: owner.map(str::to_owned),
-            text: draft.text.clone(),
+            text: draft.rendered(),
             attachments: draft.images.len(),
             seen,
             after,
@@ -514,7 +544,7 @@ impl Store {
             let draft = input.draft.as_ref().filter(|_| !input.acknowledged)?;
             Some(UnconfirmedSend {
                 thread: input.owner.clone(),
-                text: draft.text.clone(),
+                text: draft.rendered(),
                 attachments: draft.images.len(),
                 seen: input.seen,
                 after: input.after.clone(),
@@ -562,6 +592,7 @@ impl Store {
                     images: vec![],
                     seen: send.seen,
                     after: send.after,
+                    queued_id: None,
                 });
             }
         }
@@ -615,6 +646,7 @@ impl Store {
             return Err(io::Error::other("Wait for the new session to be ready"));
         }
         let id = self.send_input(Action::SendText(None, prompt), None, false)?;
+        self.reset_composer_layers();
         self.selected = None;
         self.remote_mut().await_new = Some(id);
         self.changed.mark(Changed::DRAFT);
@@ -700,6 +732,9 @@ impl Store {
         Ok(Effect::Applied)
     }
     fn select_replica(&mut self, id: &str) {
+        if self.selected() != Some(id) {
+            self.reset_composer_layers();
+        }
         self.selected = Some(id.to_owned());
         {
             let t = self.transcripts.entry(id.to_owned()).or_default();
@@ -922,6 +957,7 @@ impl Store {
                 self.remote_mut().await_new = Some(id);
             }
             Action::NewDraft => {
+                self.reset_composer_layers();
                 self.selected = None;
                 self.remote_mut().await_new = None;
                 self.forward(Action::NewDraft)?;
@@ -945,11 +981,43 @@ impl Store {
                 self.select_replica(&id);
                 self.remote_mut().await_new = None;
             }
+            Action::EditQueuedPrompt(thread, id, text) => {
+                let key =
+                    self.forward_id(Action::EditQueuedPrompt(thread.clone(), id, text.clone()))?;
+                // Edit sends text only; retain any local chips/attachments added during editing.
+                self.remote_mut()
+                    .queue_receipts
+                    .insert(key, (thread, QueueReceipt::Edit { text }));
+            }
+            Action::QueuePrompt(thread, ref prompt) => {
+                if !self.can_queue(&thread) || !prompt.valid() {
+                    return Err(io::Error::other(
+                        "Check the follow-up size and session availability.",
+                    ));
+                }
+                let copy = prompt.clone();
+                let key = self.forward_id(Action::QueuePrompt(thread.clone(), copy.clone()))?;
+                let owner = Some(thread.clone());
+                self.remote_mut().unconfirmed.retain(|u| u.owner != owner);
+                let (seen, after) = self.send_mark(Some(&thread), self.drafts.get(&owner));
+                self.remote_mut().queue_receipts.insert(
+                    key,
+                    (
+                        thread,
+                        QueueReceipt::Enqueue {
+                            prompt: copy,
+                            seen,
+                            after,
+                        },
+                    ),
+                );
+            }
             Action::Submit(owner) => {
                 if !self.can_send(owner.as_deref()) || self.sending(owner.as_deref()) {
                     return Err(io::Error::other("Wait for the thread to be ready"));
                 }
                 if self.draft(owner.as_deref()).trim().is_empty()
+                    && self.contexts(owner.as_deref()).is_empty()
                     && self.draft_images(owner.as_deref()).is_empty()
                 {
                     return Err(io::Error::other("Enter a message"));
@@ -958,7 +1026,10 @@ impl Store {
                     return Err(io::Error::other(warning));
                 }
 
-                let text = self.draft(owner.as_deref()).to_string();
+                let text = crate::mentions::attributed(
+                    self.draft(owner.as_deref()),
+                    self.contexts(owner.as_deref()),
+                );
                 let images = self.draft_images(owner.as_deref());
                 if images
                     .iter()
@@ -1144,6 +1215,32 @@ impl Store {
                 self.reconcile_unconfirmed();
             }
             Server::Ack { id } => {
+                if let Some((thread, receipt)) = self.remote_mut().queue_receipts.remove(&id) {
+                    let owner = Some(thread);
+                    match receipt {
+                        QueueReceipt::Enqueue { prompt: p, .. } => {
+                            if self.drafts.get(&owner).is_some_and(|d| {
+                                d.text == p.text
+                                    && d.images == p.attachments
+                                    && d.contexts == p.contexts
+                            }) {
+                                self.drafts.remove(&owner);
+                            }
+                        }
+                        QueueReceipt::Edit { text } => {
+                            let remove = self.drafts.get_mut(&owner).is_some_and(|d| {
+                                if d.text == text {
+                                    d.text.clear();
+                                }
+                                d.text.is_empty() && d.images.is_empty() && d.contexts.is_empty()
+                            });
+                            if remove {
+                                self.drafts.remove(&owner);
+                            }
+                        }
+                    }
+                    self.changed.mark(Changed::NOTICE | Changed::DRAFT);
+                }
                 self.page_answered(&id);
                 if let Some(thread) = self.remote_mut().unconfirmed_options.remove(&id) {
                     self.changed.transcript(&thread);
@@ -1167,6 +1264,9 @@ impl Store {
                 }
             }
             Server::Error { id, message } => {
+                if let Some(key) = &id {
+                    self.remote_mut().queue_receipts.remove(key);
+                }
                 if let Some(id) = &id {
                     self.page_answered(id);
                 }
@@ -1257,7 +1357,7 @@ impl Store {
             } else {
                 UNCONFIRMED_SEND
             });
-            let text = draft.text.clone();
+            let text = draft.rendered();
             let images = draft.images.clone();
             draft.restore_before(drafts.entry(owner.clone()).or_default());
             unconfirmed.push(Unconfirmed {
@@ -1267,9 +1367,36 @@ impl Store {
                 images,
                 seen: input.seen,
                 after: input.after,
+                queued_id: None,
+            });
+        }
+        let mut unacked_queues: Vec<_> = std::mem::take(&mut old.queue_receipts)
+            .into_iter()
+            .filter_map(|(request, (thread, receipt))| match receipt {
+                QueueReceipt::Enqueue {
+                    prompt,
+                    seen,
+                    after,
+                } => Some((request, thread, prompt, seen, after)),
+                QueueReceipt::Edit { .. } => None,
+            })
+            .collect();
+        unacked_queues.sort_by_key(|(_, _, _, seen, _)| *seen);
+        for (request, thread, prompt, seen, after) in unacked_queues {
+            restored_pending = Some(UNCONFIRMED_SEND);
+            let text = crate::mentions::attributed(&prompt.text, &prompt.contexts);
+            unconfirmed.push(Unconfirmed {
+                request,
+                owner: Some(thread),
+                text,
+                images: prompt.attachments,
+                seen,
+                after,
+                queued_id: Some(prompt.id),
             });
         }
         if drafts.is_empty()
+            && self.stashes.is_empty()
             && unconfirmed.is_empty()
             && restored_seen.is_empty()
             && awaiting_image_results.is_empty()
@@ -1277,6 +1404,7 @@ impl Store {
             return None;
         }
         Some(ReplicaDrafts {
+            stashes: std::mem::take(&mut self.stashes),
             awaiting_image_results,
             drafts,
             unconfirmed,
@@ -1288,6 +1416,7 @@ impl Store {
     /// Restore a saved composer into a fresh replica for the same scope before
     /// applying host events that may reconcile an unconfirmed send.
     pub fn restore_replica_drafts(&mut self, saved: ReplicaDrafts) {
+        self.stashes = saved.stashes;
         self.drafts = saved.drafts;
         let remote = self.remote_mut();
         remote.pending = saved.awaiting_image_results;
@@ -1325,7 +1454,16 @@ impl Store {
                                     None => t.user_messages(&text, &attachments) > u.seen,
                                 }
                         });
-            if delivered {
+            let queued =
+                u.queued_id
+                    .as_deref()
+                    .zip(u.owner.as_deref())
+                    .is_some_and(|(qid, owner)| {
+                        self.prompt_queues
+                            .get(owner)
+                            .is_some_and(|q| q.iter().any(|p| p.id == qid))
+                    });
+            if queued || delivered {
                 self.drafts.remove(&u.owner);
                 self.notice = None;
                 self.remote_mut().restored_notice = None;
@@ -1431,6 +1569,9 @@ impl Store {
                     }
                     _ => Connection::Connecting,
                 };
+                if touched("prompt_queue") {
+                    self.prompt_queues = bits(&detail["prompt_queue"]).unwrap_or_default();
+                }
                 if touched("provider") {
                     self.profile.provider = bits(&detail["provider"]).unwrap_or_default();
                 }
@@ -1483,6 +1624,7 @@ impl Store {
                         .as_ref()
                         .is_some_and(|id| self.archived_threads.contains(id))
                     {
+                        self.reset_composer_layers();
                         self.selected = None;
                     }
                 }
@@ -2628,6 +2770,119 @@ mod local_command_tests {
     }
 
     #[test]
+    fn composer_panels_follow_selection_and_queue_uses_attachment_capabilities() {
+        use crate::mentions::{ComposerTool, ImageInput};
+        let mut s = Store::remote_client(profile(), |_, _| Ok("receipt".into()));
+        s.apply_host(snapshot(1, page(0, 30))).unwrap();
+        let id = "t00000";
+        s.select_replica(id);
+        s.use_tool(Some(id), ComposerTool::ShowStash);
+        s.use_tool(Some(id), ComposerTool::Preview(0));
+        assert!(s.dismiss_composer_layer(Some(id)));
+        assert!(s.composer_layer_open(Some(id)));
+        s.select_replica("t00001");
+        assert!(!s.composer_layer_open(Some("t00001")));
+        s.use_tool(Some("t00001"), ComposerTool::ShowStash);
+        s.new_session();
+        assert!(!s.composer_layer_open(None));
+        s.remote_mut().caps.insert(
+            id.into(),
+            vec![crate::host_protocol::PROMPT_QUEUE_CAPABILITY.into()],
+        );
+        s.transcripts.entry(id.into()).or_default().active_turn = Some("turn".into());
+        s.attach_image(
+            Some(id),
+            ImageInput::Document {
+                name: "file.txt".into(),
+                data: "YQ==".into(),
+            },
+        );
+        assert!(s.can_queue(id));
+        assert!(s.queue_action(id).is_none());
+        s.remote_mut()
+            .caps
+            .get_mut(id)
+            .unwrap()
+            .push("attach_file".into());
+        assert!(s.queue_action(id).is_some());
+        assert!(s.references(Some(id), "session", []).len() <= 24);
+    }
+    #[test]
+    fn editing_an_attachment_only_prompt_keeps_the_label_out_of_the_draft() {
+        use crate::mentions::{ComposerContext, ComposerTool};
+        let mut s = Store::remote_client(profile(), |_, _| Ok("edit".into()));
+        s.apply_change(Change::State {
+            connection: "ready".into(),
+            capabilities: vec![],
+            detail: serde_json::json!({"prompt_queue":{"t":[{"id":"q","text":"","preview":"notes.txt"}]}}),
+        })
+        .unwrap();
+        let owner = Some("t");
+        assert_eq!(
+            s.tools(owner, false)[0].preview.as_deref(),
+            Some("#1  notes.txt")
+        );
+        s.use_tool(owner, ComposerTool::Edit("q".into()));
+        assert_eq!(s.draft(owner), "");
+        s.edit(owner, "cancelled".into());
+        assert!(s.dismiss_composer_layer(owner));
+        assert!(s.draft(owner).is_empty());
+        s.use_tool(owner, ComposerTool::Edit("q".into()));
+        s.edit(owner, "saved".into());
+        s.contexts_mut(owner).push(ComposerContext::MessageQuote {
+            role: "user".into(),
+            excerpt: "note".into(),
+        });
+        let action = s.use_tool(owner, ComposerTool::Save("q".into())).unwrap();
+        s.dispatch(action).unwrap();
+        s.apply_host(Server::Ack { id: "edit".into() }).unwrap();
+        assert!(s.draft(owner).is_empty() && s.contexts(owner).len() == 1);
+    }
+    #[test]
+    fn a_queue_receipt_cannot_consume_a_newer_private_draft() {
+        let mut store = Store::remote_client(profile(), |_, _| Ok("receipt".into()));
+        store
+            .apply_change(Change::State {
+                connection: "ready".into(),
+                capabilities: vec![],
+                detail: serde_json::json!({}),
+            })
+            .unwrap();
+        store.transcripts.entry("t".into()).or_default().active_turn = Some("turn".into());
+        store
+            .remote_mut()
+            .caps
+            .insert("t".into(), vec!["steer".into()]);
+        store.edit(Some("t"), "private".into());
+        assert!(store.queue_action("t").is_none());
+        assert!(store.can_steer("t"));
+        store
+            .remote_mut()
+            .caps
+            .get_mut("t")
+            .unwrap()
+            .push(crate::host_protocol::PROMPT_QUEUE_CAPABILITY.into());
+        assert!(!store.prefers_queue(Some("t"), false));
+        store.remote_mut().caps.get_mut("t").unwrap().remove(0);
+        assert!(store.prefers_queue(Some("t"), false));
+        for newer in [true, false] {
+            let action = store.queue_action("t").unwrap();
+            store.dispatch(action).unwrap();
+            assert!(store.queue_action("t").is_none());
+            assert!(store.unconfirmed_sends().is_empty());
+            if newer {
+                store.edit(Some("t"), "newer".into());
+            }
+            store
+                .apply_host(Server::Ack {
+                    id: "receipt".into(),
+                })
+                .unwrap();
+            assert_eq!(store.draft(Some("t")), if newer { "newer" } else { "" });
+        }
+    }
+
+    #[test]
     fn only_a_scope_that_advertises_access_offers_the_next_mode() {
         let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
         let state = |capabilities: Vec<String>| Change::State {
@@ -3073,6 +3328,7 @@ mod local_command_tests {
             images: vec![],
             seen: 0,
             after: None,
+            queued_id: None,
         });
         let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
         store.restore_replica_drafts(drafts);
@@ -3143,6 +3399,7 @@ mod local_command_tests {
                 turn: "last".into(),
                 item: "last".into(),
             }),
+            queued_id: None,
         });
         let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
         store.restore_replica_drafts(drafts);
@@ -4191,5 +4448,119 @@ mod linked_shell_grant_tests {
             sent.lock().unwrap().as_slice(),
             [Action::ReadItems(id, None)] if id == "old"
         ));
+    }
+
+    #[test]
+    fn edit_queued_prompt_ack_preserves_context_chips_added_while_editing() {
+        let profile = Profile {
+            project: "/p".into(),
+            route: Runtime::Codex.route(None),
+            provider: "openai".into(),
+        };
+        let mut store = Store::remote_client(profile, |_, _| Ok("edit-1".into()));
+        store.edit(Some("lead"), "Updated follow-up".into());
+        store
+            .contexts_mut(Some("lead"))
+            .push(crate::mentions::ComposerContext::MessageQuote {
+                role: "Agent".into(),
+                excerpt: "Keep this quote".into(),
+            });
+        store
+            .dispatch(Action::EditQueuedPrompt(
+                "lead".into(),
+                "q-1".into(),
+                "Updated follow-up".into(),
+            ))
+            .unwrap();
+        store
+            .apply_host(Server::Ack {
+                id: "edit-1".into(),
+            })
+            .unwrap();
+        assert_eq!(store.draft(Some("lead")), "");
+        assert_eq!(store.contexts(Some("lead")).len(), 1);
+    }
+
+    #[test]
+    fn unacknowledged_queue_prompt_carries_across_replica_replacement_and_reconciles() {
+        use crate::host_protocol::{Cursor, Scope, ScopeState, SessionView, Timeline};
+        use serde_json::json;
+
+        let make_profile = || Profile {
+            project: "/p".into(),
+            route: Runtime::Codex.route(None),
+            provider: "openai".into(),
+        };
+        let scope = Scope {
+            project: "/p".into(),
+            route: Runtime::Codex.route(None),
+        };
+        let ready_snapshot = |queue_entries: serde_json::Value| Server::Snapshot {
+            cursor: Cursor {
+                epoch: "e".into(),
+                seq: 1,
+            },
+            scopes: vec![ScopeState {
+                scope: scope.clone(),
+                connection: "ready".into(),
+                capabilities: vec![],
+                sessions: vec![SessionView {
+                    id: "lead".into(),
+                    title: "Lead".into(),
+                    parent: None,
+                    status: "running".into(),
+                    updated_at: 1,
+                    capabilities: vec![
+                        "open".into(),
+                        crate::host_protocol::PROMPT_QUEUE_CAPABILITY.into(),
+                    ],
+                    detail: json!({}),
+                }],
+                asks: vec![],
+                transcripts: [(
+                    "lead".into(),
+                    Timeline {
+                        items: vec![],
+                        detail: json!({"ready": true, "active": "t1"}),
+                        hidden: 0,
+                        synced: Default::default(),
+                    },
+                )]
+                .into(),
+                detail: json!({"prompt_queue": {"lead": queue_entries}}),
+                synced: Default::default(),
+            }],
+        };
+
+        let mut old = Store::remote_client(make_profile(), |_, _| Ok("q-req-1".into()));
+        old.apply_host(ready_snapshot(json!([]))).unwrap();
+        old.edit(Some("lead"), "Run clippy next".into());
+        let prompt = crate::mentions::QueuedPrompt {
+            id: "q-42".into(),
+            text: "Run clippy next".into(),
+            contexts: vec![],
+            attachments: vec![],
+            created_at: 1,
+        };
+        old.dispatch(Action::QueuePrompt("lead".into(), prompt))
+            .unwrap();
+        // Connection drops before Ack arrives.
+        let saved = old.take_replica_drafts().expect("saved drafts");
+        let mut fresh = Store::remote_client(make_profile(), |_, _| Ok("id".into()));
+        fresh.restore_replica_drafts(saved);
+        assert_eq!(fresh.draft(Some("lead")), "Run clippy next");
+        assert!(fresh.notice().is_some());
+
+        // Host snapshot confirms the follow-up was queued: local copy and warning clear.
+        fresh
+            .apply_host(ready_snapshot(json!([{
+                "id": "q-42",
+                "text": "Run clippy next",
+                "preview": "Run clippy next",
+                "created_at": 1
+            }])))
+            .unwrap();
+        assert_eq!(fresh.draft(Some("lead")), "");
+        assert!(fresh.notice().is_none());
     }
 }

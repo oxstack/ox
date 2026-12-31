@@ -1,7 +1,6 @@
 //! Bound layout work even for generated single-line patches. Copy uses the original data.
 use ox_desk_core::transcript::item::FileChange;
 use std::{
-    fmt::Write,
     ops::Range,
     sync::{Arc, Weak},
 };
@@ -223,6 +222,8 @@ pub(super) struct Selection {
 }
 
 pub(super) struct Excerpt {
+    start_line: usize,
+    end_line: usize,
     pub label: String,
     file: usize,
     source: Arc<str>,
@@ -241,32 +242,14 @@ impl Excerpt {
             })
     }
 
-    pub fn append_to(&self, mut draft: String, path: &str) -> String {
-        if !draft.is_empty() && !draft.ends_with("\n\n") {
-            if !draft.ends_with('\n') {
-                draft.push('\n');
-            }
-            draft.push('\n');
+    pub fn context(&self, path: &str) -> ox_desk_core::mentions::ComposerContext {
+        ox_desk_core::mentions::ComposerContext::DiffRange {
+            path: path.into(),
+            start_line: self.start_line,
+            end_line: self.end_line,
+            excerpt: self.source[self.bytes.clone()].into(),
+            note: Some(self.label.clone()),
         }
-        let excerpt = &self.source[self.bytes.clone()];
-        // A wrapped row can start with a fence in the middle of its original line.
-        let fence = "`".repeat(
-            excerpt
-                .split(|c| c != '`')
-                .map(str::len)
-                .max()
-                .unwrap_or_default()
-                .saturating_add(1)
-                .max(3),
-        );
-        let _ = writeln!(draft, "Review context for {path:?} ({})", self.label);
-        let _ = writeln!(draft, "{fence}diff");
-        draft.push_str(excerpt);
-        if !draft.ends_with('\n') {
-            draft.push('\n');
-        }
-        let _ = writeln!(draft, "{fence}\n");
-        draft
     }
 }
 
@@ -337,6 +320,8 @@ impl Selection {
             label.push_str(" (partial line)");
         }
         Some(Excerpt {
+            start_line: after.0.or(before.0)?,
+            end_line: after.1.or(before.1)?,
             label,
             file: self.anchor.file,
             source: self.source.clone(),
@@ -369,8 +354,11 @@ mod tests {
         let excerpt = range.excerpt(&patches, &page.lines).unwrap();
         assert_eq!(excerpt.label, "before line 7, after lines 11–12");
         assert_eq!(
-            excerpt.append_to("Check the timeout".into(), "src/cache.rs"),
-            "Check the timeout\n\nReview context for \"src/cache.rs\" (before line 7, after lines 11–12)\n```diff\n-old\n+new\n+tail\n```\n\n"
+            ox_desk_core::mentions::attributed(
+                "Check the timeout",
+                &[excerpt.context("src/cache.rs")]
+            ),
+            "Check the timeout\n\n### Diff · src/cache.rs:11-12\n\n```diff\n-old\n+new\n+tail\n```\n\nNote: before line 7, after lines 11–12"
         );
         let replacement = self::file("@@ -6 +10 @@\n-old\n+different\n");
         let replacement_patches = [&replacement];
@@ -460,7 +448,7 @@ mod tests {
         let line = page.lines[2].location.as_ref().unwrap();
         let selection = Selection::select(None, line.source(&patches).clone(), line.clone());
         let excerpt = selection.excerpt(&patches, &page.lines).unwrap();
-        let text = excerpt.append_to(String::new(), "src/cache.rs");
+        let text = ox_desk_core::mentions::attributed("", &[excerpt.context("src/cache.rs")]);
         assert_eq!(excerpt.label, "after line 4 (partial line)");
         assert!(text.contains(&format!("\n{}diff\n{}\n", "`".repeat(30), "`".repeat(29))));
         assert_eq!(page.lines[3].location.as_ref().unwrap().label(), "+5");

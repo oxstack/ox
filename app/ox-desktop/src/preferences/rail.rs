@@ -179,6 +179,7 @@ pub(crate) fn page_title(page: Page) -> &'static str {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SearchField {
     SendMessages,
+    DuringTurn,
     OptionKey,
     MultilinePaste,
     WorktreeRemoval,
@@ -207,8 +208,9 @@ pub(crate) enum SearchField {
 }
 
 impl SearchField {
-    pub(crate) const ALL: [Self; 26] = [
+    pub(crate) const ALL: [Self; 27] = [
         Self::SendMessages,
+        Self::DuringTurn,
         Self::OptionKey,
         Self::MultilinePaste,
         Self::WorktreeRemoval,
@@ -239,6 +241,11 @@ impl SearchField {
     /// The name the page shows, the page, and other words that find it.
     const fn entry(self) -> (&'static str, Page, &'static str) {
         match self {
+            Self::DuringTurn => (
+                "During a turn",
+                Page::Behavior,
+                "queue next steer now follow-up",
+            ),
             Self::SendMessages => (
                 "Send messages",
                 Page::Behavior,

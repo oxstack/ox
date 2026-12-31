@@ -395,6 +395,7 @@ pub struct Workbench {
     pub(super) host_caption: Option<String>,
     pub(super) worker_update: Option<String>,
     resizing_review: bool,
+    pub(super) mention_hosts: Vec<String>,
     pub(super) route_models: Entity<Vec<String>>,
     pub(super) model_picker: Option<super::route_chip::Picker>,
     /// When an outside press last closed the model panel.
@@ -597,6 +598,22 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.spawn(async move |view, cx| {
+            let names = cx
+                .background_spawn(async {
+                    crate::platform::hosts::list()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|h| h.name)
+                        .collect()
+                })
+                .await;
+            let _ = view.update(cx, |s, cx| {
+                s.mention_hosts = names;
+                cx.notify();
+            });
+        })
+        .detach();
         let saved_drafts = drafts::Saved::new(&link, project.clone(), route.clone());
         drafts::track(cx);
         let front = active.is_some();
@@ -673,6 +690,7 @@ impl Workbench {
             worker_update: None,
             resizing_review: false,
             model_picker: None,
+            mention_hosts: vec![],
             route_models,
             picker_dismissed: None,
             launch_request: None,
@@ -765,7 +783,13 @@ impl Workbench {
         let start = cx.background_spawn(async move {
             let store = link.open_store(directory, billing, resume, move |event| input.push(event));
             let drafts = drafts_load.map(|(path, identity)| {
-                ox_desk_core::conversation_drafts::DraftFile::load(&path, &identity)
+                (
+                    ox_desk_core::conversation_drafts::DraftFile::load(&path, &identity),
+                    ox_desk_core::mentions::PromptStash::load(
+                        &path.with_extension("stash"),
+                        &identity,
+                    ),
+                )
             });
             (store, drafts)
         });
@@ -811,6 +835,16 @@ impl Workbench {
                                 && let Some(saved) = &s.saved_drafts
                                 && let Some(loaded) = loaded_drafts
                             {
+                                let (loaded, stash) = loaded;
+                                if let Ok(stash) = stash {
+                                    stash.restore(
+                                        &ox_desk_core::host_protocol::Scope {
+                                            project: store.profile().project.clone(),
+                                            route: store.profile().route.clone(),
+                                        },
+                                        &mut store,
+                                    );
+                                }
                                 match loaded {
                                     Ok(file) => saved.apply_loaded(&mut store, file),
                                     Err(error) => {

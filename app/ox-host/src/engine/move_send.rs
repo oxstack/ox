@@ -245,6 +245,7 @@ impl Engine {
             }
             return Err(io::Error::other("The request ID belongs to another move."));
         }
+        self.check_move_queue(&scope, &action.thread)?;
         if self
             .move_send
             .reserving
