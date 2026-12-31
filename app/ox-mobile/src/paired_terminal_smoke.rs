@@ -247,9 +247,11 @@ impl Smoke {
                 terminal: shown,
                 can_submit: shown,
                 running: false,
-                can_attach_file: false,
-                editing: false,
+                // The private question editor uses a GPUI field. UIKit's
+                // terminal line never inherits the conversation draft.
                 queue_next: false,
+                editing: false,
+                can_attach_file: false,
                 enter_sends: false,
                 attachments: false,
                 can_attach: false,

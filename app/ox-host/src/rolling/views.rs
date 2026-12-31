@@ -243,8 +243,13 @@ impl Views {
         use ox_desk_core::host_protocol::{OUTBOX_DEDUPE, TURN_CHECKPOINTS};
         if self.engine_hello_seen[owner_side] {
             row.capabilities.retain(|c| {
-                !matches!(c.as_str(), TURN_CHECKPOINTS | OUTBOX_DEDUPE)
-                    || self.owner_caps[owner_side].contains(c)
+                !matches!(
+                    c.as_str(),
+                    TURN_CHECKPOINTS
+                        | OUTBOX_DEDUPE
+                        | ox_desk_core::host_protocol::SIDE_CHAT_CAPABILITY
+                        | ox_desk_core::host_protocol::REVIEW_GUIDE_CAPABILITY
+                ) || self.owner_caps[owner_side].contains(c)
             });
         }
         if !self.any_mixed_session_caps() {
@@ -1046,6 +1051,8 @@ impl Views {
                 }
                 for cap in [
                     ox_desk_core::host_protocol::TURN_CHECKPOINTS,
+                    ox_desk_core::host_protocol::SIDE_CHAT_CAPABILITY,
+                    ox_desk_core::host_protocol::REVIEW_GUIDE_CAPABILITY,
                     ox_desk_core::host_protocol::OUTBOX_DEDUPE,
                     ox_desk_core::host_protocol::SECRET_REQUEST_CAPABILITY,
                 ] {

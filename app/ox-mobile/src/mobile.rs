@@ -516,7 +516,9 @@ enum ProjectsRefresh {
     Interrupted,
 }
 
+mod review_tools;
 pub(crate) struct Mobile {
+    review_sheet: review_tools::Sheet,
     screen: Screen,
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     settings_test: bool,
@@ -1332,6 +1334,7 @@ impl Mobile {
             tool_page: None,
             turn_review: None,
             review_note_field: None,
+            review_sheet: Default::default(),
             review_note_field_key: None,
             review_note_drafts: turn_review::NoteDrafts::default(),
             host_terminal: None,
@@ -1494,6 +1497,7 @@ impl Mobile {
         let appearance_changed =
             cx.observe_window_appearance(window, |app, _, cx| app.sync_platform_appearance(cx));
         let scene_activated = cx.observe_window_activation(window, |app, window, cx| {
+            app.watch_guide(window, cx);
             if window.is_window_active() {
                 #[cfg(target_os = "android")]
                 {
@@ -1855,6 +1859,9 @@ impl Mobile {
 
     #[cfg(target_os = "android")]
     fn native_transcript_binding(&self) -> Option<native_transcript::Binding<'_>> {
+        if self.showing_review_sheet() {
+            return None;
+        }
         if self.screen != Screen::Conversation {
             return None;
         }
@@ -2408,14 +2415,15 @@ impl Mobile {
     fn current_composer_owner(&self, cx: &App) -> ComposerOwner {
         // The sheet carries its own editor; the message composer would cover
         // it and its draft stays in the store until the sheet closes.
-        let covered = self.screen == Screen::Conversation
-            && (self.cabinet.is_some()
-                || self
-                    .session_actions
-                    .thread()
-                    .is_some_and(|thread| self.owner() == Some(thread))
-                || self.access_picker.belongs_to(self.owner())
-                || self.file_preview.is_open());
+        let covered = self.showing_review_sheet()
+            || self.screen == Screen::Conversation
+                && (self.cabinet.is_some()
+                    || self
+                        .session_actions
+                        .thread()
+                        .is_some_and(|thread| self.owner() == Some(thread))
+                    || self.access_picker.belongs_to(self.owner())
+                    || self.file_preview.is_open());
         if covered {
             return ComposerOwner::Hidden;
         }
@@ -6135,6 +6143,25 @@ impl Mobile {
         cx.notify();
     }
 
+    fn bring_answer(
+        &mut self,
+        chip: ox_desk_core::mentions::ComposerContext,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(store) = self.store() else {
+            return false;
+        };
+        if store.contexts(self.owner()).len() >= ox_desk_core::mentions::MAX_QUEUE_DEPTH {
+            self.failure(
+                io::Error::other("Remove a draft attachment before adding another."),
+                cx,
+            );
+            return false;
+        }
+        self.add_context(chip, cx);
+        self.flush_drafts();
+        true
+    }
     fn add_context(
         &mut self,
         context: ox_desk_core::mentions::ComposerContext,
@@ -7713,6 +7740,7 @@ async fn send_review(
 
 impl Render for Mobile {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.watch_guide(window, cx);
         self.sync_inline_terminal(window, cx);
         self.drive_recovery(window, cx);
         self.drive_catalog(window, cx);
@@ -8166,6 +8194,7 @@ impl Render for Mobile {
                 header.child(settings)
             });
         let body: AnyElement = match self.screen {
+            _ if self.showing_review_sheet() => self.review_overlay(cx),
             Screen::Usage => usage::screen(self, cx).into_any_element(),
             Screen::SessionDetails => session_details::screen(self, cx).into_any_element(),
             Screen::Model => model_picker::screen(self, cx).into_any_element(),
@@ -9264,6 +9293,7 @@ impl Mobile {
                 .filter(|ask| ask.secret_prompt().is_some())
                 .is_some_and(|ask| !self.is_dismissed_secret_ask(ask));
         let layers = back::Layers {
+            review_sheet: self.showing_review_sheet(),
             cabinet: self.cabinet.is_some(),
             secret_request,
             session_actions: conversation && self.session_actions.thread().is_some(),
@@ -9319,6 +9349,7 @@ impl Mobile {
         };
         match step {
             Step::Held => return false,
+            Step::ReviewSheet => self.close_review_sheet(cx),
             // The same as the cabinet's Close: an unfinished run is kept.
             Step::Cabinet => self.leave_pocket_cabinet(cx),
             Step::SecretRequest => self.close_secret_request_sheet(window, cx),
@@ -17004,6 +17035,25 @@ impl Mobile {
             .or_else(|| self.scope.as_ref().map(|scope| scope.project.clone()))
             .unwrap_or_default();
         let link_app = entity.downgrade();
+        let ask_side = |text: String| {
+            self.has_review_tool(ox_desk_core::host_protocol::SIDE_CHAT_CAPABILITY)
+                .then(|| {
+                    let app = entity.downgrade();
+                    let turn_id = key.turn.clone();
+                    button(("side-message", index), "Ask in side chat").on_click(move |_, w, cx| {
+                        let _ = app.update(cx, |a, cx| {
+                            a.open_question(
+                                ox_desk_core::side_chat::SideChatAnchor::Message {
+                                    turn_id: turn_id.clone(),
+                                    excerpt: text.clone(),
+                                },
+                                w,
+                                cx,
+                            )
+                        });
+                    })
+                })
+        };
         let quote = |role: String, text: String| {
             let entity = entity.downgrade();
             button(("quote", index), "Quote in composer")
@@ -17054,6 +17104,7 @@ impl Mobile {
                         .flex()
                         .flex_wrap()
                         .child(quote(label.clone(), text.clone()))
+                        .children(ask_side(text.clone()))
                         .child(self.copy_part(
                             key,
                             CopyPart::Message,
@@ -17095,6 +17146,7 @@ impl Mobile {
                                 .flex()
                                 .flex_wrap()
                                 .child(quote("Agent".into(), text.to_string()))
+                                .children(ask_side(text.to_string()))
                                 .child(self.copy_part(
                                     key,
                                     CopyPart::Message,
@@ -17825,7 +17877,9 @@ impl Mobile {
             .child(lines.overflow_x_scrollbar().id(id).w_full().min_w_0())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn review_patch_block(
+        &self,
         path: &str,
         id: SharedString,
         page: file_change::Page,
@@ -17854,28 +17908,55 @@ impl Mobile {
                     .or_else(|| state.selected_line(&page).map(|line| line.rows.clone()))
             })
             .flatten();
-        let rows: Vec<_> =
-            page.lines
-                .iter()
-                .cloned()
-                .zip(highlights)
-                .enumerate()
-                .map(|(index, (line, spans))| {
-                    if line.kind == file_change::Kind::Hunk && page.hunk_range(index).is_some() {
-                        let hunk_target = target.clone();
-                        let hunk_key = expected_key.clone();
-                        let shown = page.clone();
-                        return div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .min_h(px(arcade::TOUCH_TARGET))
-                            .px_1()
-                            .bg(rgb(palette.nav))
-                            .child(Self::patch_text_row_styled(line, spans, cx))
-                            .child(button(("mobile-hunk-note", index), "+ Note").on_click(
-                                cx.listener(move |app, _, window, cx| {
+        let rows: Vec<_> = page
+            .lines
+            .iter()
+            .cloned()
+            .zip(highlights)
+            .enumerate()
+            .map(|(index, (line, spans))| {
+                if line.kind == file_change::Kind::Hunk && page.hunk_range(index).is_some() {
+                    let ask = self
+                        .has_review_tool(ox_desk_core::host_protocol::SIDE_CHAT_CAPABILITY)
+                        .then(|| {
+                            let scope = state.git_diff_request().unwrap_or_else(|| {
+                                ox_desk_core::host_protocol::GitDiffScope::Checkpoint {
+                                    turn: state.binding.turn.clone().unwrap_or_default(),
+                                }
+                            });
+                            let excerpt = page.lines[index..]
+                                .iter()
+                                .enumerate()
+                                .take_while(|(i, l)| *i == 0 || l.kind != file_change::Kind::Hunk)
+                                .map(|(_, l)| l.text.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            let anchor = ox_desk_core::side_chat::SideChatAnchor::hunk(
+                                scope,
+                                path.to_owned(),
+                                excerpt,
+                            );
+                            button(("ask-hunk", index), "Ask in side chat").on_click(cx.listener(
+                                move |app, _, w, cx| app.open_question(anchor.clone(), w, cx),
+                            ))
+                        });
+                    let hunk_target = target.clone();
+                    let hunk_key = expected_key.clone();
+                    let shown = page.clone();
+                    return div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .min_h(px(arcade::TOUCH_TARGET))
+                        .px_1()
+                        .bg(rgb(palette.nav))
+                        .child(Self::patch_text_row_styled(line, spans, cx))
+                        .flex_wrap()
+                        .children(ask)
+                        .child(
+                            button(("mobile-hunk-note", index), "+ Note").on_click(cx.listener(
+                                move |app, _, window, cx| {
                                     arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                                     if app.current_review_note_key(&hunk_target).as_ref()
                                         == Some(&hunk_key)
@@ -17888,46 +17969,47 @@ impl Mobile {
                                             cx.notify();
                                         }
                                     }
-                                }),
-                            ))
-                            .into_any_element();
-                    }
-                    if !picking {
-                        return Self::patch_text_row_styled(line, spans, cx).into_any_element();
-                    }
-                    let is_selected = selected_range
-                        .as_ref()
-                        .is_some_and(|rows| rows.contains(&index));
-                    let marker = if is_selected {
-                        cx.theme().primary
-                    } else {
-                        gpui::transparent_black()
-                    };
-                    let target = target.clone();
-                    let row_key = expected_key.clone();
-                    let shown = page.clone();
-                    Self::patch_text_row_styled(line, spans, cx)
-                        .id(("select-patch-line", index))
-                        .flex()
-                        .items_center()
-                        .min_h(px(44.))
-                        .pl_1()
-                        .border_l_2()
-                        .border_color(marker)
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            if app.current_review_note_key(&target).as_ref() == Some(&row_key)
-                                && app.current_review_page(&target).as_ref() == Some(shown.as_ref())
-                            {
-                                app.bind_review_note_key(&row_key, window, cx);
-                                if let Some(state) = app.turn_review.as_mut() {
-                                    state.select_row_on_page(&shown, index);
-                                    cx.notify();
-                                }
+                                },
+                            )),
+                        )
+                        .into_any_element();
+                }
+                if !picking {
+                    return Self::patch_text_row_styled(line, spans, cx).into_any_element();
+                }
+                let is_selected = selected_range
+                    .as_ref()
+                    .is_some_and(|rows| rows.contains(&index));
+                let marker = if is_selected {
+                    cx.theme().primary
+                } else {
+                    gpui::transparent_black()
+                };
+                let target = target.clone();
+                let row_key = expected_key.clone();
+                let shown = page.clone();
+                Self::patch_text_row_styled(line, spans, cx)
+                    .id(("select-patch-line", index))
+                    .flex()
+                    .items_center()
+                    .min_h(px(44.))
+                    .pl_1()
+                    .border_l_2()
+                    .border_color(marker)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if app.current_review_note_key(&target).as_ref() == Some(&row_key)
+                            && app.current_review_page(&target).as_ref() == Some(shown.as_ref())
+                        {
+                            app.bind_review_note_key(&row_key, window, cx);
+                            if let Some(state) = app.turn_review.as_mut() {
+                                state.select_row_on_page(&shown, index);
+                                cx.notify();
                             }
-                        }))
-                        .into_any_element()
-                })
-                .collect();
+                        }
+                    }))
+                    .into_any_element()
+            })
+            .collect();
         Self::patch_rows_block(id, rows, cx)
     }
 
@@ -18403,7 +18485,7 @@ impl Mobile {
 
     fn turn_review_screen(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
-        let mut view = scroll("turn-review");
+        let mut view = scroll("turn-review").track_scroll(&self.review_sheet.scroll);
         let Some(state) = self.turn_review.as_ref() else {
             return view;
         };
@@ -18483,6 +18565,7 @@ impl Mobile {
                 cx,
             ));
         }
+        view = view.child(self.guide_actions(cx));
         if active_scope == turn_review::ReviewScope::Turn
             && let Some(store) = self.store()
         {
@@ -19105,7 +19188,7 @@ impl Mobile {
                             cx,
                         ))
                     })
-                    .child(Self::review_patch_block(
+                    .child(self.review_patch_block(
                         path,
                         scroll_id,
                         page,
@@ -19114,7 +19197,15 @@ impl Mobile {
                         copy_target.as_ref(),
                         cx,
                     ));
-            view = view.child(block);
+            view = view.child(
+                block.id("review-open-patch").anchor_scroll(
+                    self.review_sheet
+                        .jump
+                        .as_ref()
+                        .filter(|(p, _)| p == path)
+                        .map(|(_, a)| a.clone()),
+                ),
+            );
         }
         view
     }
@@ -19671,7 +19762,7 @@ impl Mobile {
                             )
                         },
                     ))
-                    .child(Self::review_patch_block(
+                    .child(self.review_patch_block(
                         path,
                         scroll_id,
                         page,
@@ -19680,7 +19771,15 @@ impl Mobile {
                         copy_target.as_ref(),
                         cx,
                     ));
-            view = view.child(block);
+            view = view.child(
+                block.id("review-open-patch").anchor_scroll(
+                    self.review_sheet
+                        .jump
+                        .as_ref()
+                        .filter(|(p, _)| p == path)
+                        .map(|(_, a)| a.clone()),
+                ),
+            );
         }
         view
     }

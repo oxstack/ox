@@ -1790,7 +1790,13 @@ fn mixed_generation_git_diff_scopes_tracks_per_owner_capability_and_refuses_unsu
     secondary_hello["capabilities"] = json!([
         GIT_DIFF_SCOPES_CAPABILITY,
         wire::TURN_CHECKPOINTS,
-        wire::OUTBOX_DEDUPE
+        wire::OUTBOX_DEDUPE,
+        wire::REVIEW_GUIDE_CAPABILITY,
+        wire::SIDE_CHAT_CAPABILITY,
+        wire::PR_WATCH_CAPABILITY,
+        wire::PROJECT_ACTIONS_CAPABILITY,
+        wire::TRANSCRIPT_SEARCH_CAPABILITY,
+        wire::QUOTA_RESUME_CAPABILITY
     ]);
     let remote = engine(UnixListener::bind(&socket).unwrap(), secondary_hello);
     let pool = pool(&root, Some(backend(&socket, Slot::Secondary)));
@@ -1809,7 +1815,9 @@ fn mixed_generation_git_diff_scopes_tracks_per_owner_capability_and_refuses_unsu
     );
     assert_eq!(line(&mut c.local)["type"], "hello");
     // Primary does NOT advertise `git_diff_scopes`.
-    send(&mut c.local_writer, &hello());
+    let mut primary = hello();
+    primary["capabilities"] = json!([wire::SIDE_CHAT_CAPABILITY]);
+    send(&mut c.local_writer, &primary);
     let public_hello = line(&mut c.reader);
     assert_eq!(public_hello["type"], "hello");
     assert!(
@@ -1819,6 +1827,22 @@ fn mixed_generation_git_diff_scopes_tracks_per_owner_capability_and_refuses_unsu
             .contains(&json!(GIT_DIFF_SCOPES_CAPABILITY)),
         "merged Hello advertises git_diff_scopes when either engine supports it: {public_hello}"
     );
+
+    for cap in [
+        wire::REVIEW_GUIDE_CAPABILITY,
+        wire::SIDE_CHAT_CAPABILITY,
+        wire::PR_WATCH_CAPABILITY,
+        wire::PROJECT_ACTIONS_CAPABILITY,
+        wire::TRANSCRIPT_SEARCH_CAPABILITY,
+        wire::QUOTA_RESUME_CAPABILITY,
+    ] {
+        let caps = public_hello["capabilities"].as_array().unwrap();
+        assert_eq!(
+            caps.iter().filter(|value| **value == cap).count(),
+            1,
+            "{cap}"
+        );
+    }
 
     // Subscribe so merged Snapshot stamps per-owner `detail.git_diff_scopes`.
     send(
@@ -2425,4 +2449,116 @@ fn git_diff_scopes_handles_secondary_disconnect_reconnect_and_client_cursor_resu
     );
     let (resumed_forwarded, _) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(resumed_forwarded["id"], "resumed-new");
+}
+
+#[test]
+fn review_tools_require_the_owning_generation_to_advertise_each_operation() {
+    use super::{
+        bridge::{Route as Destination, route},
+        views::Views,
+    };
+    use ox_desk_core::actions::Action;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let pool = pool(&root, Some(backend(&root.join("s"), Slot::Secondary)));
+    let backend = pool.current().unwrap();
+    let scope = scope(&root);
+    pool.owners
+        .bind(&scope, "native", "t", Slot::Secondary)
+        .unwrap();
+    for action in [
+        Action::CancelReviewGuide("t".into()),
+        Action::ClearSideChat("t".into()),
+    ] {
+        let cap = action.review_capability().unwrap();
+        let mut request = Client::Act {
+            id: "check".into(),
+            scope: scope.clone(),
+            action,
+            approval: None,
+        };
+        let mut views = Views::new();
+        views.set_engine_capabilities(false, &[cap.into()]);
+        for supported in [None, Some(false), Some(true)] {
+            if let Some(on) = supported {
+                views.set_engine_capabilities(true, &if on { vec![cap.into()] } else { vec![] });
+            }
+            let decision = route(&pool, Some(&backend), true, &mut views, &mut request).unwrap();
+            if supported == Some(true) {
+                assert!(matches!(decision, Destination::Remote))
+            } else {
+                assert!(matches!(decision, Destination::Refuse(_)))
+            }
+        }
+    }
+}
+
+#[test]
+fn large_primary_hello_gates_review_and_watch_actions_independently() {
+    use ox_desk_core::actions::Action;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let scope = scope(&root);
+    let mut c = connect(pool(&root, None));
+    send(
+        &mut c.public,
+        &json!({"type": "hello", "version": wire::VERSION}),
+    );
+    assert_eq!(line(&mut c.local)["type"], "hello");
+    let mut greeting = hello();
+    greeting["capabilities"] = json!([wire::SIDE_CHAT_CAPABILITY, wire::PR_WATCH_CAPABILITY]);
+    greeting["padding"] = json!("x".repeat(65_536));
+    send(&mut c.local_writer, &greeting);
+    assert_eq!(line(&mut c.reader), greeting);
+
+    for action in [
+        Action::ClearSideChat("t".into()),
+        Action::StopWatchingPr("t".into(), None),
+    ] {
+        let frame = act("supported", &scope, action);
+        send(&mut c.public, &frame);
+        assert_eq!(line(&mut c.local), frame);
+    }
+    for action in [
+        Action::CancelReviewGuide("t".into()),
+        Action::CancelQuotaResume("t".into()),
+    ] {
+        send(&mut c.public, &act("unsupported", &scope, action));
+        let response = line(&mut c.reader);
+        assert_eq!(response["type"], "error");
+        assert_eq!(response["id"], "unsupported");
+    }
+}
+
+#[test]
+fn takeover_preserves_all_sidecars_without_a_ledger_or_queues() {
+    use crate::engine::{pr_watch, quota_resume, review_guide};
+    use std::os::unix::fs::PermissionsExt;
+    let mut private = tempfile::Builder::new();
+    private.permissions(std::fs::Permissions::from_mode(0o700));
+    let state = private.tempdir().unwrap();
+    let other = private.tempdir().unwrap();
+    let files = [
+        pr_watch::SIDECAR_FILE,
+        quota_resume::SIDECAR_FILE,
+        crate::repo_config::SIDECAR_FILE,
+        crate::repo_config::WORKTREE_OPS_FILE,
+        review_guide::GUIDES,
+        review_guide::CHATS,
+    ];
+    for name in files {
+        for (dir, key) in [(state.path(), "primary"), (other.path(), "secondary")] {
+            std::fs::write(dir.join(name), json!({(key): {"updated": 1}}).to_string()).unwrap();
+        }
+    }
+    for _ in 0..2 {
+        super::absorb::merge(state.path(), other.path()).unwrap();
+        for name in files {
+            let value: Value =
+                serde_json::from_slice(&std::fs::read(state.path().join(name)).unwrap()).unwrap();
+            for key in ["primary", "secondary"] {
+                assert_eq!(value[key]["updated"], 1, "{name} {key}");
+            }
+        }
+    }
 }

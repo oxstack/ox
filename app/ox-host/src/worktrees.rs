@@ -231,6 +231,7 @@ fn read_uncommitted_diff(checkout: &Path, policy: &GitDiffPolicy) -> GitDiffView
         }
     };
     let mut view = build_view_from_patch(source_label, bounded, &scoped, policy);
+    view.snapshot_refs.extend(head_oid);
     view.head_label = head_label;
     append_untracked_files(&scoped, policy, &mut view);
     view
@@ -286,6 +287,11 @@ fn read_branch_diff(
         }
     };
     let mut view = build_view_from_patch(source_label, bounded, &scoped, policy);
+    view.snapshot_refs.extend([
+        resolved.base_commit,
+        resolved.merge_base,
+        resolved.head_commit,
+    ]);
     view.resolved_base = Some(resolved.base_label);
     view.head_label = Some(resolved.head_label);
     view.base_candidates = resolved.candidates;
@@ -431,6 +437,7 @@ fn read_worker_result_diff(
                 Ok(bounded) => {
                     let mut view =
                         build_view_from_patch(source_label, bounded, &worker_scoped, policy);
+                    view.snapshot_refs.extend([base.clone(), commit.clone()]);
                     if worker_scoped.canonical_workspace != lead.canonical_workspace
                         && worker_scoped.canonical_workspace.is_dir()
                     {
@@ -518,6 +525,14 @@ fn read_worker_result_diff(
                 Ok(bounded) => {
                     let mut view =
                         build_view_from_patch(source_label, bounded, &worker_scoped, policy);
+                    view.snapshot_refs.extend(base_commit);
+                    view.snapshot_refs.extend(
+                        results::head_commit(&worker_scoped.canonical_repo)
+                            .ok()
+                            .flatten(),
+                    );
+                    view.snapshot_refs
+                        .extend(results::head_commit(&lead.canonical_repo).ok().flatten());
                     view.head_label = branch;
                     if worker_scoped.canonical_workspace.is_dir() {
                         append_untracked_files(&worker_scoped, policy, &mut view);
@@ -591,6 +606,7 @@ fn diff_worker_ref_fallback(
                     &effective_lead,
                     policy,
                 );
+                view.snapshot_refs.extend([lead_head, mb, worker_tip]);
                 view.selected_worker = selected_worker;
                 view.workers = workers;
                 return view;
@@ -806,7 +822,12 @@ fn build_view_from_patch(
         });
     }
 
+    use sha2::Digest;
     GitDiffView {
+        snapshot_refs: vec![format!(
+            "{:x}",
+            sha2::Sha256::digest(bounded.patch.replace("\r\n", "\n"))
+        )],
         source_label,
         files,
         truncated,
@@ -961,7 +982,19 @@ fn append_untracked_files(
         }
         let mut probe = Vec::new();
         let read_cap = (MAX_UNTRACKED_INLINE_BYTES + 1) as usize;
-        let _ = file.take(read_cap as u64).read_to_end(&mut probe);
+        let _ = (&file).take(read_cap as u64).read_to_end(&mut probe);
+        // Keep polling bounded even for multi-gigabyte untracked artifacts.
+        // Fingerprint the probe and the metadata of the same no-follow descriptor.
+        use sha2::Digest;
+        let mut digest = sha2::Sha256::new();
+        digest.update(&probe);
+        digest.update(len.to_le_bytes());
+        if let Ok(modified) = file.metadata().and_then(|m| m.modified())
+            && let Ok(time) = modified.duration_since(std::time::UNIX_EPOCH)
+        {
+            digest.update(time.as_nanos().to_le_bytes());
+        }
+        view.snapshot_refs.push(format!("{:x}", digest.finalize()));
         let actual_len = len.max(probe.len() as u64);
         let is_binary = probe.contains(&0);
         if is_binary {
@@ -1143,6 +1176,14 @@ mod tests {
         assert_eq!(large.status, "untracked");
         assert!(large.diff.is_empty());
         assert!(large.truncated);
+        let fingerprint =
+            |v| ox_desk_core::review_guide::snapshot_fingerprint(&GitDiffScope::Uncommitted, v);
+        fs::write(p.join("blob.bin"), [0u8, 159, 146, 151, 0]).unwrap();
+        let changed = read_git_diff(p, &GitDiffScope::Uncommitted, Vec::new(), &policy);
+        assert_ne!(fingerprint(&view), fingerprint(&changed));
+        fs::write(p.join("large.txt"), "b\n".repeat(10_000)).unwrap();
+        let last = read_git_diff(p, &GitDiffScope::Uncommitted, Vec::new(), &policy);
+        assert_ne!(fingerprint(&changed), fingerprint(&last));
     }
 
     #[test]

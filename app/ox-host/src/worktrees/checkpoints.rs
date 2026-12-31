@@ -329,7 +329,10 @@ pub(crate) fn inspect(scope: &Scope, id: &str, turn: &str, policy: &GitDiffPolic
             MAX_RAW_DIFF_BYTES,
         )?;
         let scoped = resolve_scoped_workspace(git.root, policy).map_err(io::Error::other)?;
-        Ok(build_view_from_patch(label.into(), patch, &scoped, policy))
+        let mut view = build_view_from_patch(label.into(), patch, &scoped, policy);
+        view.snapshot_refs.extend([point.reference, point.oid]);
+        view.snapshot_refs.extend(results::head_commit(git.root)?);
+        Ok(view)
     })
     .unwrap_or_else(|e| GitDiffView {
         source_label: label.into(),

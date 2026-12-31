@@ -2549,6 +2549,42 @@ impl Service {
     }
 }
 
+/// Ephemeral Oxa uses only the configured inference transport. Never start
+/// the native agent (even its plan mode installs file tools) or an MCP server.
+pub(crate) async fn oxa_text(home: &Path) -> Result<u8, RelayError> {
+    use std::io::Read;
+    let (alias, text): (String, String) = serde_json::from_reader(
+        std::io::stdin()
+            .lock()
+            .take(crate::MAX_REQUEST_BYTES as u64),
+    )?;
+    let config = CodeoxConfig::load(&CodeoxConfig::path(home))?;
+    let keys = SavedKeys::for_config(home, &config)?;
+    let app = App::codeox_cached(
+        config,
+        Default::default(),
+        &crate::random_token()?,
+        crate::upstream_client()?,
+        crate::MAX_REQUEST_BYTES,
+        &|name| keys.get(name),
+        None,
+        crate::Catalog::Shared,
+        crate::model_cache::DiscoveryCache::Use(home),
+        None,
+    )
+    .await?;
+    let payload = delegate_payload(&alias, &text, None);
+    let request = Request::post("/v1/responses")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(payload.to_string())))?;
+    let reply = app.inference(request).await;
+    if !reply.status().is_success() {
+        return Err("Oxa text inference failed".into());
+    }
+    println!("{}", json!(worker_text(reply.into_body()).await?));
+    Ok(0)
+}
+
 fn delegate_payload(model: &str, task: &str, max_output_tokens: Option<u32>) -> Value {
     let mut payload = json!({
         "model": model,
@@ -3253,6 +3289,14 @@ async fn worker_text(mut body: RelayBody) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn oxa_private_transport_offers_no_tools() {
+        let request = super::delegate_payload("demo/model", "why", None);
+        assert_eq!(request["store"], false);
+        assert!(request.get("tools").is_none());
+        assert!(request.get("mcpServers").is_none());
+        assert_eq!(request["input"][0]["content"][0]["type"], "input_text");
+    }
     use super::*;
     fn args(list: &[&str]) -> Vec<OsString> {
         list.iter().map(OsString::from).collect()

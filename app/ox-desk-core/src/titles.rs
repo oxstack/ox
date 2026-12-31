@@ -122,6 +122,7 @@ pub(crate) fn concise(text: &str) -> Option<String> {
 
 mod inference;
 pub(crate) use inference::generate;
+pub use inference::isolated;
 pub struct Launcher {
     pub ox: PathBuf,
     pub path: std::ffi::OsString,

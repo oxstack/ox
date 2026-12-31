@@ -56,6 +56,10 @@ impl Hosted {
             .stdout(Stdio::null())
             .process_group(0);
         options.forward_environment(&mut cmd)?;
+        if profile.ephemeral {
+            cmd.env_remove("OX_HOST_LIFETIME_SOCKET")
+                .env_remove("OX_WORKER_SESSION");
+        }
         let child = cmd.spawn()?;
         let mut process = Process { child, control };
         let credential = tools_credential(&profile)?;
@@ -87,9 +91,12 @@ impl Hosted {
 
 /// The OX tools reach the host through its lifetime socket, as an
 /// Antigravity session's do. A host started without one offers none.
-fn tools_credential(
+pub(super) fn tools_credential(
     profile: &Profile,
 ) -> Result<Option<(String, ox_desk_core::helper_identity::Credential)>> {
+    if profile.ephemeral {
+        return Ok(None);
+    }
     let Some(socket) = std::env::var("OX_HOST_LIFETIME_SOCKET").ok() else {
         return Ok(None);
     };

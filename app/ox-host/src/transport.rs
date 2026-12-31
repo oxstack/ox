@@ -127,6 +127,7 @@ pub(crate) fn encode_for(
         | Server::Discovered { scope, .. }
         | Server::TerminalPreview { scope, .. }
         | Server::Handoff { scope, .. }
+        | Server::ReviewResult { scope, .. }
         | Server::GitDiff { scope, .. }
             if !supports_route(version, &scope.route) =>
         {

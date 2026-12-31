@@ -54,6 +54,7 @@ fn answers(frame: &Server) -> Option<&str> {
         | Server::Projects { id, .. }
         | Server::Routines { id, .. }
         | Server::WorkspaceFile { id, .. }
+        | Server::ReviewResult { id, .. }
         | Server::GitDiff { id, .. }
         | Server::Processes { id, .. }
         | Server::WorkerReply { id, .. }

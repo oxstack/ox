@@ -41,6 +41,7 @@ pub(super) fn open(
     host_id: String,
     state: &Path,
     config: &crate::runtime::RuntimeConfig,
+    ephemeral: bool,
     receive: impl Fn(LinkEvent) + Send + 'static,
 ) -> io::Result<Store> {
     let Billing::Api(alias) = &scope.route.billing else {
@@ -56,10 +57,19 @@ pub(super) fn open(
     }
     let owner = Owner::new(host_id, &scope.project, alias.clone()).map_err(io::Error::other)?;
     let profile = Profile::prepare(state, owner.clone()).map_err(io::Error::other)?;
-    let transcript_cache_dir = profile.state_home().join("ox-transcripts");
+    let profile = if ephemeral {
+        profile.tool_free()
+    } else {
+        profile
+    };
+    let transcript_cache_dir = (!ephemeral).then(|| profile.state_home().join("ox-transcripts"));
     let ox = config.ox.clone();
     let path = config.path.clone();
-    let stock_clients = config.stock_clients.clone();
+    let stock_clients = if ephemeral {
+        None
+    } else {
+        config.stock_clients.clone()
+    };
     let (tx, rx) = sync_channel(32);
     thread::Builder::new()
         .name("ox-opencode-route".into())
@@ -112,7 +122,7 @@ struct Cached {
 struct Worker<'a> {
     runtime: RouteRuntime,
     owner: Owner,
-    transcript_cache_dir: PathBuf,
+    transcript_cache_dir: Option<PathBuf>,
     active: HashSet<Uuid>,
     cached: HashMap<Uuid, Cached>,
     pending_dirty: HashSet<Uuid>,
@@ -518,6 +528,10 @@ impl Worker<'_> {
     }
 
     fn persist_transcript_snapshot(&self, id: Uuid) {
+        // Private review and side-chat turns never feed transcript search.
+        let Some(dir) = &self.transcript_cache_dir else {
+            return;
+        };
         const MAX_SNAPSHOT_TEXT_BYTES: usize = 48 * 1024;
         let Some(cached) = self.cached.get(&id) else {
             return;
@@ -525,7 +539,7 @@ impl Worker<'_> {
         if fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(&self.transcript_cache_dir)
+            .create(dir)
             .is_err()
         {
             return;
@@ -564,7 +578,7 @@ impl Worker<'_> {
             "updated_at": cached.session.updated_at,
             "text": text,
         });
-        let path = self.transcript_cache_dir.join(format!("{id_str}.json"));
+        let path = dir.join(format!("{id_str}.json"));
         let _ = ox_desk_core::state_file::write_json(&path, &payload);
     }
 }

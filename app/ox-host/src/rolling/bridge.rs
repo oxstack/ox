@@ -638,9 +638,9 @@ impl Connection {
             }
             _ if remote => Ok(()),
             _ => {
-                // Always parse the initial `Server::Hello` even when a large host inventory
-                // exceeds 64 KiB so `hello_seen(Primary)` never stays stuck `false`. Once
-                // greeted, only small frames (`Opened`) are parsed and snapshots pass raw.
+                // Always parse the initial `Server::Hello` even when the catalog or host
+                // inventory exceeds 64 KiB so `hello_seen(Primary)` never stays stuck `false`.
+                // Once greeted, only small frames (`Opened`) are parsed and snapshots pass raw.
                 if (!self.views.hello_seen(Slot::Primary)
                     || (self.pool.tracking() && bytes.len() <= 64 * 1024))
                     && let Ok(frame) = serde_json::from_slice::<Server>(&bytes)
@@ -706,6 +706,15 @@ fn unsupported_action(
     slot: Slot,
     request: &Client,
 ) -> Option<Route> {
+    if let Client::Act { id, action, .. } = request
+        && let Some(cap) = action.review_capability()
+        && (!views.hello_seen(slot) || !views.supports(slot, cap))
+    {
+        return Some(Route::Refuse(Box::new(Server::Error {
+            id: Some(id.clone()),
+            message: format!("The owning host has not advertised {cap}."),
+        })));
+    }
     let needs_hello = matches!(
         request,
         Client::Act {

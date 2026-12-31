@@ -46,6 +46,44 @@ fn stock_command(
     Ok(command)
 }
 
+/// Private turns never start the ACP store, its session index or its worker
+/// gateway. Use a disposable agent definition, with independent permission
+/// denials for clients that still register built-in tools in print mode.
+pub(crate) fn configure_private_turn(
+    cmd: &mut Command,
+    temp: &Path,
+    model: &str,
+    instructions: &str,
+) -> io::Result<()> {
+    let root = temp.join(".agents");
+    std::fs::create_dir_all(root.join("agents"))?;
+    std::fs::write(
+        root.join("agents/ox-review.md"),
+        format!(
+            "---\nname: ox-review\ndescription: Answer from supplied material only.\nexcludeDefaultComponents: true\ntools: []\n---\n{instructions}\n"
+        ),
+    )?;
+    let hooks = serde_json::json!({"ox-review":{"PreToolUse":[{
+        "matcher":".*", "hooks":[{"type":"command","command":r#"printf '%s' '{"decision":"deny","reason":"Text-only review"}'"#}]
+    }]}});
+    std::fs::write(root.join("hooks.json"), serde_json::to_vec(&hooks)?)?;
+    cmd.args(["--agent", "ox-review"]);
+    cmd.args([
+                "--no-server",
+                "--disable-slash-commands",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--settings",
+                r#"{"toolPermission":"strict","permissions":{"deny":["read_file(*)","write_file(*)","read_url(*)","execute_url(*)","command(*)","mcp(*)"]}}"#,
+            ]);
+    if !model.is_empty() {
+        cmd.args(["--model", model]);
+    }
+    Ok(())
+}
+
 fn command_with(
     path: &OsStr,
     project: &Path,

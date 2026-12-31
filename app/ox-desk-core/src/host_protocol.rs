@@ -714,6 +714,8 @@ pub const WORKSPACE_FILE_LITERALS: &str = "workspace_file_literals";
 /// Hosts that accept the optional PNG flag on workspace file reads.
 pub const WORKSPACE_FILE_PNG: &str = "workspace_file_png";
 
+pub const REVIEW_GUIDE_CAPABILITY: &str = "review_guide";
+pub const SIDE_CHAT_CAPABILITY: &str = "side_chat";
 /// Hosts that accept `Action::ReadGitDiff` and reply with `Server::GitDiff`.
 pub const GIT_DIFF_SCOPES_CAPABILITY: &str = "git_diff_scopes";
 
@@ -1298,6 +1300,12 @@ pub enum Server {
         id: String,
         file: WorkspaceFile,
     },
+    ReviewResult {
+        id: String,
+        scope: Scope,
+        thread: String,
+        result: Box<crate::side_chat::ReviewResult>,
+    },
     /// A bounded Git diff computed on the host for the checkout or linked worker
     /// results of a subscribed scope. Answers `Action::ReadGitDiff`.
     GitDiff {
@@ -1397,6 +1405,9 @@ pub struct GitDiffFile {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct GitDiffView {
+    /// Immutable revision identities and digest before display pagination.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snapshot_refs: Vec<String>,
     /// Human-readable provenance label (e.g. `"Host Git · working tree vs HEAD"`).
     #[serde(default)]
     pub source_label: String,
