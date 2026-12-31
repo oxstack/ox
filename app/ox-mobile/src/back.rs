@@ -17,6 +17,7 @@ pub(crate) struct Layers {
     pub(crate) project_settings: bool,
     /// Active inline review note / line selection inside Changes & plan.
     pub(crate) review_note: bool,
+    pub(crate) checkpoint: bool,
     /// A form or catalog that covers the list of its own screen.
     pub(crate) form: bool,
     /// The menu, a bar or the key panel of the terminal on screen.
@@ -38,6 +39,7 @@ pub(crate) enum Step {
     HookApproval,
     ProjectSettings,
     ReviewNote,
+    Checkpoint,
     Form,
     Terminal,
     /// Leave for the screen before this one.
@@ -58,6 +60,7 @@ pub(crate) fn next(layers: Layers, leaves_screen: bool, held: bool) -> Option<St
         (layers.hook_approval, Step::HookApproval),
         (layers.project_settings, Step::ProjectSettings),
         (layers.review_note, Step::ReviewNote),
+        (layers.checkpoint, Step::Checkpoint),
         (layers.form, Step::Form),
         (layers.terminal, Step::Terminal),
         (leaves_screen, Step::Screen),
@@ -150,6 +153,9 @@ mod tests {
         };
         assert_eq!(next(layers, true, false), Some(Step::ReviewNote));
         layers.review_note = false;
+        layers.checkpoint = true;
+        assert_eq!(next(layers, true, false), Some(Step::Checkpoint));
+        layers.checkpoint = false;
         assert_eq!(next(layers, true, false), Some(Step::Screen));
     }
 }

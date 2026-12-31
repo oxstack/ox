@@ -98,7 +98,8 @@ impl UnconfirmedFile {
 
     fn bound(&mut self) {
         self.sends.retain(|Entry { send, .. }| {
-            send.text.len() <= MAX_TEXT_BYTES
+            send.outbox.is_none()
+                && send.text.len() <= MAX_TEXT_BYTES
                 && (!send.text.trim().is_empty() || send.attachments > 0)
         });
         let extra = self.sends.len().saturating_sub(MAX_SENDS);
@@ -146,12 +147,37 @@ mod tests {
 
     fn send(text: &str) -> UnconfirmedSend {
         UnconfirmedSend {
+            outbox: None,
             thread: None,
             text: text.into(),
             attachments: 0,
             seen: 0,
             after: None,
         }
+    }
+
+    #[test]
+    fn durable_payloads_never_enter_the_legacy_file_or_displace_its_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sends");
+        let s = scope("/a");
+        let mut file = UnconfirmedFile::load(&path, "one").unwrap();
+        let mut item = send("pending");
+        item.outbox = Some(crate::store::replica::Outbox {
+            rejection: None,
+            request: "outbox-a".into(),
+            prompt: Default::default(),
+        });
+        file.replace_scope(
+            &s,
+            [send("legacy")].into_iter().chain(vec![item; MAX_SENDS]),
+        );
+        file.save(&path).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("outbox"));
+        assert_eq!(
+            UnconfirmedFile::load(&path, "one").unwrap().for_scope(&s),
+            [send("legacy")]
+        );
     }
 
     #[test]

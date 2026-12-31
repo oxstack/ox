@@ -251,6 +251,14 @@ impl EnterKey {
 }
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn allow_shared_checkout_rewind() -> bool {
+    store::shared_restore().is_ok_and(|s| s == "allow")
+}
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn save_shared_restore(on: bool) -> std::io::Result<()> {
+    store::save_shared_restore(if on { "allow" } else { "ask" })
+}
+#[cfg(any(target_os = "ios", target_os = "android"))]
 pub(crate) fn queue_next() -> bool {
     store::queue_next().is_ok_and(|s| s == "queue")
 }
@@ -530,6 +538,12 @@ mod store {
         write(REDUCE_MOTION_KEY, reduce_motion.key())
     }
 
+    pub(super) fn shared_restore() -> io::Result<String> {
+        read("OXAllowSharedCheckoutRewind")
+    }
+    pub(super) fn save_shared_restore(value: &str) -> io::Result<()> {
+        write("OXAllowSharedCheckoutRewind", value)
+    }
     pub(super) fn queue_next() -> io::Result<String> {
         read("OXPhoneQueueNext")
     }
@@ -737,6 +751,12 @@ mod store {
         write_cached(REDUCE_MOTION_FILE, reduce_motion.key())
     }
 
+    pub(super) fn shared_restore() -> io::Result<String> {
+        read("allow_shared_checkout_rewind.json")
+    }
+    pub(super) fn save_shared_restore(value: &str) -> io::Result<()> {
+        write_cached("allow_shared_checkout_rewind.json", value)
+    }
     pub(super) fn queue_next() -> io::Result<String> {
         read("phone-queue-next.json")
     }

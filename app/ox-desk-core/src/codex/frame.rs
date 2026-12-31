@@ -164,7 +164,11 @@ impl Frame {
                             }
                         }
                         Some(
-                            Method::Read | Method::Resume | Method::ThreadStart | Method::Fork,
+                            Method::Read
+                            | Method::Rollback
+                            | Method::Resume
+                            | Method::ThreadStart
+                            | Method::Fork,
                         ) => {
                             if let Some(row) = value.get_mut("thread") {
                                 super::history::enrich_local_thread(row);

@@ -1146,6 +1146,9 @@ impl Store {
         session.capabilities.push("open".into());
         session
             .capabilities
+            .push(crate::host_protocol::OUTBOX_DEDUPE.into());
+        session
+            .capabilities
             .push(crate::host_protocol::PROMPT_QUEUE_CAPABILITY.into());
         if self.can_change_access(id) {
             session.capabilities.push("access".into());

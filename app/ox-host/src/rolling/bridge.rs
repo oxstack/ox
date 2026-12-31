@@ -697,6 +697,72 @@ fn unsupported_action_on_slot(views: &Views, slot: Slot, action: &Action) -> Opt
     }
 }
 
+fn unsupported_action(
+    owners: &super::ownership::Ownership,
+    views: &Views,
+    slot: Slot,
+    request: &Client,
+) -> Option<Route> {
+    let needs_hello = matches!(
+        request,
+        Client::Act {
+            action: Action::Checkpoint(..)
+                | Action::ReadGitDiff(_, wire::GitDiffScope::Checkpoint { .. }),
+            ..
+        }
+    ) || matches!(request, Client::Act { id, .. } if id.starts_with("outbox-"));
+    if !views.hello_seen(slot) {
+        return if needs_hello {
+            refusal(request).map(Route::Refuse)
+        } else {
+            None
+        };
+    }
+    if let Client::Act {
+        id,
+        scope,
+        action:
+            Action::Checkpoint(
+                source,
+                _,
+                wire::CheckpointOperation::Restore {
+                    allow_shared: false,
+                },
+            ),
+        ..
+    } = request
+        && (views.shared_on_peer(slot, scope, source) || owners.peer_active(&scope.project, slot))
+    {
+        return Some(Route::Refuse(Box::new(Server::Error {
+            id: Some(id.clone()),
+            message: wire::SHARED_CHECKOUT_WARNING.into(),
+        })));
+    }
+    if let Client::Act { id, .. } = request
+        && id.starts_with("outbox-")
+        && !views.supports(slot, wire::OUTBOX_DEDUPE)
+    {
+        return Some(Route::Refuse(Box::new(Server::Error {
+            id: Some(id.clone()),
+            message: "Delivery uncertain. The owning host cannot deduplicate this send.".into(),
+        })));
+    }
+    if let Client::Act {
+        id,
+        action:
+            Action::Checkpoint(..) | Action::ReadGitDiff(_, wire::GitDiffScope::Checkpoint { .. }),
+        ..
+    } = request
+        && !views.supports(slot, wire::TURN_CHECKPOINTS)
+    {
+        return Some(Route::Refuse(Box::new(Server::Error {
+            id: Some(id.clone()),
+            message: "Update the owning host to use turn checkpoints.".into(),
+        })));
+    }
+    None
+}
+
 pub(super) fn route(
     pool: &Pool,
     backend: Option<&Backend>,
@@ -711,6 +777,9 @@ pub(super) fn route(
         return Ok(match owner(pool, Slot::Primary, request)? {
             Some(Slot::Secondary) => refusal(request).map_or(Route::Unchanged, Route::Refuse),
             _ => {
+                if let Some(r) = unsupported_action(&pool.owners, views, Slot::Primary, request) {
+                    return Ok(r);
+                }
                 if let Client::Act { id, action, .. } = &*request
                     && let Some(msg) = unsupported_action_on_slot(views, Slot::Primary, action)
                 {
@@ -845,9 +914,14 @@ pub(super) fn route(
         })));
     }
     let slot = owner(pool, new, request)?.unwrap_or(Slot::Primary);
-    if let Client::Act { id, action, .. } = &*request {
-        let reachable = slot == Slot::Primary || connected;
-        if reachable && let Some(msg) = unsupported_action_on_slot(views, slot, action) {
+    let reachable = slot == Slot::Primary || connected;
+    if reachable {
+        if let Some(r) = unsupported_action(&pool.owners, views, slot, request) {
+            return Ok(r);
+        }
+        if let Client::Act { id, action, .. } = &*request
+            && let Some(msg) = unsupported_action_on_slot(views, slot, action)
+        {
             return Ok(Route::Refuse(Box::new(Server::Error {
                 id: Some(id.clone()),
                 message: msg.into(),

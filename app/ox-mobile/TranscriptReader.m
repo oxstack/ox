@@ -67,10 +67,12 @@
     cell.contentConfiguration = content;
     cell.isAccessibilityElement = YES;
     cell.accessibilityTraits = UIAccessibilityTraitStaticText;
+    NSString *message = [self messageAtRow:indexPath.row];
+    cell.accessibilityValue = !message ? nil : [NSString stringWithFormat:@"Message %ld of %ld",
+        (long)indexPath.row - (_limited ? 1 : 0) + 1, (long)_rows.count];
     cell.accessibilityLabel = content.secondaryText.length
         ? [NSString stringWithFormat:@"%@. %@", content.text, content.secondaryText]
         : content.text;
-    NSString *message = [self messageAtRow:indexPath.row];
     __weak OXTranscriptReader *reader = self;
     cell.accessibilityCustomActions = !message ? nil : @[
         [[UIAccessibilityCustomAction alloc] initWithName:@"Copy message"

@@ -63,6 +63,7 @@ pub fn target(action: &Action) -> Target<'_> {
         AnswerAsk(id, _) | AnswerQuestions(id, _) | AnswerOpenCodeQuestions(id, _) => {
             Target::Approval(id)
         }
+        Checkpoint(id, ..) => Target::Conversation(id),
         SendImages(id, ..)
         | SendText(id, _)
         | Submit(id)
@@ -85,6 +86,17 @@ pub fn target(action: &Action) -> Target<'_> {
     }
 }
 
+/// Shared advisory occupancy lock for one active `(project, slot)` scope.
+/// Explicitly unlocks on drop so a child forked concurrently on another thread
+/// cannot keep the open file description's lock alive between `fork` and `exec`.
+pub(crate) struct ProjectOccupancy(File);
+
+impl Drop for ProjectOccupancy {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub struct Ownership {
     directory: PathBuf,
     selection: PathBuf,
@@ -98,6 +110,38 @@ impl Ownership {
             directory,
             selection: state.join(super::absorb::SELECTION),
         })
+    }
+
+    // A scoped subscription cannot see the peer's other routes. Share one
+    // advisory lock per project and engine, released on drop or process exit.
+    fn occupancy(&self, project: &Path, slot: Slot) -> io::Result<File> {
+        let path = self.path(&("active-project", project, slot))?;
+        File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+    }
+    pub(crate) fn occupy(&self, project: &Path, slot: Slot) -> io::Result<ProjectOccupancy> {
+        let file = self.occupancy(project, slot)?;
+        file.lock_shared()?;
+        Ok(ProjectOccupancy(file))
+    }
+    pub fn peer_active(&self, project: &Path, slot: Slot) -> bool {
+        let other = match slot {
+            Slot::Primary => Slot::Secondary,
+            Slot::Secondary => Slot::Primary,
+        };
+        self.occupancy(project, other)
+            .is_ok_and(|file| match file.try_lock() {
+                Ok(()) => {
+                    let _ = file.unlock();
+                    false
+                }
+                Err(std::fs::TryLockError::WouldBlock) => true,
+                Err(_) => false,
+            })
     }
 
     pub fn ensure_writer(&self, scope: &Scope, thread: &str, slot: Slot) -> io::Result<()> {

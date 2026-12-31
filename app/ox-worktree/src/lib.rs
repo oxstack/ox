@@ -12,6 +12,7 @@
 //! check ignores ignored files and would delete a local `.env` or database with
 //! them. The branch is never deleted: every commit stays reachable, so recreating
 //! the worktree from the branch restores the session's files.
+pub mod checkpoint;
 use std::{
     ffi::OsStr,
     fs,

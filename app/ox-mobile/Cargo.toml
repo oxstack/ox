@@ -52,6 +52,7 @@ gpui-base.workspace = true
 gpui-kit-assets = "=0.10.0"
 # Sizes the heap stack segments that GPUI's `stacker` feature switches to.
 stacksafe = "1"
+tempfile = "3"
 base64 = "0.22"
 ox-desk-core = { path = "../ox-desk-core" }
 libc = "0.2"

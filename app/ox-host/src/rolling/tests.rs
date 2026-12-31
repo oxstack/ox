@@ -1596,17 +1596,205 @@ fn disconnecting_secondary_releases_in_flight_processes_and_fleet_replies() {
 }
 
 #[test]
+fn checkpoint_routing_waits_for_owner_hello_and_sees_other_routes() {
+    use super::{
+        bridge::{Route as Destination, route},
+        views::Views,
+    };
+    use ox_desk_core::actions::Action;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let pool = pool(&root, Some(backend(&root.join("s"), Slot::Secondary)));
+    let backend = pool.current().unwrap();
+    let scope = scope(&root);
+    pool.owners
+        .bind(&scope, "native", "t", Slot::Secondary)
+        .unwrap();
+    let mut views = Views::new();
+    let mut req = Client::Act {
+        id: "r".into(),
+        scope: scope.clone(),
+        approval: None,
+        action: Action::Checkpoint(
+            "t".into(),
+            "a".into(),
+            wire::CheckpointOperation::Restore {
+                allow_shared: false,
+            },
+        ),
+    };
+    for (b, connected) in [
+        (None, false),
+        (Some(&*backend), false),
+        (Some(&*backend), true),
+    ] {
+        let Destination::Refuse(frame) = route(&pool, b, connected, &mut views, &mut req).unwrap()
+        else {
+            panic!()
+        };
+        assert!(matches!(*frame,Server::Error{message,..} if message.contains("reconnecting")));
+    }
+    views.set_engine_capabilities(true, &[wire::TURN_CHECKPOINTS.into()]);
+    let active = pool.owners.occupy(&scope.project, Slot::Primary).unwrap();
+    let Destination::Refuse(frame) =
+        route(&pool, Some(&backend), true, &mut views, &mut req).unwrap()
+    else {
+        panic!()
+    };
+    assert!(matches!(*frame,Server::Error{message,..} if message==wire::SHARED_CHECKOUT_WARNING));
+    drop(active);
+    assert!(matches!(
+        route(&pool, Some(&backend), true, &mut views, &mut req).unwrap(),
+        Destination::Remote
+    ));
+
+    // Multiple scopes on the same project hold independent open-file-description shared locks:
+    // dropping one keeps the peer lock active until all scopes on that project release.
+    let first = pool.owners.occupy(&scope.project, Slot::Primary).unwrap();
+    let second = pool.owners.occupy(&scope.project, Slot::Primary).unwrap();
+    assert!(pool.owners.peer_active(&scope.project, Slot::Secondary));
+    drop(first);
+    assert!(pool.owners.peer_active(&scope.project, Slot::Secondary));
+    drop(second);
+    assert!(!pool.owners.peer_active(&scope.project, Slot::Secondary));
+}
+
+#[test]
+fn project_occupancy_unlocks_immediately_under_concurrent_subprocess_spawns() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let owners = Ownership::open(&root).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let spawner_stop = stop.clone();
+    let spawner = thread::spawn(move || {
+        while !spawner_stop.load(Ordering::Relaxed) {
+            let _ = std::process::Command::new("/bin/sh")
+                .args(["-c", ":"])
+                .status();
+        }
+    });
+    for _ in 0..150 {
+        let guard = owners.occupy(&root, Slot::Primary).unwrap();
+        assert!(owners.peer_active(&root, Slot::Secondary));
+        drop(guard);
+        assert!(!owners.peer_active(&root, Slot::Secondary));
+    }
+    stop.store(true, Ordering::Relaxed);
+    spawner.join().unwrap();
+}
+
+#[test]
+fn mixed_wave2_capabilities_stamp_session_rows_even_when_git_diff_and_checkpoints_match() {
+    use super::views::Views;
+    use ox_desk_core::host_protocol::{
+        GIT_DIFF_SCOPES_CAPABILITY, OUTBOX_DEDUPE, PR_WATCH_CAPABILITY, QUOTA_RESUME_CAPABILITY,
+        TURN_CHECKPOINTS,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let pool = pool(&root, Some(backend(&root.join("s"), Slot::Secondary)));
+    let backend = pool.current().unwrap();
+    let scope = scope(&root);
+    pool.owners
+        .bind(&scope, "native", "pri-thread", Slot::Primary)
+        .unwrap();
+    pool.owners
+        .bind(&scope, "native", "sec-thread", Slot::Secondary)
+        .unwrap();
+
+    let mut views = Views::new();
+    views.set_engine_capabilities(
+        false,
+        &[
+            GIT_DIFF_SCOPES_CAPABILITY.into(),
+            TURN_CHECKPOINTS.into(),
+            OUTBOX_DEDUPE.into(),
+        ],
+    );
+    views.set_engine_capabilities(
+        true,
+        &[
+            GIT_DIFF_SCOPES_CAPABILITY.into(),
+            TURN_CHECKPOINTS.into(),
+            OUTBOX_DEDUPE.into(),
+            PR_WATCH_CAPABILITY.into(),
+            QUOTA_RESUME_CAPABILITY.into(),
+        ],
+    );
+    views.subscribe(true);
+    let snap = |remote: bool, id: &str| Server::Snapshot {
+        cursor: wire::Cursor {
+            seq: 1,
+            epoch: if remote { "s" } else { "p" }.into(),
+        },
+        scopes: vec![ScopeState {
+            scope: scope.clone(),
+            connection: "ready".into(),
+            capabilities: vec![OUTBOX_DEDUPE.into()],
+            sessions: vec![wire::SessionView {
+                id: id.into(),
+                title: id.into(),
+                status: "idle".into(),
+                updated_at: 1,
+                parent: None,
+                capabilities: vec![TURN_CHECKPOINTS.into(), OUTBOX_DEDUPE.into()],
+                detail: json!({"owned": true}),
+            }],
+            asks: vec![],
+            transcripts: Default::default(),
+            detail: json!({}),
+            synced: Default::default(),
+        }],
+    };
+    assert!(
+        views
+            .incoming(&pool, &backend, false, snap(false, "pri-thread"))
+            .unwrap()
+            .is_empty()
+    );
+    let mut emitted = views
+        .incoming(&pool, &backend, true, snap(true, "sec-thread"))
+        .unwrap();
+    let Server::Snapshot { scopes, .. } = emitted.pop().unwrap() else {
+        panic!("expected merged snapshot");
+    };
+    let pri = scopes[0]
+        .sessions
+        .iter()
+        .find(|r| r.id == "pri-thread")
+        .unwrap();
+    let sec = scopes[0]
+        .sessions
+        .iter()
+        .find(|r| r.id == "sec-thread")
+        .unwrap();
+    assert!(pri.capabilities.contains(&TURN_CHECKPOINTS.to_owned()));
+    assert!(sec.capabilities.contains(&TURN_CHECKPOINTS.to_owned()));
+    assert_eq!(pri.detail["pr_watch"], json!(false));
+    assert_eq!(pri.detail["quota_resume"], json!(false));
+    assert_eq!(sec.detail["pr_watch"], json!(true));
+    assert_eq!(sec.detail["quota_resume"], json!(true));
+}
+
+#[test]
 fn mixed_generation_git_diff_scopes_tracks_per_owner_capability_and_refuses_unsupported_engine() {
     use ox_desk_core::actions::Action;
     use ox_desk_core::host_protocol::{GIT_DIFF_SCOPES_CAPABILITY, GitDiffScope};
 
-    let root = tempfile::tempdir().unwrap();
-    let socket = root.path().join("new.sock");
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let socket = root.join("new.sock");
     let mut secondary_hello = hello();
-    secondary_hello["capabilities"] = json!([GIT_DIFF_SCOPES_CAPABILITY]);
+    secondary_hello["capabilities"] = json!([
+        GIT_DIFF_SCOPES_CAPABILITY,
+        wire::TURN_CHECKPOINTS,
+        wire::OUTBOX_DEDUPE
+    ]);
     let remote = engine(UnixListener::bind(&socket).unwrap(), secondary_hello);
-    let pool = pool(root.path(), Some(backend(&socket, Slot::Secondary)));
-    let scope = scope(root.path());
+    let pool = pool(&root, Some(backend(&socket, Slot::Secondary)));
+    let scope = scope(&root);
     pool.owners
         .bind(&scope, "native", "primary-old-thread", Slot::Primary)
         .unwrap();
@@ -1694,6 +1882,25 @@ fn mixed_generation_git_diff_scopes_tracks_per_owner_capability_and_refuses_unsu
         "draft admissions target Secondary, which supports git_diff_scopes"
     );
 
+    for (id, action) in [
+        (
+            "checkpoint-old",
+            Action::Checkpoint(
+                "primary-old-thread".into(),
+                "turn".into(),
+                wire::CheckpointOperation::Conversation,
+            ),
+        ),
+        (
+            "outbox-123-1234567890abcdef",
+            Action::SendText(Some("primary-old-thread".into()), "message".into()),
+        ),
+    ] {
+        send(&mut c.public, &act(id, &scope, action));
+        let err = line(&mut c.reader);
+        assert_eq!(err["type"], "error");
+        assert_eq!(err["id"], id);
+    }
     // 1. ReadGitDiff on Primary-owned thread is refused at routing time with correlated Error
     // and never forwarded to the legacy Primary engine.
     send(

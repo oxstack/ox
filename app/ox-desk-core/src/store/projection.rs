@@ -449,7 +449,7 @@ impl Store {
         }
     }
     fn scope_caps(&self) -> Vec<String> {
-        let mut caps = Vec::new();
+        let mut caps = vec![crate::host_protocol::OUTBOX_DEDUPE.into()];
         if self.is_opencode() {
             if self.can_send(None) {
                 caps.extend(["start".into(), "access".into(), "attach_file".into()]);
@@ -577,6 +577,7 @@ impl Store {
         let mut caps = vec![
             "open".to_owned(),
             crate::host_protocol::PROMPT_QUEUE_CAPABILITY.into(),
+            crate::host_protocol::OUTBOX_DEDUPE.into(),
         ];
         let status = {
             if self.can_send(Some(id)) {

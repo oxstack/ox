@@ -58,6 +58,8 @@ final class OXApprovalNotification {
                 .setContentText("Open OX to review this request.")
                 .setContentIntent(review)
                 .setAutoCancel(true)
+                .setCategory(Notification.CATEGORY_MESSAGE)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setOnlyAlertOnce(true)
                 .setTimeoutAfter(remaining);
         if (withActions && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {

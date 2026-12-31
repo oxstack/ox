@@ -19,8 +19,13 @@ use crate::{
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 type Writer = Box<dyn Fn(Action, Option<String>) -> io::Result<String> + Send + Sync>;
+type OutboxWriter = Box<dyn Fn(String, Action) -> io::Result<()> + Send + Sync>;
 pub struct Remote {
     writer: Writer,
+    outbox_writer: Option<OutboxWriter>,
+    prepared: Option<String>,
+    dedupe: bool,
+    checkpoints: HashMap<String, Vec<(String, String)>>,
     pub(super) scope_caps: Vec<String>,
     caps: HashMap<String, Vec<String>>,
     tokens: HashMap<RequestId, String>,
@@ -72,6 +77,7 @@ pub struct Remote {
     /// The request that opens the session this client is waiting for. Only its
     /// own `Opened` selects, and only its own `Error` stops the wait.
     pub(super) await_new: Option<String>,
+    shared_restore_refused: bool,
     /// The turn each Stop was sent for and its request, until that turn ends
     /// or the host refuses the request.
     stopping: HashMap<String, StopRequest>,
@@ -139,7 +145,9 @@ const UNCONFIRMED_ATTACHMENT: &str = "OX closed before the host confirmed your l
 pub struct UnconfirmedSend {
     pub thread: Option<String>,
     pub text: String,
-    /// The number of attachments, which are not kept themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbox: Option<Outbox>,
+    /// Legacy records only kept the number of attachments.
     #[serde(default)]
     pub attachments: usize,
     /// Identical messages the conversation already held when it was sent.
@@ -150,6 +158,24 @@ pub struct UnconfirmedSend {
     pub after: Option<crate::transcript::ItemKey>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Outbox {
+    /// A negative receipt requires explicit retry, even after relaunch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<String>,
+    pub request: String,
+    /// A nonempty prompt ID identifies a follow-up.
+    pub prompt: crate::mentions::QueuedPrompt,
+}
+impl Outbox {
+    fn record(request: &str, prompt: crate::mentions::QueuedPrompt) -> Option<Self> {
+        (request.starts_with("outbox-") || request.starts_with("uncertain-")).then(|| Self {
+            rejection: None,
+            request: request.into(),
+            prompt,
+        })
+    }
+}
 enum QueueReceipt {
     Enqueue {
         prompt: crate::mentions::QueuedPrompt,
@@ -162,13 +188,20 @@ enum QueueReceipt {
 }
 
 struct Unconfirmed {
+    rejection: Option<String>,
     request: String,
     owner: Option<String>,
     text: String,
     images: Vec<crate::mentions::ImageInput>,
     seen: usize,
     after: Option<crate::transcript::ItemKey>,
-    queued_id: Option<String>,
+    queued: Option<crate::mentions::QueuedPrompt>,
+}
+
+fn queued_draft(prompt: &crate::mentions::QueuedPrompt) -> compose::Draft {
+    let mut draft = compose::Draft::with_input(prompt.text.clone(), prompt.attachments.clone());
+    draft.contexts.clone_from(&prompt.contexts);
+    draft
 }
 
 impl Unconfirmed {
@@ -237,6 +270,10 @@ impl Store {
     ) -> Self {
         let remote = Remote {
             writer: Box::new(send),
+            outbox_writer: None,
+            prepared: None,
+            dedupe: false,
+            checkpoints: Default::default(),
             scope_caps: vec![],
             caps: HashMap::new(),
             tokens: HashMap::new(),
@@ -258,6 +295,7 @@ impl Store {
             restored_seen: HashMap::new(),
             options: HashMap::new(),
             await_new: None,
+            shared_restore_refused: false,
             stopping: HashMap::new(),
             restore: None,
             queue_receipts: Default::default(),
@@ -323,6 +361,18 @@ impl Store {
     }
     /// Request a host-generated Git diff for `thread` and `request`, retaining prior
     /// files when refreshing the exact same `(thread, request)` to prevent blanking.
+    pub fn shared_restore_refused(&self) -> bool {
+        self.remote().is_some_and(|r| r.shared_restore_refused)
+            && self
+                .notice()
+                .is_some_and(|s| s.contains(crate::host_protocol::SHARED_CHECKOUT_WARNING))
+    }
+    pub fn checkpoints(&self, id: &str) -> &[(String, String)] {
+        self.remote()
+            .filter(|r| r.can(id, crate::host_protocol::TURN_CHECKPOINTS))
+            .and_then(|r| r.checkpoints.get(id))
+            .map_or(&[], Vec::as_slice)
+    }
     pub fn request_git_diff(
         &mut self,
         thread: Option<String>,
@@ -332,6 +382,13 @@ impl Store {
             return Err(io::Error::other(
                 "This host does not advertise Git diff scopes yet.",
             ));
+        }
+        if let crate::host_protocol::GitDiffScope::Checkpoint { turn } = &request
+            && !thread
+                .as_ref()
+                .is_some_and(|id| self.checkpoints(id).iter().any(|(t, _)| t == turn))
+        {
+            return Err(io::Error::other("Checkpoint unavailable on this host"));
         }
         if !request.is_valid() {
             return Err(io::Error::other(
@@ -654,9 +711,11 @@ impl Store {
         owner: Option<String>,
         from_draft: bool,
     ) -> io::Result<String> {
-        let id = (self.remote().unwrap().writer)(action, None)?;
+        let id = self.dispatch_input(action)?;
         let draft = if from_draft {
-            self.remote_mut().unconfirmed.retain(|u| u.owner != owner);
+            self.remote_mut()
+                .unconfirmed
+                .retain(|u| u.owner != owner || u.queued.is_some());
             self.drafts.remove(&owner)
         } else {
             None
@@ -689,6 +748,136 @@ impl Store {
         (seen, held.and_then(Transcript::last_key))
     }
 
+    pub fn set_outbox_dedupe(&mut self, enabled: bool) {
+        self.remote_mut().dedupe = enabled;
+    }
+    fn outbox_prefix(&self, owner: Option<&str>) -> Option<String> {
+        let remote = self.remote()?;
+        if !remote.dedupe || !self.has_owner_capability(owner, crate::host_protocol::OUTBOX_DEDUPE)
+        {
+            return None;
+        }
+        Some(format!("outbox-{}-", remote.resume.applied.as_ref()?.epoch))
+    }
+    pub fn prepare_outbox(
+        &mut self,
+        owner: Option<&str>,
+        nonce: u64,
+        queue: Option<crate::mentions::QueuedPrompt>,
+    ) -> Option<UnconfirmedSend> {
+        let mut record = if let Some(prompt) = &queue {
+            let draft = queued_draft(prompt);
+            let (seen, after) = self.send_mark(owner, Some(&draft));
+            UnconfirmedSend {
+                thread: owner.map(str::to_owned),
+                text: draft.rendered(),
+                attachments: draft.images.len(),
+                seen,
+                after,
+                outbox: None,
+            }
+        } else {
+            self.send_record(owner)?
+        };
+        let prefix = self
+            .outbox_prefix(owner)
+            .unwrap_or_else(|| "uncertain-".into());
+        let request = format!("{prefix}{nonce:016x}");
+        let prompt = match queue {
+            Some(p) => p,
+            None => self.drafts.get(&record.thread)?.payload(),
+        };
+        record.outbox = Some(Outbox {
+            rejection: None,
+            request: request.clone(),
+            prompt,
+        });
+        self.remote_mut().prepared = Some(request);
+        Some(record)
+    }
+    pub fn offline_prompt(&self, id: &str) -> Option<crate::mentions::QueuedPrompt> {
+        let mut prompt = self.drafts.get(&Some(id.into()))?.payload();
+        prompt.created_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        Some(prompt)
+    }
+    pub fn can_save_offline(&self, owner: Option<&str>) -> bool {
+        matches!(self.state, Connection::Closed(_))
+            && self.outbox_prefix(owner).is_some()
+            && !self.pending_input(owner)
+            && !self.holds_unconfirmed(owner)
+    }
+
+    /// The durable record was written, but this connection closed before dispatch.
+    pub fn hold_offline(
+        &mut self,
+        owner: Option<&str>,
+        queue: Option<crate::mentions::QueuedPrompt>,
+    ) {
+        let Some(request) = self.remote_mut().prepared.take() else {
+            return;
+        };
+        let key = owner.map(str::to_owned);
+        let (seen, after) = self.send_mark(owner, self.drafts.get(&key));
+        if let (Some(thread), Some(prompt)) = (owner, queue) {
+            self.remote_mut().queue_receipts.insert(
+                request,
+                (
+                    thread.into(),
+                    QueueReceipt::Enqueue {
+                        prompt,
+                        seen,
+                        after,
+                    },
+                ),
+            );
+        } else {
+            let draft = self.drafts.remove(&key);
+            self.remote_mut().pending.insert(
+                request,
+                PendingInput {
+                    owner: key,
+                    draft,
+                    seen,
+                    after,
+                    acknowledged: false,
+                },
+            );
+        }
+        self.changed.mark(Changed::DRAFT);
+    }
+    pub fn cancel_offline(&mut self, owner: Option<&str>) {
+        if !matches!(self.state, Connection::Closed(_)) {
+            return;
+        }
+        let key = owner.map(str::to_owned);
+        let r = self.remote_mut();
+        let drafts: Vec<_> = r
+            .pending
+            .extract_if(|_, p| p.owner == key && !p.acknowledged)
+            .filter_map(|(_, p)| p.draft)
+            .collect();
+        r.queue_receipts.retain(|_, (o, q)| {
+            Some(o.as_str()) != owner || !matches!(q, QueueReceipt::Enqueue { .. })
+        });
+        for d in drafts {
+            d.restore_before(self.drafts.entry(key.clone()).or_default());
+        }
+        self.changed.mark(Changed::DRAFT);
+    }
+    pub fn clear_prepared(&mut self) {
+        self.remote_mut().prepared = None;
+    }
+    fn dispatch_input(&mut self, action: Action) -> io::Result<String> {
+        let r = self.remote_mut();
+        if let (Some(id), Some(write)) = (r.prepared.take(), &r.outbox_writer) {
+            write(id.clone(), action)?;
+            return Ok(id);
+        }
+        (r.writer)(action, None)
+    }
     /// The record to keep on disk before the composer of `owner` is sent, so a
     /// process that dies before the host answers can still show the message.
     pub fn send_record(&self, owner: Option<&str>) -> Option<UnconfirmedSend> {
@@ -696,6 +885,7 @@ impl Store {
         let draft = self.drafts.get(&owner.map(str::to_owned))?;
         let (seen, after) = self.send_mark(owner, Some(draft));
         Some(UnconfirmedSend {
+            outbox: None,
             thread: owner.map(str::to_owned),
             text: draft.rendered(),
             attachments: draft.images.len(),
@@ -704,6 +894,16 @@ impl Store {
         })
     }
 
+    pub(super) fn pending_queue_copy(&self, owner: Option<&str>, draft: &compose::Draft) -> bool {
+        self.remote().is_some_and(|r| {
+            r.queue_receipts.values().any(|(o, q)| {
+                Some(o.as_str()) == owner
+                    && matches!(q, QueueReceipt::Enqueue { prompt, .. }
+                    if prompt.text == draft.text && prompt.attachments == draft.images
+                        && prompt.contexts == draft.contexts)
+            })
+        })
+    }
     /// Whether the composer of `owner` still holds a send that came back with
     /// unknown delivery. Once edited it is an ordinary draft.
     pub(super) fn holds_unconfirmed(&self, owner: Option<&str>) -> bool {
@@ -721,9 +921,38 @@ impl Store {
         let Some(remote) = self.remote() else {
             return vec![];
         };
-        let in_flight = remote.pending.values().filter_map(|input| {
+        let queued = remote
+            .queue_receipts
+            .iter()
+            .filter_map(|(request, (owner, receipt))| {
+                if !request.starts_with("outbox-") && !request.starts_with("uncertain-") {
+                    return None;
+                }
+                let QueueReceipt::Enqueue {
+                    prompt,
+                    seen,
+                    after,
+                } = receipt
+                else {
+                    return None;
+                };
+                Some(UnconfirmedSend {
+                    thread: Some(owner.clone()),
+                    text: crate::mentions::attributed(&prompt.text, &prompt.contexts),
+                    attachments: prompt.attachments.len(),
+                    seen: *seen,
+                    after: after.clone(),
+                    outbox: Some(Outbox {
+                        rejection: None,
+                        request: request.clone(),
+                        prompt: prompt.clone(),
+                    }),
+                })
+            });
+        let in_flight = remote.pending.iter().filter_map(|(request, input)| {
             let draft = input.draft.as_ref().filter(|_| !input.acknowledged)?;
             Some(UnconfirmedSend {
+                outbox: Outbox::record(request, draft.payload()),
                 thread: input.owner.clone(),
                 text: draft.rendered(),
                 attachments: draft.images.len(),
@@ -734,15 +963,24 @@ impl Store {
         let returned = remote
             .unconfirmed
             .iter()
-            .filter(|sent| sent.composer_copy(self).is_some())
+            .filter(|sent| sent.queued.is_some() || sent.composer_copy(self).is_some())
             .map(|sent| UnconfirmedSend {
+                outbox: sent
+                    .queued
+                    .clone()
+                    .or_else(|| sent.composer_copy(self).map(|d| d.payload()))
+                    .and_then(|p| Outbox::record(&sent.request, p))
+                    .map(|mut record| {
+                        record.rejection.clone_from(&sent.rejection);
+                        record
+                    }),
                 thread: sent.owner.clone(),
                 text: sent.text.clone(),
                 attachments: sent.images.len(),
                 seen: sent.seen,
                 after: sent.after.clone(),
             });
-        let mut sends: Vec<_> = in_flight.chain(returned).collect();
+        let mut sends: Vec<_> = in_flight.chain(queued).chain(returned).collect();
         sends.sort_by(|a, b| (&a.thread, a.seen, &a.text).cmp(&(&b.thread, b.seen, &b.text)));
         sends
     }
@@ -753,7 +991,10 @@ impl Store {
         if self.remote().is_none() || kept.is_empty() {
             return;
         }
-        let notice = if kept.iter().any(|send| send.attachments > 0) {
+        let notice = if kept
+            .iter()
+            .any(|send| send.attachments > 0 && send.outbox.is_none())
+        {
             UNCONFIRMED_ATTACHMENT
         } else if kept.iter().all(|send| send.thread.is_none()) {
             UNCONFIRMED_OPENING
@@ -761,23 +1002,54 @@ impl Store {
             UNCONFIRMED_SEND
         };
         for (index, send) in kept.into_iter().enumerate() {
-            compose::Draft::with_input(send.text.clone(), vec![])
-                .restore_before(self.drafts.entry(send.thread.clone()).or_default());
+            let complete = send.outbox.is_some();
+            let Outbox {
+                request,
+                prompt,
+                rejection,
+            } = send.outbox.unwrap_or_else(|| Outbox {
+                rejection: None,
+                request: format!("restored-{index}"),
+                prompt: crate::mentions::QueuedPrompt {
+                    text: send.text.clone(),
+                    ..Default::default()
+                },
+            });
+            if rejection.is_none()
+                && (prompt.id.is_empty() || !self.drafts.contains_key(&send.thread))
+            {
+                let mut draft =
+                    compose::Draft::with_input(prompt.text.clone(), prompt.attachments.clone());
+                draft.contexts = prompt.contexts.clone();
+                draft.restore_before(self.drafts.entry(send.thread.clone()).or_default());
+            }
             // Without its attachments the composer copy is another message. It
             // is an ordinary draft, which no transcript can confirm.
-            if send.attachments == 0 {
+            if complete || send.attachments == 0 {
                 self.remote_mut().unconfirmed.push(Unconfirmed {
-                    request: format!("restored-{index}"),
+                    request,
                     owner: send.thread,
                     text: send.text,
-                    images: vec![],
+                    images: prompt.attachments.clone(),
                     seen: send.seen,
                     after: send.after,
-                    queued_id: None,
+                    rejection,
+                    queued: (!prompt.id.is_empty()).then_some(prompt),
                 });
             }
         }
-        self.returned_unconfirmed(notice);
+        if let Some(error) = self
+            .remote()
+            .unwrap()
+            .unconfirmed
+            .iter()
+            .find_map(|u| u.rejection.clone())
+        {
+            self.notice = Some(error);
+            self.changed.mark(Changed::NOTICE);
+        } else {
+            self.returned_unconfirmed(notice);
+        }
         self.changed.mark(Changed::DRAFT);
     }
 
@@ -1140,6 +1412,16 @@ impl Store {
     }
     pub(crate) fn dispatch_remote(&mut self, action: Action) -> io::Result<Effect> {
         match action {
+            Action::Checkpoint(ref owner, ref turn, _) => {
+                if !self.checkpoints(owner).iter().any(|(id, _)| id == turn) {
+                    return Err(io::Error::other("Checkpoint unavailable on this host"));
+                }
+                let request = self.forward_id(action)?;
+                self.remote_mut().shared_restore_refused = false;
+                self.notice = None;
+                self.changed.mark(Changed::NOTICE);
+                self.remote_mut().await_new = Some(request);
+            }
             Action::DraftEdit(id, text) => self.edit(id.as_deref(), text),
             Action::ForkThread(_) => {
                 let id = self.forward_id(action)?;
@@ -1185,10 +1467,12 @@ impl Store {
                     ));
                 }
                 let copy = prompt.clone();
-                let key = self.forward_id(Action::QueuePrompt(thread.clone(), copy.clone()))?;
+                let key = self.dispatch_input(Action::QueuePrompt(thread.clone(), copy.clone()))?;
                 let owner = Some(thread.clone());
-                self.remote_mut().unconfirmed.retain(|u| u.owner != owner);
-                let (seen, after) = self.send_mark(Some(&thread), self.drafts.get(&owner));
+                self.remote_mut().unconfirmed.retain(|u| {
+                    u.owner != owner || u.queued.as_ref().is_some_and(|p| p.id != copy.id)
+                });
+                let (seen, after) = self.send_mark(Some(&thread), Some(&queued_draft(&copy)));
                 self.remote_mut().queue_receipts.insert(
                     key,
                     (
@@ -1318,7 +1602,15 @@ impl Store {
                 }
                 self.remote_mut().sending.remove("");
             }
-            Server::WorkerReply { result, error, .. } => {
+            Server::WorkerReply {
+                id, result, error, ..
+            } => {
+                if self.remote().unwrap().await_new.as_ref() == Some(&id) {
+                    self.remote_mut().shared_restore_refused = error
+                        .as_ref()
+                        .is_some_and(|e| e.contains(crate::host_protocol::SHARED_CHECKOUT_WARNING));
+                    self.remote_mut().await_new = None;
+                }
                 let handoff = result
                     .as_ref()
                     .filter(|r| r["relation"] == "handoff" && error.is_none())
@@ -1363,6 +1655,9 @@ impl Store {
                 }
                 self.notice = Some(match (result, error) {
                     (_, Some(error)) => error,
+                    (Some(status), None) if status["checkpoint_notice"].is_string() => {
+                        status["checkpoint_notice"].as_str().unwrap().into()
+                    }
                     (Some(status), None) if status["status"] == "preparing" => format!(
                         "Preparing worker {} on {}.",
                         status["job_id"],
@@ -1503,8 +1798,33 @@ impl Store {
                     self.changed.mark(Changed::GIT_DIFF);
                     return Ok(());
                 }
-                if let Some(key) = &id {
-                    self.remote_mut().queue_receipts.remove(key);
+                if let Some(key) = &id
+                    && let Some((
+                        thread,
+                        QueueReceipt::Enqueue {
+                            prompt,
+                            seen,
+                            after,
+                        },
+                    )) = self.remote_mut().queue_receipts.remove(key)
+                    && (key.starts_with("outbox-") || key.starts_with("uncertain-"))
+                    && !self.drafts.get(&Some(thread.clone())).is_some_and(|d| {
+                        d.text == prompt.text
+                            && d.images == prompt.attachments
+                            && d.contexts == prompt.contexts
+                    })
+                {
+                    self.remote_mut().unconfirmed.push(Unconfirmed {
+                        request: key.clone(),
+                        owner: Some(thread),
+                        text: crate::mentions::attributed(&prompt.text, &prompt.contexts),
+                        images: prompt.attachments.clone(),
+                        seen,
+                        after,
+                        queued: Some(prompt),
+                        rejection: Some(message.clone()),
+                    });
+                    self.changed.mark(Changed::DRAFT);
                 }
                 if let Some(id) = &id {
                     self.page_answered(id);
@@ -1540,6 +1860,9 @@ impl Store {
                 // An unrelated host error must not cancel the auto-select of the
                 // session being opened. Only the opening request's own error does.
                 if error_id.is_some() && self.remote().unwrap().await_new == error_id {
+                    self.remote_mut().shared_restore_refused = self
+                        .notice()
+                        .is_some_and(|e| e.contains(crate::host_protocol::SHARED_CHECKOUT_WARNING));
                     self.remote_mut().await_new = None;
                 }
                 self.changed.mark(Changed::NOTICE);
@@ -1606,7 +1929,8 @@ impl Store {
                 images,
                 seen: input.seen,
                 after: input.after,
-                queued_id: None,
+                rejection: None,
+                queued: None,
             });
         }
         let mut unacked_queues: Vec<_> = std::mem::take(&mut old.queue_receipts)
@@ -1628,10 +1952,11 @@ impl Store {
                 request,
                 owner: Some(thread),
                 text,
-                images: prompt.attachments,
+                images: prompt.attachments.clone(),
                 seen,
                 after,
-                queued_id: Some(prompt.id),
+                rejection: None,
+                queued: Some(prompt),
             });
         }
         if drafts.is_empty()
@@ -1665,13 +1990,86 @@ impl Store {
             self.returned_unconfirmed(notice);
         }
     }
-    /// A restored message the host did take shows up in its thread as a new identical
-    /// user message: clear the composer copy so it is not sent twice. Whatever the
-    /// transcript does not show stays, the safe side of an unknown delivery.
+    /// Number awaiting acknowledgement, whether the current draft is uncertain and whether it was a follow-up.
+    pub fn outbox_status(&self, owner: Option<&str>) -> Option<(usize, bool, bool)> {
+        let r = self.remote()?;
+        let returned = r.unconfirmed.iter().find(|u| {
+            u.owner.as_deref() == owner && (u.queued.is_some() || u.composer_copy(self).is_some())
+        });
+        let count = r
+            .pending
+            .values()
+            .filter(|i| !i.acknowledged && i.draft.is_some())
+            .count()
+            + r.queue_receipts
+                .values()
+                .filter(|(_, q)| matches!(q, QueueReceipt::Enqueue { .. }))
+                .count()
+            + r.unconfirmed.len();
+        (count > 0).then_some((
+            count,
+            returned.is_some(),
+            returned.is_some_and(|u| u.queued.is_some()),
+        ))
+    }
+    pub fn queue_rejection(&self, owner: Option<&str>) -> Option<&str> {
+        self.remote()?
+            .unconfirmed
+            .iter()
+            .find(|u| u.owner.as_deref() == owner && u.queued.is_some())?
+            .rejection
+            .as_deref()
+    }
+    pub fn returned_queue(&self, owner: &str) -> Option<Action> {
+        self.remote()?
+            .unconfirmed
+            .iter()
+            .find(|u| u.owner.as_deref() == Some(owner) && u.queued.is_some())
+            .and_then(|u| u.queued.clone())
+            .map(|p| Action::QueuePrompt(owner.into(), p))
+    }
+
+    pub fn dismiss_returned(&mut self, owner: Option<&str>) {
+        self.remote_mut()
+            .unconfirmed
+            .retain(|u| u.owner.as_deref() != owner);
+        self.notice = None;
+        self.changed.mark(Changed::DRAFT | Changed::NOTICE);
+    }
+    fn replay_outbox(&mut self, u: &Unconfirmed) -> bool {
+        let owner = u.owner.as_deref();
+        if !self.outbox_prefix(owner).is_some_and(|prefix| {
+            u.request
+                .strip_prefix(&prefix)
+                .is_some_and(|suffix| suffix.len() == 16)
+        }) || self.remote().unwrap().outbox_writer.is_none()
+        {
+            return false;
+        }
+        let action = if let (Some(id), Some(q)) = (owner, &u.queued) {
+            Action::QueuePrompt(id.into(), q.clone())
+        } else {
+            Action::Submit(u.owner.clone())
+        };
+        self.remote_mut().prepared = Some(u.request.clone());
+        let sent = self.dispatch_remote(action).is_ok();
+        self.clear_prepared();
+        if sent {
+            self.remote_mut().restored_notice = None;
+            self.notice = None;
+        }
+        sent
+    }
     fn reconcile_unconfirmed(&mut self) {
         let waiting = std::mem::take(&mut self.remote_mut().unconfirmed);
         for u in waiting {
-            let Some(draft) = u.composer_copy(self) else {
+            // A rejected send cannot be confirmed by a later, identical message.
+            if u.rejection.is_some() {
+                self.remote_mut().unconfirmed.push(u);
+                continue;
+            }
+            let queued_draft = u.queued.as_ref().map(queued_draft);
+            let Some(draft) = queued_draft.as_ref().or_else(|| u.composer_copy(self)) else {
                 continue;
             };
             // A pasted image cannot be told from another one of the same kind in the
@@ -1693,24 +2091,27 @@ impl Store {
                                     None => t.user_messages(&text, &attachments) > u.seen,
                                 }
                         });
-            let queued =
-                u.queued_id
-                    .as_deref()
-                    .zip(u.owner.as_deref())
-                    .is_some_and(|(qid, owner)| {
-                        self.prompt_queues
-                            .get(owner)
-                            .is_some_and(|q| q.iter().any(|p| p.id == qid))
-                    });
+            let queued = u
+                .queued
+                .as_ref()
+                .map(|q| q.id.as_str())
+                .zip(u.owner.as_deref())
+                .is_some_and(|(qid, owner)| {
+                    self.prompt_queues
+                        .get(owner)
+                        .is_some_and(|q| q.iter().any(|p| p.id == qid))
+                });
             if queued || delivered {
-                self.drafts.remove(&u.owner);
+                if u.composer_copy(self).is_some() {
+                    self.drafts.remove(&u.owner);
+                }
                 self.notice = None;
                 self.remote_mut().restored_notice = None;
                 self.changed.mark(Changed::NOTICE | Changed::DRAFT);
                 if let Some(o) = &u.owner {
                     self.changed.transcript(o);
                 }
-            } else {
+            } else if !self.replay_outbox(&u) {
                 self.remote_mut().unconfirmed.push(u);
             }
         }
@@ -2195,6 +2596,18 @@ impl Store {
         }
         self.apply_restored_drafts(&id, data);
         let r = self.remote_mut();
+        r.checkpoints.remove(&id);
+        if let Some(entries) = s.detail["turn_checkpoints"].as_array() {
+            r.checkpoints.insert(
+                id.clone(),
+                entries
+                    .iter()
+                    .filter_map(|p| {
+                        Some((p["turn"].as_str()?.into(), p["summary"].as_str()?.into()))
+                    })
+                    .collect(),
+            );
+        }
         r.caps.insert(id.clone(), s.capabilities);
         if let Some(result) = result {
             r.results.insert(id.clone(), result);
@@ -2496,6 +2909,63 @@ mod local_command_tests {
         assert!(transcript.take_remeasure().is_empty());
         merge_meta(&mut transcript, serde_json::json!({"reviews": null}));
         assert_eq!(transcript.take_remeasure(), vec![0]);
+    }
+
+    #[test]
+    fn checkpoints_require_a_host_and_open_the_confirmed_worktree_once() {
+        use crate::host_protocol::CheckpointOperation;
+        let (tx, _rx) = std::sync::mpsc::sync_channel(2);
+        let mut direct = Store::open_opencode(profile(), tx);
+        let action = Action::Checkpoint("t".into(), "a".into(), CheckpointOperation::Fork);
+        assert_eq!(
+            direct.dispatch(action.clone()).err().unwrap().to_string(),
+            "Turn checkpoints require the OX session host."
+        );
+        let mut store = Store::remote_client(profile(), |_, _| Ok("fork".into()));
+        store.remote_mut().caps.insert(
+            "t".into(),
+            vec![crate::host_protocol::TURN_CHECKPOINTS.into()],
+        );
+        store
+            .remote_mut()
+            .checkpoints
+            .insert("t".into(), vec![("a".into(), "summary".into())]);
+        store.dispatch(action.clone()).unwrap();
+        let warning = |key: &str| Server::Error {
+            id: Some(key.into()),
+            message: crate::host_protocol::SHARED_CHECKOUT_WARNING.into(),
+        };
+        store.apply_host(warning("earlier")).unwrap();
+        assert!(!store.shared_restore_refused());
+        store.apply_host(warning("fork")).unwrap();
+        assert!(store.shared_restore_refused());
+        store.dispatch(action.clone()).unwrap();
+        assert!(!store.shared_restore_refused());
+        store
+            .apply_host(Server::Error {
+                id: Some("fork".into()),
+                message: "Wait for the source thread to become idle.".into(),
+            })
+            .unwrap();
+        assert!(!store.opening_thread());
+        assert!(store.notice().unwrap().contains("idle"));
+        store.dispatch(action).unwrap();
+        assert!(store.notice().is_none());
+        let scope = crate::host_protocol::Scope {
+            project: "/p/.worktrees/new".into(),
+            route: profile().route,
+        };
+        store
+            .apply_host(Server::WorkerReply {
+                id: "fork".into(),
+                result: Some(
+                    serde_json::json!({"relation":"handoff","scope":scope,"session":"new"}),
+                ),
+                error: None,
+            })
+            .unwrap();
+        assert_eq!(store.take_continued(), Some((scope, "new".into())));
+        assert!(store.take_continued().is_none());
     }
 
     #[test]
@@ -3107,6 +3577,152 @@ mod local_command_tests {
         s.apply_host(Server::Ack { id: "edit".into() }).unwrap();
         assert!(s.draft(owner).is_empty() && s.contexts(owner).len() == 1);
     }
+    fn outbox_replica(
+        epoch: &str,
+        enabled: bool,
+    ) -> (Store, std::sync::mpsc::Receiver<(String, Action)>) {
+        use crate::host_protocol::{Cursor, OUTBOX_DEDUPE, PROMPT_QUEUE_CAPABILITY};
+
+        let mut s = Store::remote_client(profile(), |_, _| panic!("fresh ID"));
+        s.set_outbox_dedupe(enabled);
+        s.remote_mut().resume.applied = Some(Cursor {
+            epoch: epoch.into(),
+            seq: 1,
+        });
+        s.state = Connection::Ready;
+        s.remote_mut().caps.insert(
+            "t".into(),
+            vec![PROMPT_QUEUE_CAPABILITY.into(), OUTBOX_DEDUPE.into()],
+        );
+        s.transcripts.entry("t".into()).or_default().active_turn = Some("running".into());
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.remote_mut().outbox_writer = Some(Box::new(move |id, action| {
+            tx.send((id, action)).unwrap();
+            Ok(())
+        }));
+        (s, rx)
+    }
+    fn follow_up(s: &mut Store) -> crate::mentions::QueuedPrompt {
+        s.edit(Some("t"), "follow up".into());
+        let d = s.drafts.get_mut(&Some("t".into())).unwrap();
+        d.contexts
+            .push(crate::mentions::ComposerContext::MessageQuote {
+                role: "User".into(),
+                excerpt: "quote".into(),
+            });
+        d.images.push(crate::mentions::ImageInput::Document {
+            name: "note.txt".into(),
+            data: "YWJj".into(),
+        });
+        let q = d.payload();
+        crate::mentions::QueuedPrompt {
+            id: "q1".into(),
+            created_at: 123,
+            ..q
+        }
+    }
+
+    #[test]
+    fn rejected_queue_replay_keeps_payload_and_newer_draft() {
+        // The running turn ends between local replay and host processing.
+        let (mut offline, _) = outbox_replica("a", true);
+        offline.state = Connection::Closed("offline".into());
+        let q = follow_up(&mut offline);
+        let before = offline
+            .prepare_outbox(Some("t"), 42, Some(q.clone()))
+            .unwrap();
+        offline.hold_offline(Some("t"), Some(q.clone()));
+        offline.drafts.insert(
+            Some("t".into()),
+            compose::Draft::with_input("new draft".into(), vec![]),
+        );
+        let (mut next, rx) = outbox_replica("a", true);
+        next.recover_replica(&mut offline);
+        next.reconcile_unconfirmed();
+        let (key, Action::QueuePrompt(_, sent)) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(sent, q);
+        assert_eq!(key, before.outbox.as_ref().unwrap().request);
+        next.transcripts.get_mut("t").unwrap().active_turn = None;
+        next.apply_host(Server::Error {
+            id: Some(key),
+            message: "Turn ended".into(),
+        })
+        .unwrap();
+        next.reconcile_unconfirmed();
+        assert_eq!(next.notice(), Some("Turn ended"));
+        assert_eq!(next.draft(Some("t")), "new draft");
+        assert_eq!(next.outbox_status(Some("t")), Some((1, true, true)));
+        assert!(matches!(next.returned_queue("t"), Some(Action::QueuePrompt(_, p)) if p == q));
+        let mut rejected = before;
+        rejected.outbox.as_mut().unwrap().rejection = Some("Turn ended".into());
+        assert_eq!(next.unconfirmed_sends(), [rejected.clone()]);
+        let (mut restarted, rx) = outbox_replica("a", true);
+        restarted.restore_unconfirmed_sends(vec![rejected]);
+        restarted.reconcile_unconfirmed();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(restarted.queue_rejection(Some("t")), Some("Turn ended"));
+        assert!(matches!(restarted.returned_queue("t"), Some(Action::QueuePrompt(_, p)) if p == q));
+        restarted.dismiss_returned(Some("t"));
+        assert!(restarted.unconfirmed_sends().is_empty());
+    }
+
+    #[test]
+    fn mobile_outbox_relaunch_preserves_queue_payload_and_reuses_only_negotiated_ids() {
+        let (mut s, rx) = outbox_replica("a", true);
+        let q = follow_up(&mut s);
+        let before = s.prepare_outbox(Some("t"), 42, Some(q.clone())).unwrap();
+        s.dispatch(Action::QueuePrompt("t".into(), q.clone()))
+            .unwrap();
+        let (id, _) = rx.try_recv().unwrap();
+        assert_eq!(s.unconfirmed_sends(), std::slice::from_ref(&before));
+        assert!(s.unsent_drafts().is_empty());
+        for edit in ["", "different draft"] {
+            let (mut old, _) = outbox_replica("a", true);
+            old.edit(Some("t"), "follow up".into());
+            old.prepare_outbox(Some("t"), 42, Some(q.clone())).unwrap();
+            old.hold_offline(Some("t"), Some(q.clone()));
+            old.edit(Some("t"), edit.into());
+            let (mut next, rx) = outbox_replica("a", true);
+            next.recover_replica(&mut old);
+            assert_eq!(next.unconfirmed_sends(), std::slice::from_ref(&before));
+            assert!(matches!(next.returned_queue("t"),Some(Action::QueuePrompt(_,p)) if p==q));
+            if !edit.is_empty() {
+                assert_eq!(next.unsent_drafts(), [(Some("t".into()), edit.to_owned())]);
+            }
+            next.reconcile_unconfirmed();
+            let (key, Action::QueuePrompt(_, sent)) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(key, id);
+            assert_eq!(sent, q);
+            next.apply_host(Server::Ack { id: key }).unwrap();
+            assert_eq!(next.draft(Some("t")), edit);
+            assert!(next.unconfirmed_sends().is_empty());
+        }
+        for (epoch, enabled) in [("a", false), ("b", true), ("a", true)] {
+            let (mut next, rx) = outbox_replica(epoch, enabled);
+            next.restore_unconfirmed_sends(
+                serde_json::from_slice(&serde_json::to_vec(&[&before]).unwrap()).unwrap(),
+            );
+            next.reconcile_unconfirmed();
+            if enabled && epoch == "a" {
+                let (key, Action::QueuePrompt(_, p)) = rx.try_recv().unwrap() else {
+                    panic!()
+                };
+                assert_eq!(p, q);
+                assert_eq!(key, id);
+                next.apply_host(Server::Ack { id: key }).unwrap();
+                assert!(next.unconfirmed_sends().is_empty());
+            } else {
+                assert!(rx.try_recv().is_err());
+                assert_eq!(next.outbox_status(Some("t")), Some((1, true, true)));
+                assert_eq!(next.unconfirmed_sends(), std::slice::from_ref(&before));
+            }
+        }
+    }
+
     #[test]
     fn a_queue_receipt_cannot_consume_a_newer_private_draft() {
         let mut store = Store::remote_client(profile(), |_, _| Ok("receipt".into()));
@@ -3597,7 +4213,8 @@ mod local_command_tests {
             images: vec![],
             seen: 0,
             after: None,
-            queued_id: None,
+            rejection: None,
+            queued: None,
         });
         let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
         store.restore_replica_drafts(drafts);
@@ -3668,7 +4285,8 @@ mod local_command_tests {
                 turn: "last".into(),
                 item: "last".into(),
             }),
-            queued_id: None,
+            rejection: None,
+            queued: None,
         });
         let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
         store.restore_replica_drafts(drafts);
@@ -4125,6 +4743,7 @@ mod local_command_tests {
     fn a_kept_send_says_when_its_attachments_are_gone() {
         let mut next = Store::remote_client(profile(), |_, _| Ok("b-0".into()));
         next.restore_unconfirmed_sends(vec![UnconfirmedSend {
+            outbox: None,
             thread: Some("t00000".into()),
             text: "look at this".into(),
             attachments: 1,

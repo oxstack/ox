@@ -56,7 +56,7 @@ class PullRequestLanes(unittest.TestCase):
         self.assertTrue(validation_scope(["src/main.rs"], "merge_group", False)["corrections"])
 
     def test_mobile_and_shared_inputs_select_mobile_checks(self):
-        for path in ("app/ox-mobile/src/mobile.rs", "app/Cargo.lock", "app/common/home_scene.rs",
+        for path in ("app/ox-mobile/src/mobile.rs", "app/Cargo.lock", "app/common/home_scene.rs", "app/ox-worktree/src/checkpoint.rs",
                      "src/desktop_state.rs", "src/managed_install.rs", "app/ox-desk-core/src/store/replica/transport.rs",
                      "app/ox-host-web/src/client.rs", ".github/workflows/mobile.yml"):
             with self.subTest(path=path):

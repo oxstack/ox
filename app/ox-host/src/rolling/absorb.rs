@@ -83,14 +83,56 @@ fn conflict(from: &Path, to: &Path) -> io::Result<Option<PathBuf>> {
     Ok(None)
 }
 
+fn merge_checkpoints(state: &Path, other: &Path) -> io::Result<()> {
+    let root = other.join("checkpoints");
+    if !root.try_exists()? {
+        return Ok(());
+    }
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = "turn-checkpoints-v1.json";
+        let from = entry.path().join(name);
+        if !from.try_exists()? {
+            continue;
+        }
+        let dir = state.join("checkpoints").join(entry.file_name());
+        ox_host_service::private_directory(&dir)?;
+        let target = dir.join(name);
+        let read = |path: &Path| -> io::Result<Vec<serde_json::Value>> {
+            Ok(serde_json::from_slice(&fs::read(path)?)?)
+        };
+        let mut points = if target.try_exists()? {
+            read(&target)?
+        } else {
+            Vec::new()
+        };
+        for point in read(&from)? {
+            if !points.iter().any(|p| {
+                p["reference"] == point["reference"]
+                    || (p["turn"].as_str().is_some_and(|t| !t.is_empty())
+                        && p["turn"] == point["turn"])
+            }) {
+                points.push(point);
+            }
+        }
+        points.sort_by_key(|p| std::cmp::Reverse(p["timestamp"].as_u64()));
+        ox_desk_core::state_file::write_json(&target, &points)?;
+    }
+    Ok(())
+}
+
 /// Merge the stopped engine's state in `other` into the primary's `state`.
 /// `WouldBlock` when that engine holds work another host waits on.
 pub(crate) fn merge(state: &Path, other: &Path) -> io::Result<()> {
+    check(state, other)?;
+    merge_checkpoints(state, other)?;
     if !other.join(crate::durable::LEDGER).exists() && !other.join(crate::durable::QUEUES).exists()
     {
         return Ok(());
     }
-    check(state, other)?;
     let theirs = Ledger::open(other)?;
     let mut ours = Ledger::open(state)?;
     let queues = ours.merged_queues(&theirs)?;
@@ -274,6 +316,31 @@ mod tests {
             .collect();
         found.sort();
         found
+    }
+
+    #[test]
+    fn checkpoint_only_takeover_is_repeatable_and_preserves_primary_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let other = state.join(SECONDARY);
+        let path = "checkpoints/digest/turn-checkpoints-v1.json";
+        for (base, items) in [
+            (state, json!([{"turn":"a","reference":"primary"}])),
+            (
+                other.as_path(),
+                json!([{"turn":"a","reference":"other"},{"turn":"b","reference":"second","future":1}]),
+            ),
+        ] {
+            ox_host_service::private_directory(base.join(path).parent().unwrap()).unwrap();
+            fs::write(base.join(path), items.to_string()).unwrap();
+        }
+        merge(state, &other).unwrap();
+        merge(state, &other).unwrap();
+        finish(state).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(state.join(path)).unwrap()).unwrap(),
+            json!([{"turn":"a","reference":"primary"},{"turn":"b","reference":"second","future":1}])
+        );
     }
 
     #[test]

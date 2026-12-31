@@ -44,6 +44,7 @@ pub(crate) fn starts_work(action: &Action) -> bool {
             | Action::SendImages(..)
             | Action::StartWorker(_)
             | Action::StartHandoff(_)
+            | Action::Checkpoint(..)
             | Action::MoveSession(_)
             | Action::InjectHandoff(..)
             | Action::ExecuteCommand(_)
@@ -133,6 +134,11 @@ mod tests {
             ox_desk_core::pr_watch::PrWatchSpec::default()
         )));
         assert!(!starts_work(&Action::StopWatchingPr("t".into(), None)));
+        assert!(starts_work(&Action::Checkpoint(
+            "t".into(),
+            "turn".into(),
+            ox_desk_core::host_protocol::CheckpointOperation::Fork
+        )));
         assert!(!starts_work(&Action::Stop("t".into())));
         assert!(!starts_work(&Action::SelectThread("t".into())));
         assert!(!starts_work(&Action::AnswerAsk(

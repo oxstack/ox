@@ -1592,6 +1592,7 @@ impl Workbench {
             DeskAction::NewDraft | DeskAction::OpenCatalogRow(_) | DeskAction::SelectThread(_)
         );
         if switched_thread {
+            self.review.restore_target = None;
             cx.emit(CatalogChanged);
             self.pending_selection = None;
             self.pending_row_action = None;
@@ -1610,6 +1611,15 @@ impl Workbench {
         }
         if let DeskAction::StartHandoff(start) = &action {
             self.handoff_source = Some(start.source.clone());
+        } else if let DeskAction::Checkpoint(owner, turn, op) = &action {
+            self.handoff_source = Some(owner.clone());
+            self.review.restore_target = matches!(
+                op,
+                ox_desk_core::host_protocol::CheckpointOperation::Restore {
+                    allow_shared: false
+                }
+            )
+            .then(|| (owner.clone(), turn.clone()));
         }
         if let Some(store) = &mut self.store {
             self.launch_error = match store.dispatch(action) {

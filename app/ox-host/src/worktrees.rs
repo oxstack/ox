@@ -4,6 +4,7 @@
 //! projects it on the wire and keeps the host's own bookkeeping in step. A worktree
 //! made for a session that has not started yet is listed until its scope exists, so
 //! the registration is kept in the host's state directory and survives a restart.
+pub(crate) mod checkpoints;
 use ox_desk_core::{
     host_protocol::{GitDiffFile, GitDiffScope, GitDiffView, GitDiffWorkerOption, WorktreeInfo},
     transcript::{
@@ -170,6 +171,10 @@ pub(crate) fn read_git_diff(
     policy: &GitDiffPolicy,
 ) -> GitDiffView {
     match request {
+        GitDiffScope::Checkpoint { .. } => GitDiffView {
+            error: Some("Select a session to inspect a checkpoint.".into()),
+            ..Default::default()
+        },
         GitDiffScope::Uncommitted => read_uncommitted_diff(checkout, policy),
         GitDiffScope::Branch { base } => read_branch_diff(checkout, base.as_deref(), policy),
         GitDiffScope::WorkerResult { job_id } => {
