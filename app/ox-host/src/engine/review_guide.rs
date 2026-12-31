@@ -30,7 +30,7 @@ fn path(dir: &Path, key: &Key) -> PathBuf {
 type Records = BTreeMap<String, Value>;
 const MAX_RECORD_BYTES: u64 = 128 * 1024 * 1024;
 
-fn read_records(path: &Path) -> io::Result<Records> {
+pub(crate) fn read_records(path: &Path) -> io::Result<Records> {
     use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt};
     let file = match OpenOptions::new()
         .read(true)
@@ -53,6 +53,9 @@ fn read_records(path: &Path) -> io::Result<Records> {
     let mut records: Records = serde_json::from_slice(&bytes)?;
     for record in records.values_mut() {
         if !record.is_object() {
+            if path.ends_with(super::fleet::FILE) {
+                continue;
+            }
             return Err(io::Error::other("Invalid review record"));
         }
         for kind in ["Chat", "Guide"] {
@@ -65,11 +68,8 @@ fn read_records(path: &Path) -> io::Result<Records> {
     Ok(records)
 }
 
-fn update(path: &Path, edit: impl FnOnce(&mut Records)) -> io::Result<()> {
-    use std::{
-        fs::{File, OpenOptions},
-        os::unix::fs::OpenOptionsExt,
-    };
+pub(crate) fn update(path: &Path, edit: impl FnOnce(&mut Records)) -> io::Result<()> {
+    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
     let dir = path.parent().unwrap();
     ox_host_service::private_directory(dir)?;
     let lock = OpenOptions::new()
@@ -83,22 +83,44 @@ fn update(path: &Path, edit: impl FnOnce(&mut Records)) -> io::Result<()> {
     lock.lock()?;
     let mut records = read_records(path)?;
     edit(&mut records);
-    let cap = limit(
-        if path.ends_with(CHATS) {
-            "OX_SIDE_CHAT_SESSIONS"
-        } else {
-            "OX_REVIEW_GUIDE_SESSIONS"
-        },
-        64,
-    );
+    let cap = match path.file_name().and_then(|s| s.to_str()) {
+        Some(CHATS) => limit("OX_SIDE_CHAT_SESSIONS", 64),
+        Some(super::fleet::FILE) => limit("OX_FLEET_RUNS_MAX", 64),
+        Some(super::evidence::FILE) => limit("OX_EVIDENCE_BOARDS_MAX", 128),
+        Some(crate::durable::STEPS) => usize::MAX,
+        _ => limit("OX_REVIEW_GUIDE_SESSIONS", 64),
+    };
+    let mut expired = vec![];
     if records.len() > cap {
+        // Leave future Fleet records opaque and outside this release's quota.
+        let mut known = records.len();
+        let fleet = path.ends_with(super::fleet::FILE);
         let mut order: Vec<_> = records
             .iter()
+            .filter(|(k, v)| {
+                if fleet {
+                    match serde_json::from_value::<ox_desk_core::fleet::FleetRun>(v["run"].clone())
+                    {
+                        Ok(run) if run.id.as_str() == k.as_str() => return !run.status.active(),
+                        _ => {
+                            known -= 1;
+                            return false;
+                        }
+                    }
+                }
+                v["active"] != true
+            })
             .map(|(k, v)| (v["updated"].as_u64(), k.clone()))
             .collect();
         order.sort_unstable();
-        for (_, key) in order.into_iter().take(records.len() - cap) {
-            records.remove(&key);
+        for (_, key) in order.into_iter().take(known.saturating_sub(cap)) {
+            if let Some(row) = records.remove(&key)
+                && fleet
+                && let Ok(run) =
+                    serde_json::from_value::<ox_desk_core::fleet::FleetRun>(row["run"].clone())
+            {
+                expired.push(run);
+            }
         }
     }
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
@@ -108,11 +130,19 @@ fn update(path: &Path, edit: impl FnOnce(&mut Records)) -> io::Result<()> {
     }
     file.as_file().sync_all()?;
     file.persist(path)?;
-    File::open(dir)?.sync_all()
+    crate::durable::sync_dir(dir)?;
+    drop(lock);
+    for run in expired {
+        super::fleet::retire_refs(&run, &Default::default());
+    }
+    Ok(())
 }
 
 pub(crate) fn absorb(dir: &Path, other: &Path) -> io::Result<()> {
-    for name in [GUIDES, CHATS] {
+    absorb_files(dir, other, &[GUIDES, CHATS])
+}
+pub(crate) fn absorb_files(dir: &Path, other: &Path, names: &[&str]) -> io::Result<()> {
+    for name in names {
         let records = read_records(&other.join(name))?;
         if records.is_empty() {
             continue;
@@ -123,12 +153,16 @@ pub(crate) fn absorb(dir: &Path, other: &Path) -> io::Result<()> {
                 if incoming["updated"].as_u64() > current["updated"].as_u64() {
                     std::mem::swap(current, &mut incoming);
                 }
-                for (k, v) in incoming.as_object().unwrap() {
-                    current
-                        .as_object_mut()
-                        .unwrap()
-                        .entry(k)
-                        .or_insert_with(|| v.clone());
+                if *name == super::evidence::FILE {
+                    super::evidence::absorb(current, &incoming);
+                }
+                let (Some(incoming), Some(current)) =
+                    (incoming.as_object(), current.as_object_mut())
+                else {
+                    continue;
+                };
+                for (k, v) in incoming {
+                    current.entry(k).or_insert_with(|| v.clone());
                 }
             }
         })?;
@@ -195,6 +229,49 @@ impl Engine {
         action: Action,
     ) -> io::Result<()> {
         let owner = action_thread(&action).unwrap().to_owned();
+        if matches!(action, Action::Fleet(..) | Action::Evidence(_)) {
+            let result = if matches!(&action,Action::Fleet(_,op) if !matches!(**op,ox_desk_core::fleet::FleetAction::List | ox_desk_core::fleet::FleetAction::Evidence{..}))
+            {
+                let receipt = format!("fleet:{id}");
+                match self
+                    .action_journal
+                    .claim(&scope, &receipt, digest(&action, &None)?)?
+                {
+                    crate::action_journal::Admission::Accepted(_) => self.board_action(
+                        client,
+                        &scope,
+                        &owner,
+                        Action::Fleet(
+                            owner.clone(),
+                            Box::new(ox_desk_core::fleet::FleetAction::List),
+                        ),
+                    )?,
+                    crate::action_journal::Admission::New => {
+                        let outcome = self.board_action(client, &scope, &owner, action);
+                        let reply = match &outcome {
+                            Ok(_) => Server::Ack { id: receipt },
+                            Err(e) => Server::Error {
+                                id: Some(receipt),
+                                message: e.to_string(),
+                            },
+                        };
+                        self.action_journal.observe(&scope, &reply)?;
+                        outcome?
+                    }
+                }
+            } else {
+                self.board_action(client, &scope, &owner, action)?
+            };
+            return self.reply(
+                client,
+                Server::ReviewResult {
+                    id,
+                    scope,
+                    thread: owner,
+                    result: Box::new(result),
+                },
+            );
+        }
         let chat = action.review_capability() == Some(wire::SIDE_CHAT_CAPABILITY);
         let key = (scope.clone(), owner.clone(), chat);
         if !crate::handover::starts_work(&action) {
@@ -363,6 +440,7 @@ impl Engine {
             let ask =
                 |input: &str| side_chat::infer(&config, &route, model.as_deref(), input, &cancel);
             match &mut result {
+                ReviewResult::Fleet(..) | ReviewResult::Evidence(_) => unreachable!(),
                 ReviewResult::Chat(s) => match ask(&prompt) {
                     Ok(answer) => {
                         s.messages.push(SideChatMessage {
@@ -463,6 +541,7 @@ impl Engine {
         };
         if active.cancel.load(Ordering::Relaxed) {
             match &mut done.result {
+                ReviewResult::Fleet(..) | ReviewResult::Evidence(_) => unreachable!(),
                 ReviewResult::Chat(s) => {
                     s.status = SideChatStatus::Cancelled;
                     s.error = None
@@ -545,9 +624,15 @@ mod tests {
     #[test]
     fn rolling_merge_keeps_newer_primary_ties_and_unknown_fields() {
         let tmp = tempfile::tempdir().unwrap();
-        let primary = tmp.path().join("primary");
-        let secondary = tmp.path().join("second");
-        for name in [GUIDES, CHATS] {
+        let root = tmp.path().canonicalize().unwrap();
+        let primary = root.join("primary");
+        let secondary = root.join("second");
+        let extra = [
+            crate::engine::fleet::FILE,
+            crate::engine::evidence::FILE,
+            crate::durable::STEPS,
+        ];
+        for name in [GUIDES, CHATS].into_iter().chain(extra) {
             for (dir, time, field) in [(&primary, 3, "new"), (&secondary, 2, "old")] {
                 update(&dir.join(name), |records| {
                     records.insert(
@@ -560,6 +645,7 @@ mod tests {
                 .unwrap();
             }
             absorb(&primary, &secondary).unwrap();
+            absorb_files(&primary, &secondary, &extra).unwrap();
             let rows = read_records(&primary.join(name)).unwrap();
             assert_eq!(
                 rows["one"],

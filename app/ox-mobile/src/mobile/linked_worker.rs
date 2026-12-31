@@ -133,6 +133,18 @@ impl Mobile {
         .into_any_element()
     }
 
+    pub(super) fn take_over_linked(
+        &mut self,
+        worker: &LinkedWorkerSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((target, source)) = Target::read(worker).zip(self.linked_worker_source())
+            && source.parent.host != target.host
+        {
+            self.open_linked_worker(&source, target, window, cx)
+        }
+    }
     fn linked_worker_source(&self) -> Option<Source> {
         let session = self.session.as_ref()?;
         let scope = self.scope.as_ref()?;

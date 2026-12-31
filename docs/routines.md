@@ -85,6 +85,16 @@ Inspect the run and resolve any outstanding tool action before running
 `recover_ox_routine_run`. The recovery request confirms that the checkpoint is
 safe to continue from.
 
+For routines with `[[steps]]`, the host resumes tracking a recorded local or
+linked worker job after restart. If dispatch is uncertain, inspect the worker
+before starting another run. The Recover command handles single-stage runs
+only. A single backup checkpoint cannot reconstruct completed dependencies or
+their side effects. Starting a new run executes the graph from the beginning.
+
+Step names are limited to 128 bytes and instructions to 64 KiB. The default
+limit is 32 steps. Set `OX_ROUTINE_MAX_STEPS` on the host to adjust the limit
+or use 0 for unlimited steps.
+
 Preview a schedule with `ox routine preview` and the schedule object on stdin.
 Weekly schedules number Monday as 1 and Sunday as 7. Calendar times are local
 to the selected IANA timezone. A repeated time fires once and a skipped local

@@ -9293,6 +9293,8 @@ impl Mobile {
                 .filter(|ask| ask.secret_prompt().is_some())
                 .is_some_and(|ask| !self.is_dismissed_secret_ask(ask));
         let layers = back::Layers {
+            fleet: self.board_is(ox_desk_core::fleet::Panel::Fleet),
+            evidence: self.board_is(ox_desk_core::fleet::Panel::Evidence),
             review_sheet: self.showing_review_sheet(),
             cabinet: self.cabinet.is_some(),
             secret_request,
@@ -9349,7 +9351,7 @@ impl Mobile {
         };
         match step {
             Step::Held => return false,
-            Step::ReviewSheet => self.close_review_sheet(cx),
+            Step::Fleet | Step::Evidence | Step::ReviewSheet => self.close_review_sheet(cx),
             // The same as the cabinet's Close: an unfinished run is kept.
             Step::Cabinet => self.leave_pocket_cabinet(cx),
             Step::SecretRequest => self.close_secret_request_sheet(window, cx),
@@ -14817,6 +14819,7 @@ impl Mobile {
                         })
                         .when_some(live_activity, |drawer, control| drawer.child(control))
                 })
+                .child(self.board_actions(cx))
                 .when(workers_section, |drawer| {
                     drawer
                         .child(arcade::section_rule(palette, "WORKERS & TERMINAL", cx))

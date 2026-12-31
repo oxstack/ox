@@ -3632,6 +3632,36 @@ mod local_command_tests {
     }
 
     #[test]
+    fn custom_acp_profiles_are_excluded_from_review_choices_and_fleet_starts() {
+        use crate::fleet::{BoardState, FleetAction, FleetKind};
+
+        let (store, _) = counting_replica();
+        let custom = Route::acp_profile("custom");
+        let stock = crate::runtime::Runtime::Antigravity.route(None);
+        let routes = vec![Route::CODEX_SUBSCRIPTION, stock.clone(), custom.clone()];
+        let choices = store.review_choices("lead", routes.clone());
+        assert_eq!(
+            choices,
+            vec![(Route::CODEX_SUBSCRIPTION, None), (stock, None)]
+        );
+
+        let mut board = BoardState::default();
+        board.hosts.push(("parent".into(), "Local".into()));
+        let mut targets: Vec<_> = board.choices(choices).into_iter().map(|(_, t)| t).collect();
+        let valid = |targets| {
+            FleetAction::Start {
+                kind: FleetKind::FanOut,
+                prompt: "Compare".into(),
+                targets,
+            }
+            .valid(|route| routes.contains(route))
+        };
+        assert!(valid(targets.clone()));
+        targets[1].route = custom;
+        assert!(!valid(targets));
+    }
+
+    #[test]
     fn a_document_stays_in_the_draft_when_the_host_only_accepts_images() {
         let (mut store, _) = counting_replica();
         store

@@ -1586,6 +1586,7 @@ mod tests {
                 agent: "agent:fixture".into(),
                 level: Level::Read,
                 routine_gates: false,
+                multi_stage_routines: false,
                 unverified_level: false,
             },
         };

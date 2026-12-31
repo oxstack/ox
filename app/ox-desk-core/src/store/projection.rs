@@ -578,6 +578,8 @@ impl Store {
         let mut caps = vec![
             "open".to_owned(),
             crate::host_protocol::PROMPT_QUEUE_CAPABILITY.into(),
+            crate::host_protocol::FLEET_CAPABILITY.into(),
+            crate::host_protocol::EVIDENCE_BOARD_CAPABILITY.into(),
             crate::host_protocol::SIDE_CHAT_CAPABILITY.into(),
             crate::host_protocol::REVIEW_GUIDE_CAPABILITY.into(),
             crate::host_protocol::OUTBOX_DEDUPE.into(),

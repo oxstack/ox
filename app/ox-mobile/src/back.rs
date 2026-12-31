@@ -6,6 +6,8 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Layers {
     pub(crate) cabinet: bool,
+    pub(crate) fleet: bool,
+    pub(crate) evidence: bool,
     pub(crate) review_sheet: bool,
     pub(crate) session_actions: bool,
     pub(crate) access_picker: bool,
@@ -32,6 +34,8 @@ pub(crate) enum Step {
     /// and changes nothing.
     Held,
     Cabinet,
+    Fleet,
+    Evidence,
     ReviewSheet,
     SessionActions,
     AccessPicker,
@@ -55,6 +59,8 @@ pub(crate) enum Step {
 pub(crate) fn next(layers: Layers, leaves_screen: bool, held: bool) -> Option<Step> {
     let step = [
         (layers.cabinet, Step::Cabinet),
+        (layers.fleet, Step::Fleet),
+        (layers.evidence, Step::Evidence),
         (layers.review_sheet, Step::ReviewSheet),
         (layers.session_actions, Step::SessionActions),
         (layers.access_picker, Step::AccessPicker),
@@ -180,20 +186,35 @@ mod tests {
     fn a_secret_request_sheet_closes_after_topmost_overlays_and_before_leaving_the_conversation() {
         let mut layers = Layers {
             cabinet: true,
+            fleet: true,
+            evidence: true,
             review_sheet: true,
             secret_request: true,
             session_actions: true,
+            access_picker: true,
             file_preview: true,
+            conversation_tools: true,
+            composer: true,
             ..Layers::default()
         };
         assert_eq!(next(layers, true, false), Some(Step::Cabinet));
         layers.cabinet = false;
+        assert_eq!(next(layers, true, false), Some(Step::Fleet));
+        layers.fleet = false;
+        assert_eq!(next(layers, true, false), Some(Step::Evidence));
+        layers.evidence = false;
         assert_eq!(next(layers, true, false), Some(Step::ReviewSheet));
         layers.review_sheet = false;
         assert_eq!(next(layers, true, false), Some(Step::SessionActions));
         layers.session_actions = false;
+        assert_eq!(next(layers, true, false), Some(Step::AccessPicker));
+        layers.access_picker = false;
         assert_eq!(next(layers, true, false), Some(Step::FilePreview));
         layers.file_preview = false;
+        assert_eq!(next(layers, true, false), Some(Step::ConversationTools));
+        layers.conversation_tools = false;
+        assert_eq!(next(layers, true, false), Some(Step::Composer));
+        layers.composer = false;
         assert_eq!(next(layers, true, false), Some(Step::SecretRequest));
         layers.secret_request = false;
         assert_eq!(next(layers, true, false), Some(Step::Screen));

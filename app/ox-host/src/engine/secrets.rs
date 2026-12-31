@@ -627,7 +627,7 @@ impl Engine {
                 }
             }
             Caller::Operator { scope, parent, .. } => (scope.clone(), parent.clone()),
-            Caller::External(_) | Caller::Linked { .. } => {
+            Caller::External(_) | Caller::Linked { .. } | Caller::Routine { .. } => {
                 return self.answer(
                     reply,
                     Err("Secret requests require a hosted OX session so you can enter the secret in OX Desktop or OX Mobile.".into()),

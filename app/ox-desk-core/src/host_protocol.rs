@@ -94,6 +94,9 @@ pub fn declare_capabilities(
     if accepts_client_capabilities(version, caps) {
         let mut declared = BTreeSet::from(["merge_patch".into()]);
         for cap in [
+            MULTI_STAGE_ROUTINES_CAPABILITY,
+            FLEET_CAPABILITY,
+            EVIDENCE_BOARD_CAPABILITY,
             crate::routines::ROUTINE_GATES_CAPABILITY,
             PR_WATCH_CAPABILITY,
             PROJECT_ACTIONS_CAPABILITY,
@@ -714,6 +717,9 @@ pub const WORKSPACE_FILE_LITERALS: &str = "workspace_file_literals";
 /// Hosts that accept the optional PNG flag on workspace file reads.
 pub const WORKSPACE_FILE_PNG: &str = "workspace_file_png";
 
+pub const FLEET_CAPABILITY: &str = "fleet";
+pub const EVIDENCE_BOARD_CAPABILITY: &str = "evidence_board";
+pub const MULTI_STAGE_ROUTINES_CAPABILITY: &str = "multi_stage_routines";
 pub const REVIEW_GUIDE_CAPABILITY: &str = "review_guide";
 pub const SIDE_CHAT_CAPABILITY: &str = "side_chat";
 /// Hosts that accept `Action::ReadGitDiff` and reply with `Server::GitDiff`.

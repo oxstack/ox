@@ -63,7 +63,7 @@ impl AgentScope {
 
     fn check_routes(&self, definition: &RoutineDefinition) -> Result<(), String> {
         let ceiling = self.may_write()?;
-        for target in std::iter::once(&definition.primary).chain(&definition.backup) {
+        for target in definition.execution_routes() {
             if !ceiling.allows(target.route.runtime, target.access) {
                 return Err("The routine agent would have more access than this session.".into());
             }
@@ -83,6 +83,7 @@ impl AgentScope {
                     && current.project == definition.project
                     && current.checkout == definition.checkout
                     && current.instructions == definition.instructions
+                    && current.steps == definition.steps
                     && current.primary == definition.primary
                     && current.backup == definition.backup
             })
@@ -148,11 +149,23 @@ impl Engine {
             folder,
         };
         let result = self
-            .scoped_routine(request, &scope, &identity, routine_gates)
+            .scoped_routine(
+                request,
+                &scope,
+                &identity,
+                routine_gates,
+                self.client_supports_steps(client),
+            )
             .and_then(serialize);
         self.answer(Replier::Client(client, key), result)
     }
 
+    pub(super) fn client_supports_steps(&self, id: u64) -> bool {
+        self.clients
+            .get(&id)
+            .and_then(|c| c.peer.capabilities.as_ref())
+            .is_some_and(|caps| caps.contains(wire::MULTI_STAGE_ROUTINES_CAPABILITY))
+    }
     pub(super) fn routine_client(
         &mut self,
         client: u64,
@@ -174,6 +187,7 @@ impl Engine {
                     definition,
                     current,
                     client_supports_gates,
+                    self.client_supports_steps(client),
                 );
             }
             let caller = format!("local-client-{client}");
@@ -186,6 +200,7 @@ impl Engine {
             request,
             None,
             client_supports_gates,
+            self.client_supports_steps(client),
         );
         let tx = self.tx.clone();
         thread::spawn(move || {
@@ -212,6 +227,10 @@ impl Engine {
         request: RoutineRequest,
         reply: Replier,
     ) -> io::Result<()> {
+        let client_supports_steps = match &reply {
+            Replier::Client(id, _) => self.client_supports_steps(*id),
+            Replier::Channel(_) => true,
+        };
         let client_supports_gates = match (&reply, caller) {
             (Replier::Client(client_id, _), Caller::External(ext)) => {
                 ext.verified_level.is_some()
@@ -242,15 +261,27 @@ impl Engine {
             // One engine keeps the schedule, so a routine never runs twice.
             let tx = self.tx.clone();
             thread::spawn(move || {
-                let result =
-                    forward_routine(&owner, request, scope, identity, client_supports_gates);
+                let result = forward_routine(
+                    &owner,
+                    request,
+                    scope,
+                    identity,
+                    client_supports_gates,
+                    client_supports_steps,
+                );
                 let _ = tx.send(Message::RoutineAgentReply(reply, result));
             });
             return Ok(());
         }
         if self.owns_routines(host.as_deref()) {
             let result = self
-                .scoped_routine(request, &scope, &identity, client_supports_gates)
+                .scoped_routine(
+                    request,
+                    &scope,
+                    &identity,
+                    client_supports_gates,
+                    client_supports_steps,
+                )
                 .and_then(serialize);
             return self.answer(reply, result);
         }
@@ -259,6 +290,7 @@ impl Engine {
             request,
             Some((scope, identity)),
             client_supports_gates,
+            client_supports_steps,
         );
         let tx = self.tx.clone();
         thread::spawn(move || {
@@ -353,6 +385,7 @@ impl Engine {
         scope: &AgentScope,
         identity: &str,
         client_supports_gates: bool,
+        client_supports_steps: bool,
     ) -> Result<RoutineResponse, String> {
         let routines = &self.ledger.data.routines;
         let existing = |id: &str| {
@@ -382,12 +415,13 @@ impl Engine {
                     definition,
                     current,
                     client_supports_gates,
+                    client_supports_steps,
                 );
                 scope.bind_definition(definition, current)?;
             }
             RoutineRequest::Run { routine } => {
                 let def = existing(routine)?;
-                if crate::routines::normalize_gate(def.gate_command.as_deref()).is_some() {
+                if def.has_gate() {
                     scope.may_write_gate()?;
                 }
                 scope.check_routes(def)?;
@@ -407,7 +441,7 @@ impl Engine {
                     .filter(|execution| scope.may_see(&execution.definition))
                     .ok_or("Unknown run in this project.")?;
                 let def = existing(&execution.run.routine)?;
-                if crate::routines::normalize_gate(def.gate_command.as_deref()).is_some() {
+                if def.has_gate() {
                     scope.may_write_gate()?;
                 }
                 scope.check_routes(def)?;
@@ -462,6 +496,7 @@ impl Engine {
         request: RoutineRequest,
         agent: Option<(AgentScope, String)>,
         caller_supports_gates: bool,
+        caller_supports_steps: bool,
     ) -> Result<(SavedHost, JobRequest), String> {
         let hosts = paired_hosts::worker_links(&self.host_dir.join("worker-links.json"))
             .map_err(|e| e.to_string())?;
@@ -483,8 +518,7 @@ impl Engine {
             if request.uses_gates_or_worktree()
                 && let RoutineRequest::Save { definition } = &request
                 && definition.id.is_empty()
-                && (crate::routines::normalize_gate(definition.gate_command.as_deref()).is_some()
-                    || definition.gate_timeout_seconds.is_some())
+                && (definition.has_gate() || definition.gate_timeout_seconds.is_some())
             {
                 scope.may_write_gate()?;
             }
@@ -515,6 +549,7 @@ impl Engine {
                 agent,
                 request,
                 routine_gates: caller_supports_gates,
+                multi_stage_routines: caller_supports_steps,
                 unverified_level,
             },
         };
@@ -528,6 +563,7 @@ impl Engine {
             agent,
             request,
             routine_gates,
+            multi_stage_routines,
             unverified_level,
         } = &job.request.operation
         else {
@@ -544,7 +580,12 @@ impl Engine {
                 let current = (!definition.id.is_empty())
                     .then(|| self.ledger.data.routines.definitions.get(&definition.id))
                     .flatten();
-                crate::routines::preserve_legacy_omissions(definition, current, *routine_gates);
+                crate::routines::preserve_legacy_omissions(
+                    definition,
+                    current,
+                    *routine_gates,
+                    *multi_stage_routines,
+                );
             }
             let identity = linked_routine_identity(&job.request.source, &job.device, agent, false);
             let is_operator =
@@ -603,7 +644,13 @@ impl Engine {
             project: Some(project),
             folder,
         };
-        let mut response = self.scoped_routine(request, &scope, &identity, *routine_gates)?;
+        let mut response = self.scoped_routine(
+            request,
+            &scope,
+            &identity,
+            *routine_gates,
+            *multi_stage_routines,
+        )?;
         if !*routine_gates {
             response.project_for_legacy_gates();
         }
@@ -648,9 +695,7 @@ impl Engine {
                 let def = routines
                     .get(run)
                     .and_then(|execution| routines.definitions.get(&execution.run.routine));
-                if def.is_some_and(|d| {
-                    crate::routines::normalize_gate(d.gate_command.as_deref()).is_some()
-                }) {
+                if def.is_some_and(|d| d.has_gate()) {
                     if !may_run_commands {
                         return Err(
                             "Running or recovering a routine with a gate_command over a host link requires command access (may_run_commands) on this host."
@@ -673,9 +718,7 @@ impl Engine {
             }
             RoutineRequest::Run { routine } => {
                 let def = self.ledger.data.routines.definitions.get(routine);
-                if def.is_some_and(|d| {
-                    crate::routines::normalize_gate(d.gate_command.as_deref()).is_some()
-                }) {
+                if def.is_some_and(|d| d.has_gate()) {
                     if !may_run_commands {
                         return Err(
                             "Running or recovering a routine with a gate_command over a host link requires command access (may_run_commands) on this host."
@@ -694,7 +737,7 @@ impl Engine {
             );
         }
         if let Some(definition) = definition {
-            for target in std::iter::once(&definition.primary).chain(&definition.backup) {
+            for target in definition.execution_routes() {
                 if !level.allows(target.route.runtime, target.access) {
                     return Err(
                         "The routine's agent exceeds the worker link's permission ceiling.".into(),
@@ -721,6 +764,7 @@ fn forward_routine(
     scope: AgentScope,
     identity: String,
     caller_supports_gates: bool,
+    caller_supports_steps: bool,
 ) -> Result<Value, String> {
     use std::io::{BufRead, Write};
     let exchange = || -> io::Result<Result<Value, String>> {
@@ -734,10 +778,32 @@ fn forward_routine(
         hello_bytes.push(b'\n');
         stream.write_all(&hello_bytes)?;
         let mut lines = io::BufReader::new(stream.try_clone()?).split(b'\n');
+        let mut supports_steps = false;
         let mut owner_supports_gates = false;
         if let Some(first) = lines.next().transpose()? {
             match serde_json::from_slice::<Server>(&first) {
-                Ok(Server::Hello { capabilities, .. }) => {
+                Ok(Server::Hello {
+                    capabilities,
+                    version,
+                    ..
+                }) => {
+                    supports_steps = capabilities
+                        .iter()
+                        .any(|c| c == wire::MULTI_STAGE_ROUTINES_CAPABILITY);
+                    if caller_supports_steps
+                        && supports_steps
+                        && wire::accepts_client_capabilities(version, &capabilities)
+                    {
+                        serde_json::to_writer(
+                            &mut stream,
+                            &Client::Capabilities {
+                                capabilities: std::collections::BTreeSet::from([
+                                    wire::MULTI_STAGE_ROUTINES_CAPABILITY.to_owned(),
+                                ]),
+                            },
+                        )?;
+                        stream.write_all(b"\n")?;
+                    }
                     owner_supports_gates = capabilities
                         .iter()
                         .any(|c| c == ox_desk_core::routines::ROUTINE_GATES_CAPABILITY);
@@ -745,6 +811,9 @@ fn forward_routine(
                 Ok(Server::Error { message, .. }) => return Ok(Err(message)),
                 _ => (),
             }
+        }
+        if !supports_steps && request.uses_steps() {
+            return Ok(Err("Update the routine owner to run steps.".into()));
         }
         if !owner_supports_gates && request.uses_gates_or_worktree() {
             return Ok(Err(
@@ -796,10 +865,17 @@ fn send((host, mut request): (SavedHost, JobRequest)) -> Result<RoutineResponse,
     if let Operation::Routine {
         request: inner,
         routine_gates,
+        multi_stage_routines,
         unverified_level,
         ..
     } = &mut request.operation
     {
+        let supports_steps = (inner.uses_steps() || *multi_stage_routines)
+            && ox_host_web::inventory::peer_supports_steps(&host, &request.source).unwrap_or(false);
+        *multi_stage_routines &= supports_steps;
+        if inner.uses_steps() && !supports_steps {
+            return Err("Update the linked owner to save routine steps.".into());
+        }
         let peer_supports_gates =
             ox_host_web::inventory::peer_supports_routine_gates(&host, &request.source)
                 .unwrap_or(false);
@@ -1101,6 +1177,7 @@ mod tests {
             },
             scope,
             "terminal-agent:test".into(),
+            true,
             true,
         )
         .unwrap();
