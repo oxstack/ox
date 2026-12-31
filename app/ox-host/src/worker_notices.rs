@@ -53,6 +53,15 @@ pub(crate) struct Notice {
     /// secondary engine so retries and takeover deduplicate identically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_id: Option<String>,
+    /// Last transcript item key present right before `submitted` became `true`
+    /// so restart reconciliation only accepts copies added after this point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitted_after: Option<ox_desk_core::transcript::ItemKey>,
+    /// Number of matching user messages already in the transcript before
+    /// `submitted` became `true`, preventing an older identical continuation
+    /// (such as a previous quota auto-resume) from satisfying a newer notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_matches: Option<usize>,
 }
 
 impl Notice {
@@ -161,7 +170,11 @@ impl Notices {
                     && n.session == notice.session
                     && n.status == notice.status
                     && n.peer == notice.peer
-                    && (!n.peer || n.text == notice.text)
+                    && (!n.peer
+                        || match (&n.event_id, &notice.event_id) {
+                            (Some(a), Some(b)) => a == b,
+                            _ => n.text == notice.text,
+                        })
             }) {
                 continue;
             }
@@ -294,6 +307,8 @@ impl Notices {
             announced: false,
             published_to_routines: false,
             event_id: None,
+            submitted_after: None,
+            baseline_matches: None,
         });
     }
 }
@@ -327,6 +342,8 @@ mod tests {
             announced: true,
             published_to_routines: false,
             event_id: None,
+            submitted_after: None,
+            baseline_matches: None,
         }
     }
 

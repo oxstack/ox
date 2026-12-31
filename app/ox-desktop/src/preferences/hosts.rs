@@ -31,6 +31,7 @@ impl EventEmitter<OpenSetting> for Hosts {}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Row {
     Previews,
+    WorktreeHooks,
     StartingMode,
     Push,
 }
@@ -57,6 +58,7 @@ pub(crate) struct Hosts {
     selected: Option<SavedHost>,
     policy: Option<HostPolicy>,
     file_preview: Option<ox_desk_core::settings_protocol::workspace_preview::Status>,
+    worktree_hooks: Option<ox_desk_core::settings_protocol::worktree_hooks::Status>,
     push: Option<PushService>,
     pairing: bool,
     pair_policy: Option<HostPolicy>,
@@ -114,6 +116,7 @@ impl Hosts {
             selected: None,
             policy: None,
             file_preview: None,
+            worktree_hooks: None,
             push: None,
             pair_policy: None,
             choosing_pair_policy: false,
@@ -189,6 +192,7 @@ impl Hosts {
         self.open = None;
         self.policy = None;
         self.file_preview = None;
+        self.worktree_hooks = None;
         self.push = None;
         self.profile_fields = None;
         self.host_service = None;
@@ -210,6 +214,23 @@ impl Hosts {
             move |s, status, _| {
                 if s.selection_gen == generation {
                     s.file_preview = Some(status);
+                }
+            },
+        );
+    }
+
+    fn change_worktree_hooks(&mut self, enabled: Option<bool>, cx: &mut Context<Self>) {
+        let link = self.selected.clone().map_or(
+            crate::platform::HostLink::Local,
+            crate::platform::HostLink::Remote,
+        );
+        let generation = self.selection_gen;
+        self.work(
+            cx,
+            move || link.worktree_hooks_setting(enabled),
+            move |s, status, _| {
+                if s.selection_gen == generation {
+                    s.worktree_hooks = Some(status);
                 }
             },
         );
@@ -260,6 +281,9 @@ impl Hosts {
         self.open = Some(row);
         match row {
             Row::Previews if self.file_preview.is_none() => self.change_file_preview(None, cx),
+            Row::WorktreeHooks if self.worktree_hooks.is_none() => {
+                self.change_worktree_hooks(None, cx)
+            }
             Row::StartingMode if self.policy.is_none() => self.edit_policy(None, cx),
             Row::Push if self.push.is_none() => self.edit_push(None, cx),
             _ => cx.notify(),
@@ -283,10 +307,11 @@ impl Hosts {
                 starting_mode(host.as_ref(), None).ok(),
                 Self::push_service(host.as_ref(), None).ok(),
                 link.workspace_preview_setting(None).ok(),
+                link.worktree_hooks_setting(None).ok(),
             )
         });
         cx.spawn(async move |this, cx| {
-            let (policy, push, preview) = task.await;
+            let (policy, push, preview, hooks) = task.await;
             let _ = this.update(cx, |s, cx| {
                 // A choice made meanwhile is newer than what was read.
                 if s.selection_gen != generation || s.busy {
@@ -298,6 +323,9 @@ impl Hosts {
                 }
                 if s.file_preview.is_none() {
                     s.file_preview = preview;
+                }
+                if s.worktree_hooks.is_none() {
+                    s.worktree_hooks = hooks;
                 }
                 cx.notify();
             });
@@ -502,6 +530,60 @@ impl Hosts {
                 .child(row().flex_wrap().gap_1().children(choices))
                 .when(self.selected.is_some() && status.environment, |v| {
                     v.child(kit::small(p, "This host's environment also enables outside previews with OX_ALLOW_OUTSIDE_WORKSPACE_PREVIEW."))
+                });
+        }
+        section
+    }
+
+    fn worktree_hooks_controls(&self, p: Palette, cx: &Context<Self>) -> Div {
+        let open = self.open == Some(Row::WorktreeHooks);
+        let value = match self.worktree_hooks {
+            _ if open => "Close",
+            Some(status) if status.configured => "Trust all",
+            Some(_) => "Require SHA-256 approval",
+            None => "Manage",
+        };
+        let mut section = col().min_w_0().gap_1().child(overview::setting(
+            p,
+            "host-worktree-hooks-settings",
+            SearchField::WorktreeHooks.label(),
+            value,
+            !self.busy,
+            cx.listener(|s, _, _, cx| s.toggle(Row::WorktreeHooks, cx)),
+        ));
+        if let Some(status) = self.worktree_hooks.filter(|_| open) {
+            let owner = self
+                .selected
+                .as_ref()
+                .map_or("this computer", |host| &host.name);
+            let choices = [
+                (false, "Require SHA-256 approval"),
+                (true, "Trust repository hooks"),
+            ]
+            .into_iter()
+            .map(|(trust, label)| {
+                kit::choice_button(
+                    p,
+                    ("host-worktree-hooks-option", usize::from(trust)),
+                    label,
+                    status.configured == trust,
+                    !self.busy,
+                    cx.listener(move |s, _, _, cx| s.change_worktree_hooks(Some(trust), cx)),
+                )
+            });
+            section = section
+                .child(kit::small(
+                    p,
+                    format!(
+                        "Whether {owner} runs repository worktree setup/cleanup scripts without per-digest SHA-256 approval."
+                    ),
+                ))
+                .child(row().flex_wrap().gap_1().children(choices))
+                .when(self.selected.is_some() && status.environment, |v| {
+                    v.child(kit::small(
+                        p,
+                        "This host's environment also trusts worktree hooks with OX_TRUST_REPO_WORKTREE_HOOKS.",
+                    ))
                 });
         }
         section
@@ -1460,6 +1542,11 @@ impl Render for Hosts {
                     p,
                     self.anchor(SearchField::FilePreviews),
                     self.file_preview_controls(p, cx),
+                ))
+                .child(super::layout::search_target(
+                    p,
+                    self.anchor(SearchField::WorktreeHooks),
+                    self.worktree_hooks_controls(p, cx),
                 ))
                 .when(self.selected.is_some(), |list| {
                     list.child(super::layout::search_target(

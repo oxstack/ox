@@ -11,6 +11,7 @@ pub(crate) use host_client::{
     IdleReservation, ProcessMonitor, clean_handoff_pairings, reserve_idle_update,
 };
 pub(crate) use host_client::{MoveDestination, MovePhase, MoveStatus};
+pub(crate) use host_client::{WorktreeCreateOutcome, WorktreeRemoveOutcome};
 pub mod onboarding;
 pub(crate) mod remote;
 pub mod versions;

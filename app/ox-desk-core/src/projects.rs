@@ -460,6 +460,8 @@ mod tests {
             workers: None,
             new_session: None,
             yolo_grant_folders: Vec::new(),
+            repo_actions: Vec::new(),
+            worktree_hooks: None,
         }
     }
 

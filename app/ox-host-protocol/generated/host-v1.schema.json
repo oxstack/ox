@@ -379,6 +379,117 @@
         {
           "additionalProperties": false,
           "properties": {
+            "watch_pr": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "$ref": "#/$defs/PrWatchSpec"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "watch_pr"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "stop_watching_pr": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "stop_watching_pr"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "investigate_pr": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "investigate_pr"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "arm_quota_resume": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "format": "int64",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "arm_quota_resume"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "cancel_quota_resume": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cancel_quota_resume"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "compact_thread": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "compact_thread"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "search_threads": {
               "type": "string"
             }
@@ -2282,8 +2393,14 @@
         },
         {
           "additionalProperties": false,
-          "description": "Make a Git worktree for one session of `project`, on a branch `ox/<name>` started\nfrom the project's committed `HEAD`. Send only to a host that lists `WORKTREES`.\nAnswered by `Server::Worktree` or `Server::Error { id: Some(id) }`. The client then\nopens the returned path like any other checkout.",
+          "description": "Make a Git worktree for one session of `project`, on a branch `ox/<name>` started\nfrom the project's committed `HEAD`. Send only to a host that lists `WORKTREES`.\nAnswered by `Server::Worktree`, `Server::WorktreeHookApprovalRequired`, or\n`Server::Error { id: Some(id) }`. The client then opens the returned path like any other checkout.",
           "properties": {
+            "approved_hooks": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "id": {
               "type": "string"
             },
@@ -2293,8 +2410,17 @@
                 "null"
               ]
             },
+            "operation_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "project": {
               "type": "string"
+            },
+            "skip_hooks": {
+              "type": "boolean"
             },
             "type": {
               "const": "new_worktree",
@@ -2332,19 +2458,34 @@
         },
         {
           "additionalProperties": false,
-          "description": "Remove one worktree of `project`'s repository, keeping its branch. `force` is the\nacknowledgement that uncommitted or ignored files in it are discarded. Send only\nto a host that lists `WORKTREES`. Answered by `Server::WorktreeRemoved`.",
+          "description": "Remove one worktree of `project`'s repository, keeping its branch. `force` is the\nacknowledgement that uncommitted or ignored files in it are discarded. Send only\nto a host that lists `WORKTREES`. Answered by `Server::WorktreeRemoved` or\n`Server::WorktreeHookApprovalRequired`.",
           "properties": {
+            "approved_hooks": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "force": {
               "type": "boolean"
             },
             "id": {
               "type": "string"
             },
+            "operation_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "path": {
               "type": "string"
             },
             "project": {
               "type": "string"
+            },
+            "skip_hooks": {
+              "type": "boolean"
             },
             "type": {
               "const": "remove_worktree",
@@ -2356,6 +2497,128 @@
             "id",
             "project",
             "path"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Execute a repository `[actions.<name>]` task configured in `codeox.toml`.\nSend only to a host that lists `PROJECT_ACTIONS_CAPABILITY`.",
+          "properties": {
+            "action": {
+              "type": "string"
+            },
+            "approved_sha256": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "automatic": {
+              "type": "boolean"
+            },
+            "checkout": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "project": {
+              "type": "string"
+            },
+            "type": {
+              "const": "run_project_action",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "project",
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Persist per-repository SHA-256 approvals for `[worktrees]` setup/cleanup hooks\nor automatic `[actions.<name>]` scripts. Send only to a host that lists `PROJECT_ACTIONS_CAPABILITY`.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "project": {
+              "type": "string"
+            },
+            "sha256": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "approve_repo_hook",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "project",
+            "sha256"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Query `ox-host`'s derived full-text transcript search index.\nSend only to a host that lists `TRANSCRIPT_SEARCH_CAPABILITY`.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "include_all_projects": {
+              "description": "Search across all known projects on the host (used by global host search).",
+              "type": "boolean"
+            },
+            "limit": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "project": {
+              "description": "Restrict hits to sessions whose workspace lies within `project` (or its defined project folders / worktrees).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "query": {
+              "type": "string"
+            },
+            "scope": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Scope"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional exact scope filter (`project` + `route`)."
+            },
+            "type": {
+              "const": "search_transcripts",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "query"
           ],
           "type": "object"
         },
@@ -3376,6 +3639,44 @@
       ],
       "type": "object"
     },
+    "HookApprovalPrompt": {
+      "description": "SHA-256 content approval challenge for an unapproved repository hook or automatic action.",
+      "properties": {
+        "command_display": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "script_excerpt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo",
+        "kind",
+        "label",
+        "command_display",
+        "cwd",
+        "sha256"
+      ],
+      "type": "object"
+    },
     "HostInfo": {
       "properties": {
         "epoch": {
@@ -3842,6 +4143,24 @@
         },
         {
           "additionalProperties": false,
+          "description": "Watch, unwatch, or list host-polled GitHub pull requests for this session.",
+          "properties": {
+            "op": {
+              "const": "pr_watch",
+              "type": "string"
+            },
+            "request": {
+              "$ref": "#/$defs/PrWatchCall"
+            }
+          },
+          "required": [
+            "op",
+            "request"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "properties": {
             "op": {
               "const": "list_hosts",
@@ -4113,6 +4432,137 @@
         }
       ]
     },
+    "PrWatchCall": {
+      "description": "Gateway MCP operations routed via `ParentCall::PrWatch`.",
+      "oneOf": [
+        {
+          "description": "Parameters for starting or updating a pull request watch on a hosted session.",
+          "properties": {
+            "action": {
+              "const": "watch",
+              "type": "string"
+            },
+            "interval_secs": {
+              "description": "Poll interval in seconds (`60..=300`, default `90`).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "max_wakes": {
+              "description": "Maximum automatic session wakes before pausing (`1..=100`, default `10`).",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "pr": {
+              "description": "PR number, `#number`, `owner/repo#number`, or GitHub PR URL.\n`None` resolves the active checkout branch's pull request via `gh pr view`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "repo": {
+              "description": "Optional `owner/repo` override passed to `gh --repo`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reset_wakes": {
+              "description": "Reset the accumulated wake count and re-arm watching if paused at the cap.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "action": {
+              "const": "unwatch",
+              "type": "string"
+            },
+            "pr": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "action": {
+              "const": "list",
+              "type": "string"
+            },
+            "project_wide": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PrWatchSpec": {
+      "description": "Parameters for starting or updating a pull request watch on a hosted session.",
+      "properties": {
+        "interval_secs": {
+          "description": "Poll interval in seconds (`60..=300`, default `90`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_wakes": {
+          "description": "Maximum automatic session wakes before pausing (`1..=100`, default `10`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "pr": {
+          "description": "PR number, `#number`, `owner/repo#number`, or GitHub PR URL.\n`None` resolves the active checkout branch's pull request via `gh pr view`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repo": {
+          "description": "Optional `owner/repo` override passed to `gh --repo`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reset_wakes": {
+          "description": "Reset the accumulated wake count and re-arm watching if paused at the cap.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "ProcessView": {
       "description": "One live process the host runs for a project and billing route.\n\nA Claude process serves one thread. A Codex app-server serves a scope and lists\nevery thread subscribed on it. To end a process, send `Action::EndSession(thread)`\nfor each id in `threads` (scoped to `scope`). The host refuses `EndSession` on a busy\nthread; `Action::ForceEndSession(thread)` ends it anyway, after the user confirmed.",
       "properties": {
@@ -4210,6 +4660,13 @@
             "null"
           ]
         },
+        "repo_actions": {
+          "description": "Reported by the host from the repository's `codeox.toml` `[actions.<name>]`; never stored in `projects.json`.",
+          "items": {
+            "$ref": "#/$defs/RepoActionView"
+          },
+          "type": "array"
+        },
         "repository": {
           "description": "For display, such as `github.com/owner/repo`.",
           "type": [
@@ -4234,6 +4691,17 @@
             }
           ]
         },
+        "worktree_hooks": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorktreeHooksView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Reported by the host from the repository's `codeox.toml` `[worktrees]`; never stored in `projects.json`."
+        },
         "yolo_grant_folders": {
           "description": "Reported by the host, never stored: entries of the host's `[workers]\nyolo_grant_projects` (in `codeox.toml`) that lie inside this project's folders.\nThey grant YOLO to sessions working in exactly that folder, whatever\n`workers.yolo_grant` says. Read-only; an edit ignores it.",
           "items": {
@@ -4248,6 +4716,64 @@
         "folders"
       ],
       "type": "object"
+    },
+    "ProjectActionOutcome": {
+      "description": "Result of `Client::RunProjectAction`.",
+      "oneOf": [
+        {
+          "properties": {
+            "duration_ms": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "exit_code": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "host": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "output": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "const": "completed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "prompt": {
+              "$ref": "#/$defs/HookApprovalPrompt"
+            },
+            "status": {
+              "const": "approval_required",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "prompt"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "ProjectCheckout": {
       "description": "Operator-visible checkouts. The path belongs to the reporting host.",
@@ -4744,6 +5270,60 @@
           "type": "string"
         }
       },
+      "type": "object"
+    },
+    "RepoActionView": {
+      "description": "Read-only projection of a `[actions.<name>]` entry in a project's `codeox.toml`.",
+      "properties": {
+        "approved": {
+          "default": false,
+          "type": "boolean"
+        },
+        "command_display": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "timeout_seconds": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "label",
+        "command_display",
+        "sha256"
+      ],
       "type": "object"
     },
     "ReportedWindow": {
@@ -6535,6 +7115,123 @@
           "type": "object"
         },
         {
+          "description": "Unapproved `[worktrees]` setup/cleanup hooks require operator SHA-256 approval\n(unless `trust_repo_worktree_hooks` is enabled or `skip_hooks` is chosen).",
+          "properties": {
+            "hooks": {
+              "items": {
+                "$ref": "#/$defs/HookApprovalPrompt"
+              },
+              "type": "array"
+            },
+            "id": {
+              "type": "string"
+            },
+            "operation": {
+              "$ref": "#/$defs/WorktreeHookOp"
+            },
+            "project": {
+              "type": "string"
+            },
+            "type": {
+              "const": "worktree_hook_approval_required",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "project",
+            "operation",
+            "hooks"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Outcome of `Client::RunProjectAction`.",
+          "properties": {
+            "action": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "outcome": {
+              "$ref": "#/$defs/ProjectActionOutcome"
+            },
+            "project": {
+              "type": "string"
+            },
+            "type": {
+              "const": "project_action_result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "project",
+            "action",
+            "outcome"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Confirmation of `Client::ApproveRepoHook`.",
+          "properties": {
+            "approved": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "id": {
+              "type": "string"
+            },
+            "project": {
+              "type": "string"
+            },
+            "type": {
+              "const": "repo_hooks_approved",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "project",
+            "approved"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Ranked full-text transcript hits answering `Client::SearchTranscripts`.",
+          "properties": {
+            "hits": {
+              "items": {
+                "$ref": "#/$defs/TranscriptSearchHit"
+              },
+              "type": "array"
+            },
+            "id": {
+              "type": "string"
+            },
+            "query": {
+              "type": "string"
+            },
+            "type": {
+              "const": "transcript_search",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "query",
+            "hits"
+          ],
+          "type": "object"
+        },
+        {
           "description": "A bounded read-only preview of a workspace file or directory. Answers\n`Client::ReadWorkspaceFile`.",
           "properties": {
             "file": {
@@ -7137,6 +7834,77 @@
       ],
       "type": "object"
     },
+    "TranscriptHighlightSpan": {
+      "description": "Valid UTF-8 byte range `[start, end)` inside [`TranscriptSearchHit::snippet`].",
+      "properties": {
+        "end": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "start": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "start",
+        "end"
+      ],
+      "type": "object"
+    },
+    "TranscriptSearchHit": {
+      "description": "One ranked full-text transcript search result from `ox-host`'s derived cache index.",
+      "properties": {
+        "highlights": {
+          "items": {
+            "$ref": "#/$defs/TranscriptHighlightSpan"
+          },
+          "type": "array"
+        },
+        "parent_thread_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "score_millis": {
+          "default": 0,
+          "description": "Integer thousandths of the hybrid BM25 + trigram score.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "snippet": {
+          "type": "string"
+        },
+        "thread_id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updated_at": {
+          "default": 0,
+          "format": "int64",
+          "type": "integer"
+        },
+        "worker": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "scope",
+        "thread_id",
+        "title",
+        "snippet"
+      ],
+      "type": "object"
+    },
     "WorkerApprovals": {
       "description": "Who answers the approvals and questions of a worker an agent started.",
       "oneOf": [
@@ -7347,6 +8115,100 @@
       "required": [
         "path"
       ],
+      "type": "object"
+    },
+    "WorktreeHookOp": {
+      "description": "Which worktree lifecycle operation triggered an unapproved hook gate.",
+      "oneOf": [
+        {
+          "properties": {
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "op": {
+              "const": "setup",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "force": {
+              "type": "boolean"
+            },
+            "op": {
+              "const": "cleanup",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "path"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "WorktreeHookView": {
+      "description": "Read-only projection of a single `[worktrees]` `setup` or `cleanup` hook.",
+      "properties": {
+        "approved": {
+          "default": false,
+          "type": "boolean"
+        },
+        "command_display": {
+          "type": "string"
+        },
+        "index": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "index",
+        "command_display",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "WorktreeHooksView": {
+      "description": "Read-only projection of `[worktrees]` `setup` and `cleanup` hooks for a project.",
+      "properties": {
+        "cleanup": {
+          "items": {
+            "$ref": "#/$defs/WorktreeHookView"
+          },
+          "type": "array"
+        },
+        "setup": {
+          "items": {
+            "$ref": "#/$defs/WorktreeHookView"
+          },
+          "type": "array"
+        },
+        "timeout_seconds": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "WorktreeInfo": {

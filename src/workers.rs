@@ -4,6 +4,7 @@
 pub(crate) mod antigravity;
 mod jobs;
 mod picker;
+mod pr_watch;
 mod routines;
 
 use std::ffi::OsString;
@@ -1452,6 +1453,10 @@ impl Service {
                         ));
                     }
                 },
+                Some(name) if pr_watch::has_tool(name) => tool_result(
+                    self.pr_watch_call(name, params.get("arguments"), thread)
+                        .await,
+                ),
                 Some(name) if routines::has_tool(name) => {
                     let reply = self
                         .routine_call(name, params.get("arguments"), thread)
@@ -2610,7 +2615,7 @@ fn initialize(params: &Value, tools: Tools, defer_secondary: bool) -> Value {
     };
     let discovery_note = match tools {
         Tools::All | Tools::Hosted if defer_secondary => {
-            " Use search_ox_tools to discover and unlock deferred ox_workers toolkits (routines, linked-host shells, host maintenance, worker steering/cancellation, Antigravity consultations, model delegation, peer session messaging, and handoff thread reading)."
+            " Use search_ox_tools to discover and unlock deferred ox_workers toolkits (routines, PR watching, linked-host shells, host maintenance, worker steering/cancellation, Antigravity consultations, model delegation, peer session messaging, and handoff thread reading)."
         }
         Tools::All | Tools::Hosted | Tools::Memory | Tools::Consultation => "",
     };
@@ -2631,11 +2636,18 @@ fn all_catalog_tools() -> Value {
     let mut all = tools();
     if let Some(list) = all["tools"].as_array_mut() {
         list.extend(routines::tools());
+        list.extend(pr_watch::tools());
     }
     all
 }
 
 fn tool_category_and_keywords(name: &str) -> (&'static str, &'static str) {
+    if pr_watch::has_tool(name) {
+        return (
+            "pr_watch",
+            "pr pull request github gh watch unwatch babysit ci checks review merge queue conflict",
+        );
+    }
     if routines::has_tool(name) {
         return (
             "routines",
@@ -2697,7 +2709,7 @@ fn tools() -> Value {
         "tools": [
             {
                 "name": "search_ox_tools",
-                "description": "Search and unlock deferred ox_workers toolkits (routines, linked-host shells, host maintenance and isolated project checks, worker steering and cancellation, Antigravity consultations, model delegation, peer session messaging, and handoff thread reading). Pass a keyword or toolkit name (such as \"routine\", \"shell\", \"maintain\", \"steer\", \"cancel\", \"antigravity\", \"delegate\", \"session\", \"thread\", or \"all\") to unlock matching tools in tools/list and view their schemas.",
+                "description": "Search and unlock deferred ox_workers toolkits (routines, GitHub PR watching, linked-host shells, host maintenance and isolated project checks, worker steering and cancellation, Antigravity consultations, model delegation, peer session messaging, and handoff thread reading). Pass a keyword or toolkit name (such as \"routine\", \"pr\", \"watch\", \"shell\", \"maintain\", \"steer\", \"cancel\", \"antigravity\", \"delegate\", \"session\", \"thread\", or \"all\") to unlock matching tools in tools/list and view their schemas.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -4000,7 +4012,7 @@ mod tests {
         let full_catalog = all_catalog_tools();
         let full_count = full_catalog["tools"].as_array().unwrap().len();
         let full_bytes = serde_json::to_vec(&full_catalog).unwrap().len();
-        assert_eq!(full_count, 30);
+        assert_eq!(full_count, 33);
 
         let initial = service.visible_tools(None).await;
         let initial_bytes = serde_json::to_vec(&initial).unwrap().len();
@@ -4132,7 +4144,7 @@ mod tests {
         assert_eq!(after_names.len(), expected_core.len() + 7);
 
         // Streamable HTTP SSE notification when Accept includes text/event-stream for a named session
-        // unlocking a non-pruned deferred tool (`steer_ox_worker`).
+        // unlocking a non-pruned deferred tool (`steer_ox_worker`) and PR watch toolkit (`watch_ox_pr`).
         let http_search = serde_json::to_vec(&json!({
             "jsonrpc": "2.0",
             "id": 4,
@@ -4165,11 +4177,37 @@ mod tests {
         );
         assert!(sse_body.contains("\"steer_ox_worker\""), "{sse_body}");
 
+        let pr_search = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "search_ox_tools", "arguments": {"query": "pr_watch"}},
+        }))
+        .unwrap();
+        let pr_outcome = service
+            .rpc_with_meta(&pr_search, None, Some("http-sess-1"), true, false)
+            .await;
+        assert!(pr_outcome.tools_list_changed);
+        let pr_sse = String::from_utf8(
+            pr_outcome
+                .response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(pr_sse.contains("\"watch_ox_pr\""), "{pr_sse}");
+        assert!(pr_sse.contains("\"unwatch_ox_pr\""), "{pr_sse}");
+        assert!(pr_sse.contains("\"list_ox_pr_watches\""), "{pr_sse}");
+
         drop(client_in);
         assert_eq!(serve_task.await.unwrap().unwrap(), 0);
         drop(_all_off);
 
-        // Opt-in escape hatch OX_MCP_ALL_TOOLS=1 advertises all 30 schemas eagerly.
+        // Opt-in escape hatch OX_MCP_ALL_TOOLS=1 advertises all 33 schemas eagerly.
         let _all_on = EnvGuard::set(MCP_ALL_TOOLS_ENV, "1").await;
         let fresh = Service::new(
             None,
@@ -4192,7 +4230,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let _all_off = EnvGuard::set(MCP_ALL_TOOLS_ENV, "0").await;
 
-        // 1. Configured ClientKind::Codex keeps all 23 non-pruned tools eager (pruning only the 7
+        // 1. Configured ClientKind::Codex keeps all 26 non-pruned tools eager (pruning only the 7
         // ungranted linked-shell and host-maintenance tools).
         let mut codex_svc = Service::new(
             None,
@@ -4214,12 +4252,15 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert_eq!(codex_names.len(), 23, "{codex_names:?}");
+        assert_eq!(codex_names.len(), 26, "{codex_names:?}");
         for eager_secondary in [
             "steer_ox_worker",
             "cancel_ox_worker",
             "list_ox_routines",
             "save_ox_routine",
+            "watch_ox_pr",
+            "unwatch_ox_pr",
+            "list_ox_pr_watches",
             "ask_ox_antigravity",
             "delegate_to_ox_model",
             "read_ox_thread",
@@ -4239,7 +4280,7 @@ mod tests {
         }
 
         // Searching `"shell"` with zero command-grant hosts must NOT unlock capability-pruned
-        // tools into `tools/list` (Codex stays at 23 tools, never expanding to 28), and must
+        // tools into `tools/list` (Codex stays at 26 tools, never expanding to 31), and must
         // return a clear note explaining that no paired host grants `may_run_commands`.
         let codex_init_req = serde_json::to_vec(&json!({
             "jsonrpc": "2.0",
@@ -4306,8 +4347,8 @@ mod tests {
             .await;
         assert_eq!(
             after_shell_list["tools"].as_array().unwrap().len(),
-            23,
-            "Codex must stay at 23 tools after searching shell with zero command-grant hosts"
+            26,
+            "Codex must stay at 26 tools after searching shell with zero command-grant hosts"
         );
 
         // Likewise searching `"maintain"` or `"all"` keeps capability-pruned tools out of
@@ -4338,14 +4379,14 @@ mod tests {
         let (after_all_list, _) = codex_svc
             .visible_tools_with_change(None, Some(&codex_sid))
             .await;
-        assert_eq!(after_all_list["tools"].as_array().unwrap().len(), 23);
+        assert_eq!(after_all_list["tools"].as_array().unwrap().len(), 26);
 
         drop(_all_off);
         let _all_on = EnvGuard::set(MCP_ALL_TOOLS_ENV, "1").await;
         let (override_list, _) = codex_svc
             .visible_tools_with_change(None, Some(&codex_sid))
             .await;
-        assert_eq!(override_list["tools"].as_array().unwrap().len(), 30);
+        assert_eq!(override_list["tools"].as_array().unwrap().len(), 33);
         let (override_search, _) = codex_svc
             .search_tools(
                 SearchTools {
@@ -4404,7 +4445,7 @@ mod tests {
             "clientInfo": {"name": "codex-mcp-client", "title": "Codex", "version": "0.180.0"}
         }))
         .await;
-        assert_eq!(codex_count, 23);
+        assert_eq!(codex_count, 26);
 
         let (_, claude_count) = init_session(json!({
             "protocolVersion": "2025-11-25",

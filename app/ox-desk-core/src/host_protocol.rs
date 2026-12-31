@@ -91,11 +91,16 @@ pub fn declare_capabilities(
 ) -> std::io::Result<()> {
     if accepts_client_capabilities(version, caps) {
         let mut declared = BTreeSet::from(["merge_patch".into()]);
-        if caps
-            .iter()
-            .any(|c| c == crate::routines::ROUTINE_GATES_CAPABILITY)
-        {
-            declared.insert(crate::routines::ROUTINE_GATES_CAPABILITY.into());
+        for cap in [
+            crate::routines::ROUTINE_GATES_CAPABILITY,
+            PR_WATCH_CAPABILITY,
+            PROJECT_ACTIONS_CAPABILITY,
+            TRANSCRIPT_SEARCH_CAPABILITY,
+            QUOTA_RESUME_CAPABILITY,
+        ] {
+            if caps.iter().any(|c| c == cap) {
+                declared.insert(cap.into());
+            }
         }
         write_frame(
             out,
@@ -330,13 +335,19 @@ pub enum Client {
     },
     /// Make a Git worktree for one session of `project`, on a branch `ox/<name>` started
     /// from the project's committed `HEAD`. Send only to a host that lists `WORKTREES`.
-    /// Answered by `Server::Worktree` or `Server::Error { id: Some(id) }`. The client then
-    /// opens the returned path like any other checkout.
+    /// Answered by `Server::Worktree`, `Server::WorktreeHookApprovalRequired`, or
+    /// `Server::Error { id: Some(id) }`. The client then opens the returned path like any other checkout.
     NewWorktree {
         id: String,
         project: PathBuf,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        approved_hooks: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        skip_hooks: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_id: Option<String>,
     },
     /// Every Git worktree of `project`'s repository, with what each one holds. Send only
     /// to a host that lists `WORKTREES`. Answered by `Server::Worktrees`.
@@ -346,13 +357,47 @@ pub enum Client {
     },
     /// Remove one worktree of `project`'s repository, keeping its branch. `force` is the
     /// acknowledgement that uncommitted or ignored files in it are discarded. Send only
-    /// to a host that lists `WORKTREES`. Answered by `Server::WorktreeRemoved`.
+    /// to a host that lists `WORKTREES`. Answered by `Server::WorktreeRemoved` or
+    /// `Server::WorktreeHookApprovalRequired`.
     RemoveWorktree {
         id: String,
         project: PathBuf,
         path: PathBuf,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         force: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        approved_hooks: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        skip_hooks: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_id: Option<String>,
+    },
+    /// Execute a repository `[actions.<name>]` task configured in `codeox.toml`.
+    /// Send only to a host that lists `PROJECT_ACTIONS_CAPABILITY`.
+    RunProjectAction {
+        id: String,
+        project: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkout: Option<PathBuf>,
+        action: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        automatic: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approved_sha256: Option<String>,
+    },
+    /// Persist per-repository SHA-256 approvals for `[worktrees]` setup/cleanup hooks
+    /// or automatic `[actions.<name>]` scripts. Send only to a host that lists `PROJECT_ACTIONS_CAPABILITY`.
+    ApproveRepoHook {
+        id: String,
+        project: PathBuf,
+        sha256: Vec<String>,
+    },
+    /// Query `ox-host`'s derived full-text transcript search index.
+    /// Send only to a host that lists `TRANSCRIPT_SEARCH_CAPABILITY`.
+    SearchTranscripts {
+        id: String,
+        #[serde(flatten)]
+        query: crate::transcript_search::TranscriptSearchQuery,
     },
     /// Read a bounded preview of a file or directory inside a known project or one of
     /// its git worktrees. Send only to a host that lists `WORKSPACE_FILES`. Answered by
@@ -650,6 +695,18 @@ pub const SIDE_CHAT_CAPABILITY: &str = "side_chat";
 /// Hosts that accept `Action::ReadGitDiff` and reply with `Server::GitDiff`.
 pub const GIT_DIFF_SCOPES_CAPABILITY: &str = "git_diff_scopes";
 
+/// Hosts that support `watch_ox_pr` / `Action::WatchPr`, `StopWatchingPr`, `InvestigatePr`.
+pub const PR_WATCH_CAPABILITY: &str = crate::pr_watch::CAPABILITY;
+
+/// Hosts that parse repository `[actions.<name>]` & SHA-256-gated `[worktrees]` hooks.
+pub const PROJECT_ACTIONS_CAPABILITY: &str = "project_actions";
+
+/// Hosts that serve derived full-text transcript search (`Client::SearchTranscripts`).
+pub const TRANSCRIPT_SEARCH_CAPABILITY: &str = crate::transcript_search::CAPABILITY;
+
+/// Hosts that support quota-reset auto-resume (`Action::ArmQuotaResume`, `CancelQuotaResume`, `CompactThread`).
+pub const QUOTA_RESUME_CAPABILITY: &str = crate::quota_resume::CAPABILITY;
+
 /// Hosts that store defined projects and accept `Client::EditProject`.
 pub const PROJECTS: &str = "projects";
 
@@ -713,6 +770,123 @@ pub struct Project {
     /// `workers.yolo_grant` says. Read-only; an edit ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub yolo_grant_folders: Vec<PathBuf>,
+    /// Reported by the host from the repository's `codeox.toml` `[actions.<name>]`; never stored in `projects.json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repo_actions: Vec<RepoActionView>,
+    /// Reported by the host from the repository's `codeox.toml` `[worktrees]`; never stored in `projects.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_hooks: Option<WorktreeHooksView>,
+}
+
+/// Command specification in a repository `codeox.toml` `[actions.<name>]` or `[worktrees]` hook.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(untagged)]
+pub enum ProjectCommand {
+    Single(String),
+    Argv(Vec<String>),
+}
+
+impl ProjectCommand {
+    pub fn display_text(&self) -> String {
+        match self {
+            Self::Single(cmd) => cmd.trim().to_owned(),
+            Self::Argv(argv) => argv.join(" "),
+        }
+    }
+}
+
+/// Read-only projection of a `[actions.<name>]` entry in a project's `codeox.toml`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RepoActionView {
+    pub name: String,
+    pub label: String,
+    pub command_display: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+    pub sha256: String,
+    #[serde(default)]
+    pub approved: bool,
+}
+
+/// Read-only projection of a single `[worktrees]` `setup` or `cleanup` hook.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WorktreeHookView {
+    pub index: usize,
+    pub command_display: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub approved: bool,
+}
+
+/// Read-only projection of `[worktrees]` `setup` and `cleanup` hooks for a project.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WorktreeHooksView {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setup: Vec<WorktreeHookView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleanup: Vec<WorktreeHookView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+}
+
+/// Which worktree lifecycle operation triggered an unapproved hook gate.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum WorktreeHookOp {
+    Setup {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    Cleanup {
+        path: PathBuf,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force: bool,
+    },
+}
+
+/// SHA-256 content approval challenge for an unapproved repository hook or automatic action.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct HookApprovalPrompt {
+    pub repo: PathBuf,
+    pub kind: String,
+    pub label: String,
+    pub command_display: String,
+    pub cwd: PathBuf,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_excerpt: Option<String>,
+}
+
+/// Result of `Client::RunProjectAction`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ProjectActionOutcome {
+    Completed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        #[serde(default)]
+        duration_ms: u64,
+    },
+    ApprovalRequired {
+        prompt: HookApprovalPrompt,
+    },
 }
 
 /// Where a new session of a project starts.
@@ -1068,6 +1242,33 @@ pub enum Server {
     WorktreeRemoved {
         id: String,
         path: PathBuf,
+    },
+    /// Unapproved `[worktrees]` setup/cleanup hooks require operator SHA-256 approval
+    /// (unless `trust_repo_worktree_hooks` is enabled or `skip_hooks` is chosen).
+    WorktreeHookApprovalRequired {
+        id: String,
+        project: PathBuf,
+        operation: WorktreeHookOp,
+        hooks: Vec<HookApprovalPrompt>,
+    },
+    /// Outcome of `Client::RunProjectAction`.
+    ProjectActionResult {
+        id: String,
+        project: PathBuf,
+        action: String,
+        outcome: ProjectActionOutcome,
+    },
+    /// Confirmation of `Client::ApproveRepoHook`.
+    RepoHooksApproved {
+        id: String,
+        project: PathBuf,
+        approved: Vec<String>,
+    },
+    /// Ranked full-text transcript hits answering `Client::SearchTranscripts`.
+    TranscriptSearch {
+        id: String,
+        query: String,
+        hits: Vec<crate::transcript_search::TranscriptSearchHit>,
     },
     /// A bounded read-only preview of a workspace file or directory. Answers
     /// `Client::ReadWorkspaceFile`.

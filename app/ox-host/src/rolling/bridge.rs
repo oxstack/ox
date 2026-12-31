@@ -670,6 +670,32 @@ pub(super) enum Route {
     Unchanged,
 }
 
+fn unsupported_action_on_slot(views: &Views, slot: Slot, action: &Action) -> Option<&'static str> {
+    if !views.hello_seen(slot) {
+        return None;
+    }
+    match action {
+        Action::ReadGitDiff(..) if !views.supports_git_diff_scopes(slot) => {
+            Some(UNSUPPORTED_GIT_DIFF_SCOPES)
+        }
+        Action::WatchPr(..) | Action::StopWatchingPr(..) | Action::InvestigatePr(_)
+            if !views.supports_pr_watch(slot) =>
+        {
+            Some(
+                "The OX host release that owns this session does not support pull request watching yet.",
+            )
+        }
+        Action::ArmQuotaResume(..) | Action::CancelQuotaResume(_) | Action::CompactThread(_)
+            if !views.supports_quota_resume(slot) =>
+        {
+            Some(
+                "The OX host release that owns this session does not support quota auto-resume yet.",
+            )
+        }
+        _ => None,
+    }
+}
+
 fn unsupported_action(
     owners: &super::ownership::Ownership,
     views: &Views,
@@ -692,7 +718,7 @@ fn unsupported_action(
                 | Action::ReadGitDiff(_, wire::GitDiffScope::Checkpoint { .. }),
             ..
         }
-    ) || matches!(request, Client::Act{id,..} if id.starts_with("outbox-"));
+    ) || matches!(request, Client::Act { id, .. } if id.starts_with("outbox-"));
     if !views.hello_seen(slot) {
         return if needs_hello {
             refusal(request).map(Route::Refuse)
@@ -744,6 +770,7 @@ fn unsupported_action(
     }
     None
 }
+
 pub(super) fn route(
     pool: &Pool,
     backend: Option<&Backend>,
@@ -761,17 +788,33 @@ pub(super) fn route(
                 if let Some(r) = unsupported_action(&pool.owners, views, Slot::Primary, request) {
                     return Ok(r);
                 }
-                if let Client::Act {
-                    id,
-                    action: Action::ReadGitDiff(..),
-                    ..
-                } = &*request
-                    && views.hello_seen(Slot::Primary)
-                    && !views.supports_git_diff_scopes(Slot::Primary)
+                if let Client::Act { id, action, .. } = &*request
+                    && let Some(msg) = unsupported_action_on_slot(views, Slot::Primary, action)
                 {
                     return Ok(Route::Refuse(Box::new(Server::Error {
                         id: Some(id.clone()),
-                        message: UNSUPPORTED_GIT_DIFF_SCOPES.into(),
+                        message: msg.into(),
+                    })));
+                }
+                if let Client::RunProjectAction { id, .. } | Client::ApproveRepoHook { id, .. } =
+                    &*request
+                    && views.hello_seen(Slot::Primary)
+                    && !views.supports_project_actions(Slot::Primary)
+                {
+                    return Ok(Route::Refuse(Box::new(Server::Error {
+                        id: Some(id.clone()),
+                        message: "This OX host release does not support repository actions or worktree hooks yet.".into(),
+                    })));
+                }
+                if let Client::SearchTranscripts { id, .. } = &*request
+                    && views.hello_seen(Slot::Primary)
+                    && !views.supports_transcript_search(Slot::Primary)
+                {
+                    return Ok(Route::Refuse(Box::new(Server::Error {
+                        id: Some(id.clone()),
+                        message:
+                            "This OX host release does not support full-text transcript search yet."
+                                .into(),
                     })));
                 }
                 Route::Unchanged
@@ -851,23 +894,45 @@ pub(super) fn route(
     if let Some(reply) = refused(pool, request)? {
         return Ok(Route::Refuse(reply));
     }
-    let slot = owner(pool, new, request)?.unwrap_or(Slot::Primary);
-    if (slot == Slot::Primary || connected)
-        && let Some(r) = unsupported_action(&pool.owners, views, slot, request)
-    {
-        return Ok(r);
+    if let Client::RunProjectAction { id, .. } | Client::ApproveRepoHook { id, .. } = &*request {
+        if !views.hello_seen(Slot::Primary) || views.supports_project_actions(Slot::Primary) {
+            return Ok(Route::Local);
+        }
+        if connected && views.supports_project_actions(Slot::Secondary) {
+            return Ok(Route::Remote);
+        }
+        return Ok(Route::Refuse(Box::new(Server::Error {
+            id: Some(id.clone()),
+            message:
+                "This OX host release does not support repository actions or worktree hooks yet."
+                    .into(),
+        })));
     }
-    if let Client::Act {
-        id,
-        action: Action::ReadGitDiff(..),
-        ..
-    } = &*request
-    {
-        let reachable = slot == Slot::Primary || connected;
-        if reachable && views.hello_seen(slot) && !views.supports_git_diff_scopes(slot) {
+    if let Client::SearchTranscripts { id, .. } = &*request {
+        if !views.hello_seen(Slot::Primary) || views.supports_transcript_search(Slot::Primary) {
+            return Ok(Route::Local);
+        }
+        if connected && views.supports_transcript_search(Slot::Secondary) {
+            return Ok(Route::Remote);
+        }
+        return Ok(Route::Refuse(Box::new(Server::Error {
+            id: Some(id.clone()),
+            message: "This OX host release does not support full-text transcript search yet."
+                .into(),
+        })));
+    }
+    let slot = owner(pool, new, request)?.unwrap_or(Slot::Primary);
+    let reachable = slot == Slot::Primary || connected;
+    if reachable {
+        if let Some(r) = unsupported_action(&pool.owners, views, slot, request) {
+            return Ok(r);
+        }
+        if let Client::Act { id, action, .. } = &*request
+            && let Some(msg) = unsupported_action_on_slot(views, slot, action)
+        {
             return Ok(Route::Refuse(Box::new(Server::Error {
                 id: Some(id.clone()),
-                message: UNSUPPORTED_GIT_DIFF_SCOPES.into(),
+                message: msg.into(),
             })));
         }
     }
@@ -963,7 +1028,10 @@ fn owner(pool: &Pool, new: Slot, request: &mut Client) -> io::Result<Option<Slot
 /// has no reply of its own; the primary answers it then.
 fn refusal(request: &Client) -> Option<Box<Server>> {
     let id = match request {
-        Client::Act { id, .. } => {
+        Client::Act { id, .. }
+        | Client::RunProjectAction { id, .. }
+        | Client::ApproveRepoHook { id, .. }
+        | Client::SearchTranscripts { id, .. } => {
             return Some(Box::new(Server::Error {
                 id: Some(id.clone()),
                 message: RECONNECTING.into(),

@@ -50,7 +50,10 @@ impl Host {
     /// A picker, a game or the shortcut list is over the workbench and takes its
     /// own Escape.
     pub(super) fn covered(&self) -> bool {
-        self.model_picker.is_some() || self.cabinet.is_some() || self.shortcut_list.is_some()
+        self.model_picker.is_some()
+            || self.cabinet.is_some()
+            || self.shortcut_list.is_some()
+            || self.pending_worktree_start.is_some()
     }
 
     /// Close what is open over the workbench and remember where the keyboard was
@@ -64,6 +67,7 @@ impl Host {
         self.model_picker = None;
         self.agent_picker = false;
         self.shortcut_list = None;
+        self.pending_worktree_start = None;
         if let Some((cabinet, _)) = self.cabinet.take() {
             let left = cabinet.read(cx).left();
             self.keep_run(&left);
@@ -86,7 +90,9 @@ impl Host {
 
     /// Close the picker or the game that is on top.
     pub(super) fn close_top_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.leave_cabinet(window, cx) {
+        if self.pending_worktree_start.take().is_some() {
+            self.end_overlay(window, cx);
+        } else if !self.leave_cabinet(window, cx) {
             self.close_picker(window, cx);
         }
     }

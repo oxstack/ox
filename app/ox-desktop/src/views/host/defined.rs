@@ -1,8 +1,16 @@
 //! Defined projects in the sidebar: pinning and editing from a group header or a thread,
 //! and taking the host's answer.
 use super::*;
-use ox_desk_core::host_protocol::{Project, ProjectEdit};
+use ox_desk_core::host_protocol::{HookApprovalPrompt, Project, ProjectEdit};
 use std::path::Path;
+
+pub(super) struct PendingWorktreeThread {
+    pub source: PathBuf,
+    pub route: Option<Route>,
+    pub operation_id: String,
+    pub hooks: Vec<HookApprovalPrompt>,
+    pub focus: FocusHandle,
+}
 
 impl Host {
     /// The defined project that owns `folder` on this host, when the host defines projects.
@@ -316,9 +324,38 @@ impl Host {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let op_id = uuid::Uuid::new_v4().to_string();
+        self.start_worktree_thread_with_hooks(source, route, op_id, Vec::new(), false, w, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_worktree_thread_with_hooks(
+        &mut self,
+        source: PathBuf,
+        route: Option<Route>,
+        operation_id: String,
+        approved_hooks: Vec<String>,
+        skip_hooks: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_worktree_start.take().is_some() {
+            self.end_overlay(w, cx);
+        }
         let link = self.link.clone();
         let scope = self.navigator.project.clone();
-        let task = cx.background_spawn(async move { link.new_worktree(&source, None) });
+        let retry_source = source.clone();
+        let retry_route = route.clone();
+        let retry_op = operation_id.clone();
+        let task = cx.background_spawn(async move {
+            link.new_worktree_with_hooks(
+                &source,
+                None,
+                approved_hooks,
+                skip_hooks,
+                Some(operation_id),
+            )
+        });
         cx.spawn_in(w, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |s, w, cx| {
@@ -326,13 +363,198 @@ impl Host {
                     return;
                 }
                 match result {
-                    Ok(path) => s.start_thread(Some(path), route, None, true, w, cx),
+                    Ok(crate::platform::WorktreeCreateOutcome::Created(path)) => {
+                        s.start_thread(Some(path), route, None, true, w, cx);
+                    }
+                    Ok(crate::platform::WorktreeCreateOutcome::ApprovalRequired(hooks)) => {
+                        s.close_drawer(w, cx);
+                        s.begin_overlay(w, cx);
+                        let focus = cx.focus_handle();
+                        w.focus(&focus, cx);
+                        s.pending_worktree_start = Some(PendingWorktreeThread {
+                            source: retry_source,
+                            route: retry_route,
+                            operation_id: retry_op,
+                            hooks,
+                            focus,
+                        });
+                    }
                     Err(error) => s.message = Some(error.to_string()),
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub(super) fn cancel_pending_worktree_start(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_worktree_start.take().is_some() {
+            self.end_overlay(w, cx);
+        }
+    }
+
+    pub(super) fn worktree_hook_overlay(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let pending = self.pending_worktree_start.as_ref()?;
+        let p = Palette::get(cx);
+        let sha256s: Vec<String> = pending.hooks.iter().map(|h| h.sha256.clone()).collect();
+        let approve_source = pending.source.clone();
+        let approve_route = pending.route.clone();
+        let approve_op = pending.operation_id.clone();
+        let skip_source = pending.source.clone();
+        let skip_route = pending.route.clone();
+        let skip_op = pending.operation_id.clone();
+        let focus = pending.focus.clone();
+
+        let hook_cards = pending.hooks.iter().map(|pr| {
+            col()
+                .gap(px(SPACE_XS))
+                .p(px(SPACE_S))
+                .rounded(px(crate::kit::CONTROL_RADIUS))
+                .border_1()
+                .border_color(rgb(p.line))
+                .bg(rgb(p.bg))
+                .child(
+                    div()
+                        .text_size(p.text(Step::Ui))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .whitespace_normal()
+                        .text_color(rgb(p.fg))
+                        .child(format!("{} · {}", pr.label, pr.command_display)),
+                )
+                .child(
+                    div()
+                        .text_size(p.text(Step::Meta))
+                        .whitespace_normal()
+                        .text_color(rgb(p.muted))
+                        .child(format!("SHA-256: {}", pr.sha256)),
+                )
+                .when_some(pr.script_excerpt.clone(), |card, excerpt| {
+                    card.child(
+                        div()
+                            .pt(px(2.))
+                            .text_size(p.text(Step::Meta))
+                            .whitespace_normal()
+                            .text_color(rgb(p.muted))
+                            .child(excerpt),
+                    )
+                })
+        });
+
+        Some(
+            div()
+                .id("host-worktree-hook-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(black().opacity(0.58))
+                .flex()
+                .justify_center()
+                .items_start()
+                .py(px(32.))
+                .px_2()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, _, w, cx| s.cancel_pending_worktree_start(w, cx)),
+                )
+                .child(
+                    col()
+                        .id("host-worktree-hook-approval")
+                        .track_focus(&focus)
+                        .w_full()
+                        .max_w(px(620.))
+                        .max_h((window.viewport_size().height - px(112.)).max(px(180.)))
+                        .overflow_y_scroll()
+                        .p(px(crate::kit::SPACE_L))
+                        .gap(px(SPACE_M))
+                        .bg(rgb(p.panel))
+                        .border_1()
+                        .border_color(rgb(p.warning))
+                        .rounded(px(crate::kit::OVERLAY_RADIUS))
+                        .shadow_lg()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            row()
+                                .flex_shrink_0()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    crate::kit::micro_label(p, "REPOSITORY HOOK APPROVAL")
+                                        .text_color(rgb(p.warning)),
+                                )
+                                .child(crate::kit::icon_button(
+                                    p,
+                                    "close-host-worktree-hook-approval",
+                                    "×",
+                                    "Close",
+                                    cx.listener(|s, _, w, cx| {
+                                        s.cancel_pending_worktree_start(w, cx)
+                                    }),
+                                )),
+                        )
+                        .child(small(
+                            p,
+                            "Approve the exact SHA-256 script content before creating this worktree and starting the session.",
+                        ))
+                        .children(hook_cards)
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .gap(px(SPACE_S))
+                                .child(button(
+                                    p,
+                                    "host-worktree-hook-approve",
+                                    "Approve SHA-256 & start",
+                                    true,
+                                    true,
+                                    cx.listener(move |s, _, w, cx| {
+                                        s.start_worktree_thread_with_hooks(
+                                            approve_source.clone(),
+                                            approve_route.clone(),
+                                            approve_op.clone(),
+                                            sha256s.clone(),
+                                            false,
+                                            w,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                                .child(button(
+                                    p,
+                                    "host-worktree-hook-skip",
+                                    "Skip hooks",
+                                    false,
+                                    true,
+                                    cx.listener(move |s, _, w, cx| {
+                                        s.start_worktree_thread_with_hooks(
+                                            skip_source.clone(),
+                                            skip_route.clone(),
+                                            skip_op.clone(),
+                                            Vec::new(),
+                                            true,
+                                            w,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                                .child(button(
+                                    p,
+                                    "host-worktree-hook-cancel",
+                                    "Cancel",
+                                    false,
+                                    true,
+                                    cx.listener(|s, _, w, cx| {
+                                        s.cancel_pending_worktree_start(w, cx)
+                                    }),
+                                )),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The route a fresh thread starts on: the host default, then the current

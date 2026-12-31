@@ -30,6 +30,16 @@ pub(crate) enum HostLink {
     Local,
     Remote(super::hosts::SavedHost),
 }
+
+pub(crate) enum WorktreeCreateOutcome {
+    Created(PathBuf),
+    ApprovalRequired(Vec<ox_desk_core::host_protocol::HookApprovalPrompt>),
+}
+
+pub(crate) enum WorktreeRemoveOutcome {
+    Removed,
+    ApprovalRequired(Vec<ox_desk_core::host_protocol::HookApprovalPrompt>),
+}
 type StreamHello = (BufReader<UnixStream>, UnixStream, Vec<String>, u32);
 
 /// Handshake metadata retained alongside a pooled remote `ReadLink`.
@@ -73,12 +83,43 @@ fn remote_read<T>(
 /// Like [`remote_read`], ensuring `project` was listed in the link's `Hello`.
 /// A newly created project or worktree not in the pooled `Hello` runs on a
 /// fresh link and retires the older pooled link for future reads.
+///
+/// Pass `retry = false` for non-idempotent side-effectful commands (such as
+/// `Client::RunProjectAction`) so a connection lost after the request was sent
+/// never re-executes the command on a second connection.
 fn remote_read_project<T>(
     host: &super::hosts::SavedHost,
     project: &Path,
     run: impl Fn(&ReadLink<RemoteHello>) -> io::Result<T>,
 ) -> io::Result<T> {
-    if let Some(result) = remote_read(host, true, |link| {
+    remote_project_request(host, project, true, run)
+}
+
+fn remote_project_request<T>(
+    host: &super::hosts::SavedHost,
+    project: &Path,
+    retry: bool,
+    run: impl Fn(&ReadLink<RemoteHello>) -> io::Result<T>,
+) -> io::Result<T> {
+    run_remote_project_on_pool(
+        &REMOTE_READ_LINKS,
+        host.pairing_id(),
+        project,
+        retry,
+        || open_remote_read_link(host),
+        run,
+    )
+}
+
+fn run_remote_project_on_pool<T>(
+    pool: &read_link::Pool<RemoteHello>,
+    pairing_id: &str,
+    project: &Path,
+    retry: bool,
+    open: impl Fn() -> io::Result<ReadLink<RemoteHello>>,
+    run: impl Fn(&ReadLink<RemoteHello>) -> io::Result<T>,
+) -> io::Result<T> {
+    if let Some(result) = pool.with(pairing_id, retry, &open, |link| {
         if link.hello.projects.iter().any(|known| known == project) {
             run(link).map(Some)
         } else {
@@ -87,16 +128,72 @@ fn remote_read_project<T>(
     })? {
         return Ok(result);
     }
-    let once = open_remote_read_link(host)?;
+    let once = open()?;
     let now_listed = once.hello.projects.iter().any(|known| known == project);
     let result = run(&once);
     once.close();
     if now_listed {
-        REMOTE_READ_LINKS.retire_if(host.pairing_id(), |hello| {
+        pool.retire_if(pairing_id, |hello| {
             !hello.projects.iter().any(|known| known == project)
         });
     }
     result
+}
+
+fn map_uncertain_project_action_error(action: &str, err: io::Error) -> io::Error {
+    if err.kind() != io::ErrorKind::NotConnected && is_interrupted_worktree_transport(&err) {
+        io::Error::new(
+            err.kind(),
+            format!(
+                "Connection interrupted while running project action '{action}' — its outcome on the host is uncertain. Check the project state before running it again."
+            ),
+        )
+    } else {
+        err
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_remote_project_action_on_pool(
+    pool: &read_link::Pool<RemoteHello>,
+    pairing_id: &str,
+    open: impl Fn() -> io::Result<ReadLink<RemoteHello>>,
+    project: PathBuf,
+    checkout: Option<PathBuf>,
+    action: String,
+    automatic: bool,
+    approved_sha256: Option<String>,
+    timeout: Duration,
+) -> io::Result<ox_desk_core::host_protocol::ProjectActionOutcome> {
+    let action_label = action.clone();
+    run_remote_project_on_pool(pool, pairing_id, &project, false, open, |link| {
+        if !link
+            .hello
+            .caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::PROJECT_ACTIONS_CAPABILITY)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Update OX on this host to run repository actions.",
+            ));
+        }
+        let id = remote_request_id("desktop-project-action")?;
+        let frame = Client::RunProjectAction {
+            id: id.clone(),
+            project: project.clone(),
+            checkout: checkout.clone(),
+            action: action.clone(),
+            automatic,
+            approved_sha256: approved_sha256.clone(),
+        };
+        link.request_with_timeout(&frame, &id, timeout, |frame| match frame {
+            Server::ProjectActionResult { outcome, .. } => Some(Ok(outcome)),
+            Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+            _ => None,
+        })
+    })
+    .map_err(|err| map_uncertain_project_action_error(&action_label, err))
 }
 
 fn scope_reachable_from_hello(projects: &[PathBuf], routes: &[Route], scope: &Scope) -> bool {
@@ -270,6 +367,32 @@ impl HostLink {
                 .map_err(io::Error::other)?
         };
         workspace_preview::parse_reply(reply)
+    }
+    /// Read or edit this machine's repository worktree-hooks policy through its settings service.
+    pub(crate) fn worktree_hooks_setting(
+        &self,
+        enabled: Option<bool>,
+    ) -> io::Result<ox_desk_core::settings_protocol::worktree_hooks::Status> {
+        use ox_desk_core::settings_protocol::{Request, worktree_hooks};
+        let reply = if let Some(host) = self.remote() {
+            host.settings(worktree_hooks::request(enabled))
+                .map_err(|err| {
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+                    ) {
+                        io::Error::other(
+                            "Update OX on this host to change its worktree hook policy here.",
+                        )
+                    } else {
+                        err
+                    }
+                })?
+        } else {
+            crate::settings::request(Request::WorktreeHooks { enabled })
+                .map_err(io::Error::other)?
+        };
+        worktree_hooks::parse_reply(reply)
     }
     pub(crate) fn read_workspace_file(
         &self,
@@ -761,6 +884,25 @@ pub(crate) fn reserve_idle_update(store: &std::path::Path) -> io::Result<IdlePro
 /// Shown when the host is not up. Polls treat it as a quiet state, not an error.
 pub(crate) const HOST_NOT_RUNNING: &str = "Session host not running";
 
+fn is_interrupted_worktree_transport(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    ) || {
+        let lower = err.to_string().to_ascii_lowercase();
+        lower.contains("timed out")
+            || lower.contains("connection reset")
+            || lower.contains("unexpected eof")
+            || lower.contains("broken pipe")
+    }
+}
+
 /// Connects to a host that is already up and never starts one, so a background poll
 /// cannot revive a host the user stopped.
 fn connect_existing(paths: &Paths) -> io::Result<BufReader<UnixStream>> {
@@ -1007,6 +1149,18 @@ impl HostLink {
         let git_diff_scopes = caps
             .iter()
             .any(|c| c == ox_desk_core::host_protocol::GIT_DIFF_SCOPES_CAPABILITY);
+        let pr_watch = caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::PR_WATCH_CAPABILITY);
+        let project_actions = caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::PROJECT_ACTIONS_CAPABILITY);
+        let transcript_search = caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::TRANSCRIPT_SEARCH_CAPABILITY);
+        let quota_resume = caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::QUOTA_RESUME_CAPABILITY);
         let after = resume
             .filter(|(at, _)| {
                 *at == scope && version >= ox_desk_core::host_protocol::SUBSCRIBE_RESUME_VERSION
@@ -1028,6 +1182,10 @@ impl HostLink {
             native_commands: self.remote().is_some(),
             worker_placement: placement,
             git_diff_scopes,
+            pr_watch,
+            project_actions,
+            transcript_search,
+            quota_resume,
             after,
             terminal,
         }
@@ -1124,34 +1282,112 @@ impl HostLink {
     }
     /// Make a Git worktree for one session of `project`, started from its committed
     /// `HEAD`. The checkout it returns is an ordinary project path from then on.
+    #[allow(dead_code)]
     pub(crate) fn new_worktree(
         &self,
         project: &std::path::Path,
         name: Option<&str>,
     ) -> io::Result<std::path::PathBuf> {
-        let (mut input, mut stream, caps, _) = self.handshake()?;
-        if !caps
-            .iter()
-            .any(|c| c == ox_desk_core::host_protocol::WORKTREES)
-        {
-            return Err(io::Error::other(
-                "Update the host to start sessions in worktrees.",
-            ));
+        let op_id = uuid::Uuid::new_v4().to_string();
+        match self.new_worktree_with_hooks(project, name, Vec::new(), false, Some(op_id))? {
+            WorktreeCreateOutcome::Created(path) => Ok(path),
+            WorktreeCreateOutcome::ApprovalRequired(prompts) => {
+                let first = prompts
+                    .first()
+                    .map_or("setup hook", |p| p.command_display.as_str());
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Repository worktree setup hook ({first}) requires SHA-256 approval in Project Settings or HOST & FLEET → Repository hooks."
+                    ),
+                ))
+            }
         }
-        // Checking out a tree can take seconds on a large repository.
-        stream.set_read_timeout(Some(Duration::from_secs(120)))?;
-        write_frame(
-            &mut stream,
-            &Client::NewWorktree {
-                id: "worktree".into(),
-                project: project.into(),
-                name: name.map(str::to_owned),
-            },
-        )?;
-        match read_frame(&mut input)? {
-            Server::Worktree { path, .. } => Ok(path),
-            Server::Error { message, .. } => Err(io::Error::other(message)),
-            _ => Err(io::Error::other("The host did not make a worktree.")),
+    }
+    pub(crate) fn new_worktree_with_hooks(
+        &self,
+        project: &std::path::Path,
+        name: Option<&str>,
+        approved_hooks: Vec<String>,
+        skip_hooks: bool,
+        operation_id: Option<String>,
+    ) -> io::Result<WorktreeCreateOutcome> {
+        let rpc_res =
+            if let Self::Remote(host) = self {
+                let name = name.map(str::to_owned);
+                let op_id = operation_id.clone();
+                remote_project_request(host, project, false, move |link| {
+                    if !link
+                        .hello
+                        .caps
+                        .iter()
+                        .any(|c| c == ox_desk_core::host_protocol::WORKTREES)
+                    {
+                        return Err(io::Error::other(
+                            "Update the host to start sessions in worktrees.",
+                        ));
+                    }
+                    let id = remote_request_id("desktop-new-worktree")?;
+                    let frame = Client::NewWorktree {
+                        id: id.clone(),
+                        project: project.into(),
+                        name: name.clone(),
+                        approved_hooks: approved_hooks.clone(),
+                        skip_hooks,
+                        operation_id: op_id.clone(),
+                    };
+                    link.request_with_timeout(&frame, &id, Duration::from_secs(300), |frame| {
+                        match frame {
+                            Server::Worktree { path, .. } => {
+                                Some(Ok(WorktreeCreateOutcome::Created(path)))
+                            }
+                            Server::WorktreeHookApprovalRequired { hooks, .. } => {
+                                Some(Ok(WorktreeCreateOutcome::ApprovalRequired(hooks)))
+                            }
+                            Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+                            _ => None,
+                        }
+                    })
+                })
+            } else {
+                let (mut input, mut stream, caps, _) = self.handshake()?;
+                if !caps
+                    .iter()
+                    .any(|c| c == ox_desk_core::host_protocol::WORKTREES)
+                {
+                    return Err(io::Error::other(
+                        "Update the host to start sessions in worktrees.",
+                    ));
+                }
+                stream.set_read_timeout(Some(Duration::from_secs(300)))?;
+                write_frame(
+                    &mut stream,
+                    &Client::NewWorktree {
+                        id: "worktree".into(),
+                        project: project.into(),
+                        name: name.map(str::to_owned),
+                        approved_hooks,
+                        skip_hooks,
+                        operation_id,
+                    },
+                )?;
+                match read_frame(&mut input) {
+                    Ok(Server::Worktree { path, .. }) => Ok(WorktreeCreateOutcome::Created(path)),
+                    Ok(Server::WorktreeHookApprovalRequired { hooks, .. }) => {
+                        Ok(WorktreeCreateOutcome::ApprovalRequired(hooks))
+                    }
+                    Ok(Server::Error { message, .. }) => Err(io::Error::other(message)),
+                    Ok(_) => Err(io::Error::other("The host did not make a worktree.")),
+                    Err(e) => Err(e),
+                }
+            };
+        match rpc_res {
+            Ok(outcome) => Ok(outcome),
+            Err(err) if is_interrupted_worktree_transport(&err) => Err(io::Error::new(
+                err.kind(),
+                "Connection interrupted while creating the worktree (setup hooks may still be running on the host). Check the project's Worktrees list before starting another.",
+            )),
+            Err(err) => Err(err),
         }
     }
     /// Every worktree of the repository `project` belongs to.
@@ -1205,33 +1441,288 @@ impl HostLink {
     }
     /// Remove one worktree, keeping its branch. `force` discards uncommitted and
     /// ignored files in it.
+    #[allow(dead_code)]
     pub(crate) fn remove_worktree(
         &self,
         project: &std::path::Path,
         path: &std::path::Path,
         force: bool,
     ) -> io::Result<()> {
+        let op_id = uuid::Uuid::new_v4().to_string();
+        match self.remove_worktree_with_hooks(
+            project,
+            path,
+            force,
+            Vec::new(),
+            false,
+            Some(op_id),
+        )? {
+            WorktreeRemoveOutcome::Removed => Ok(()),
+            WorktreeRemoveOutcome::ApprovalRequired(prompts) => {
+                let first = prompts
+                    .first()
+                    .map_or("cleanup hook", |p| p.command_display.as_str());
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Repository worktree cleanup hook ({first}) requires SHA-256 approval."
+                    ),
+                ))
+            }
+        }
+    }
+    pub(crate) fn remove_worktree_with_hooks(
+        &self,
+        project: &std::path::Path,
+        path: &std::path::Path,
+        force: bool,
+        approved_hooks: Vec<String>,
+        skip_hooks: bool,
+        operation_id: Option<String>,
+    ) -> io::Result<WorktreeRemoveOutcome> {
+        let rpc_res = if let Self::Remote(host) = self {
+            let op_id = operation_id.clone();
+            remote_project_request(host, project, false, move |link| {
+                if !link
+                    .hello
+                    .caps
+                    .iter()
+                    .any(|c| c == ox_desk_core::host_protocol::WORKTREES)
+                {
+                    return Err(io::Error::other("Update the host to remove worktrees."));
+                }
+                let id = remote_request_id("desktop-remove-worktree")?;
+                let frame = Client::RemoveWorktree {
+                    id: id.clone(),
+                    project: project.into(),
+                    path: path.into(),
+                    force,
+                    approved_hooks: approved_hooks.clone(),
+                    skip_hooks,
+                    operation_id: op_id.clone(),
+                };
+                link.request_with_timeout(
+                    &frame,
+                    &id,
+                    Duration::from_secs(300),
+                    |frame| match frame {
+                        Server::WorktreeRemoved { .. } => Some(Ok(WorktreeRemoveOutcome::Removed)),
+                        Server::WorktreeHookApprovalRequired { hooks, .. } => {
+                            Some(Ok(WorktreeRemoveOutcome::ApprovalRequired(hooks)))
+                        }
+                        Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+                        _ => None,
+                    },
+                )
+            })
+        } else {
+            let (mut input, mut stream, caps, _) = self.handshake()?;
+            if !caps
+                .iter()
+                .any(|c| c == ox_desk_core::host_protocol::WORKTREES)
+            {
+                return Err(io::Error::other("Update the host to remove worktrees."));
+            }
+            stream.set_read_timeout(Some(Duration::from_secs(300)))?;
+            write_frame(
+                &mut stream,
+                &Client::RemoveWorktree {
+                    id: "remove-worktree".into(),
+                    project: project.into(),
+                    path: path.into(),
+                    force,
+                    approved_hooks,
+                    skip_hooks,
+                    operation_id,
+                },
+            )?;
+            match read_frame(&mut input) {
+                Ok(Server::WorktreeRemoved { .. }) => Ok(WorktreeRemoveOutcome::Removed),
+                Ok(Server::WorktreeHookApprovalRequired { hooks, .. }) => {
+                    Ok(WorktreeRemoveOutcome::ApprovalRequired(hooks))
+                }
+                Ok(Server::Error { message, .. }) => Err(io::Error::other(message)),
+                Ok(_) => Err(io::Error::other("The host did not remove the worktree.")),
+                Err(e) => Err(e),
+            }
+        };
+        match rpc_res {
+            Ok(outcome) => Ok(outcome),
+            Err(err) if is_interrupted_worktree_transport(&err) => {
+                if let Ok(list) = self.worktrees(project)
+                    && !list.iter().any(|w| w.path == path)
+                {
+                    return Ok(WorktreeRemoveOutcome::Removed);
+                }
+                Err(io::Error::new(
+                    err.kind(),
+                    "Connection interrupted while removing the worktree — its state on the host is uncertain. Refresh Worktrees before retrying.",
+                ))
+            }
+            Err(err) => Err(err),
+        }
+    }
+    /// Run a repository action declared in `[actions.<name>]`.
+    pub(crate) fn run_project_action(
+        &self,
+        project: PathBuf,
+        checkout: Option<PathBuf>,
+        action: String,
+        automatic: bool,
+        approved_sha256: Option<String>,
+    ) -> io::Result<ox_desk_core::host_protocol::ProjectActionOutcome> {
+        if let Self::Remote(host) = self {
+            return run_remote_project_action_on_pool(
+                &REMOTE_READ_LINKS,
+                host.pairing_id(),
+                || open_remote_read_link(host),
+                project,
+                checkout,
+                action,
+                automatic,
+                approved_sha256,
+                Duration::from_secs(300),
+            );
+        }
         let (mut input, mut stream, caps, _) = self.handshake()?;
         if !caps
             .iter()
-            .any(|c| c == ox_desk_core::host_protocol::WORKTREES)
+            .any(|c| c == ox_desk_core::host_protocol::PROJECT_ACTIONS_CAPABILITY)
         {
-            return Err(io::Error::other("Update the host to remove worktrees."));
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Update OX on this host to run repository actions.",
+            ));
         }
-        stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+        let action_label = action.clone();
+        stream.set_read_timeout(Some(Duration::from_secs(300)))?;
         write_frame(
             &mut stream,
-            &Client::RemoveWorktree {
-                id: "remove-worktree".into(),
-                project: project.into(),
-                path: path.into(),
-                force,
+            &Client::RunProjectAction {
+                id: "run-project-action".into(),
+                project,
+                checkout,
+                action,
+                automatic,
+                approved_sha256,
+            },
+        )?;
+        match read_frame(&mut input)
+            .map_err(|e| map_uncertain_project_action_error(&action_label, e))?
+        {
+            Server::ProjectActionResult { outcome, .. } => Ok(outcome),
+            Server::Error { message, .. } => Err(io::Error::other(message)),
+            _ => Err(io::Error::other(
+                "The host did not report the project action result.",
+            )),
+        }
+    }
+    /// Persist operator approval for one or more repository hook/action SHA-256 digests.
+    #[allow(dead_code)]
+    pub(crate) fn approve_repo_hooks(
+        &self,
+        project: PathBuf,
+        sha256: Vec<String>,
+    ) -> io::Result<()> {
+        if let Self::Remote(host) = self {
+            return remote_read_project(host, &project, |link| {
+                if !link
+                    .hello
+                    .caps
+                    .iter()
+                    .any(|c| c == ox_desk_core::host_protocol::PROJECT_ACTIONS_CAPABILITY)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "Update OX on this host to approve repository hooks.",
+                    ));
+                }
+                let id = remote_request_id("desktop-approve-hooks")?;
+                let frame = Client::ApproveRepoHook {
+                    id: id.clone(),
+                    project: project.clone(),
+                    sha256: sha256.clone(),
+                };
+                link.request_with_timeout(&frame, &id, Duration::from_secs(15), |frame| match frame
+                {
+                    Server::RepoHooksApproved { .. } => Some(Ok(())),
+                    Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+                    _ => None,
+                })
+            });
+        }
+        let (mut input, mut stream, caps, _) = self.handshake()?;
+        if !caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::PROJECT_ACTIONS_CAPABILITY)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Update OX on this host to approve repository hooks.",
+            ));
+        }
+        stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+        write_frame(
+            &mut stream,
+            &Client::ApproveRepoHook {
+                id: "approve-repo-hooks".into(),
+                project,
+                sha256,
             },
         )?;
         match read_frame(&mut input)? {
-            Server::WorktreeRemoved { .. } => Ok(()),
+            Server::RepoHooksApproved { .. } => Ok(()),
             Server::Error { message, .. } => Err(io::Error::other(message)),
-            _ => Err(io::Error::other("The host did not remove the worktree.")),
+            _ => Err(io::Error::other("The host did not record hook approval.")),
+        }
+    }
+    /// Full-text search across native session transcripts on this host.
+    pub(crate) fn search_transcripts(
+        &self,
+        query: ox_desk_core::transcript_search::TranscriptSearchQuery,
+    ) -> io::Result<Vec<ox_desk_core::transcript_search::TranscriptSearchHit>> {
+        if let Self::Remote(host) = self {
+            return remote_read(host, true, move |link| {
+                if !link
+                    .hello
+                    .caps
+                    .iter()
+                    .any(|c| c == ox_desk_core::host_protocol::TRANSCRIPT_SEARCH_CAPABILITY)
+                {
+                    return Ok(Vec::new());
+                }
+                let id = remote_request_id("desktop-transcript-search")?;
+                let frame = Client::SearchTranscripts {
+                    id: id.clone(),
+                    query: query.clone(),
+                };
+                link.request_with_timeout(&frame, &id, Duration::from_secs(15), |frame| match frame
+                {
+                    Server::TranscriptSearch { hits, .. } => Some(Ok(hits)),
+                    Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+                    _ => None,
+                })
+            });
+        }
+        let (mut input, mut stream, caps, _) = self.handshake()?;
+        if !caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::TRANSCRIPT_SEARCH_CAPABILITY)
+        {
+            return Ok(Vec::new());
+        }
+        stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+        write_frame(
+            &mut stream,
+            &Client::SearchTranscripts {
+                id: "transcript-search".into(),
+                query,
+            },
+        )?;
+        match read_frame(&mut input)? {
+            Server::TranscriptSearch { hits, .. } => Ok(hits),
+            Server::Error { message, .. } => Err(io::Error::other(message)),
+            _ => Ok(Vec::new()),
         }
     }
     /// The host's defined projects now, or None when it does not define projects.
@@ -2367,5 +2858,125 @@ mod process_monitor_tests {
                 route: Route::CODEX_SUBSCRIPTION,
             }
         ));
+    }
+
+    #[test]
+    fn remote_run_project_action_never_auto_retries_after_dropped_or_timed_out_reply() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let project = PathBuf::from("/work/repo");
+        for drop_connection in [true, false] {
+            let pool = read_link::Pool::<RemoteHello>::new();
+            let action_executions = Arc::new(AtomicUsize::new(0));
+            let opened = Arc::new(AtomicUsize::new(0));
+            let proj_for_open = project.clone();
+            let exec_for_open = Arc::clone(&action_executions);
+            let opened_for_open = Arc::clone(&opened);
+
+            let open = move || {
+                let conn_num = opened_for_open.fetch_add(1, Ordering::SeqCst) + 1;
+                let exec = Arc::clone(&exec_for_open);
+                let proj = proj_for_open.clone();
+                let (client, host_sock) = UnixStream::pair().unwrap();
+                thread::spawn(move || {
+                    let input = BufReader::new(host_sock.try_clone().unwrap());
+                    let mut out = host_sock;
+                    for line in input.lines() {
+                        let Ok(line) = line else { break };
+                        let Ok(frame) = serde_json::from_str::<Client>(&line) else {
+                            continue;
+                        };
+                        match frame {
+                            Client::Worktrees { id, .. } => {
+                                let mut buf = serde_json::to_vec(&Server::Worktrees {
+                                    id,
+                                    worktrees: Vec::new(),
+                                })
+                                .unwrap();
+                                buf.push(b'\n');
+                                let _ = out.write_all(&buf);
+                            }
+                            Client::RunProjectAction { id, action, .. } => {
+                                exec.fetch_add(1, Ordering::SeqCst);
+                                if conn_num == 1 {
+                                    if drop_connection {
+                                        let _ = out.shutdown(Shutdown::Both);
+                                        break;
+                                    }
+                                    // Otherwise stay silent so the client times out!
+                                    continue;
+                                }
+                                let mut buf = serde_json::to_vec(&Server::ProjectActionResult {
+                                    id,
+                                    project: proj.clone(),
+                                    action,
+                                    outcome:
+                                        ox_desk_core::host_protocol::ProjectActionOutcome::Completed {
+                                            exit_code: Some(0),
+                                            output: None,
+                                            host: None,
+                                            duration_ms: 1,
+                                        },
+                                })
+                                .unwrap();
+                                buf.push(b'\n');
+                                let _ = out.write_all(&buf);
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                let input = BufReader::new(client.try_clone().unwrap());
+                ReadLink::start(
+                    client,
+                    input,
+                    RemoteHello {
+                        caps: vec![ox_desk_core::host_protocol::PROJECT_ACTIONS_CAPABILITY.into()],
+                        projects: vec![proj_for_open.clone()],
+                    },
+                )
+            };
+
+            // Warm the pooled link first so `RunProjectAction` executes on a reused (`!fresh`) link.
+            run_remote_project_on_pool(&pool, "paired-host", &project, true, &open, |link| {
+                link.request(
+                    &Client::Worktrees {
+                        id: "warm".into(),
+                        project: project.clone(),
+                    },
+                    "warm",
+                    |frame| match frame {
+                        Server::Worktrees { .. } => Some(Ok(())),
+                        _ => None,
+                    },
+                )
+            })
+            .unwrap();
+            assert_eq!(opened.load(Ordering::SeqCst), 1);
+
+            let err = run_remote_project_action_on_pool(
+                &pool,
+                "paired-host",
+                &open,
+                project.clone(),
+                None,
+                "migrate".into(),
+                false,
+                None,
+                Duration::from_millis(120),
+            )
+            .unwrap_err();
+
+            assert_eq!(
+                action_executions.load(Ordering::SeqCst),
+                1,
+                "RunProjectAction must NEVER auto-retry after lost reply (drop_connection={drop_connection})"
+            );
+            assert_eq!(opened.load(Ordering::SeqCst), 1);
+            assert!(
+                err.to_string().contains("uncertain"),
+                "expected explicit uncertain-outcome error, got: {err}"
+            );
+        }
     }
 }

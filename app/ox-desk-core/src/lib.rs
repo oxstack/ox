@@ -30,13 +30,16 @@ pub mod live_catalog;
 pub mod memory;
 pub mod perf;
 pub mod ports;
+pub mod pr_watch;
 pub mod projects;
+pub mod quota_resume;
 pub mod read_link;
 pub mod session_message;
 pub mod slash;
 pub mod store;
 pub mod surface;
 pub mod transcript;
+pub mod transcript_search;
 
 pub mod keys;
 

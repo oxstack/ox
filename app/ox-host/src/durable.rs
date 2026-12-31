@@ -234,6 +234,30 @@ pub(crate) struct SavedSession {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     memory_activity: Vec<ox_desk_core::memory::Activity>,
 }
+impl SavedSession {
+    pub(crate) fn transcript_meta(&self) -> (String, String, Option<String>, bool, i64) {
+        let (worker, parent) =
+            self.origin
+                .as_ref()
+                .map_or((self.worker, self.parent.clone()), |origin| {
+                    (
+                        origin.is_worker(),
+                        origin
+                            .local_catalog_parent()
+                            .map(str::to_owned)
+                            .or_else(|| self.parent.clone()),
+                    )
+                });
+        (
+            self.id.clone(),
+            self.title.clone(),
+            parent,
+            worker,
+            self.updated_at,
+        )
+    }
+}
+
 impl SavedScope {
     pub(crate) fn from_state(s: &ScopeState) -> Self {
         let mut sessions: Vec<_> = s

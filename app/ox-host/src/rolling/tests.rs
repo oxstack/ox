@@ -1647,6 +1647,135 @@ fn checkpoint_routing_waits_for_owner_hello_and_sees_other_routes() {
         route(&pool, Some(&backend), true, &mut views, &mut req).unwrap(),
         Destination::Remote
     ));
+
+    // Multiple scopes on the same project hold independent open-file-description shared locks:
+    // dropping one keeps the peer lock active until all scopes on that project release.
+    let first = pool.owners.occupy(&scope.project, Slot::Primary).unwrap();
+    let second = pool.owners.occupy(&scope.project, Slot::Primary).unwrap();
+    assert!(pool.owners.peer_active(&scope.project, Slot::Secondary));
+    drop(first);
+    assert!(pool.owners.peer_active(&scope.project, Slot::Secondary));
+    drop(second);
+    assert!(!pool.owners.peer_active(&scope.project, Slot::Secondary));
+}
+
+#[test]
+fn project_occupancy_unlocks_immediately_under_concurrent_subprocess_spawns() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let owners = Ownership::open(&root).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let spawner_stop = stop.clone();
+    let spawner = thread::spawn(move || {
+        while !spawner_stop.load(Ordering::Relaxed) {
+            let _ = std::process::Command::new("/bin/sh")
+                .args(["-c", ":"])
+                .status();
+        }
+    });
+    for _ in 0..150 {
+        let guard = owners.occupy(&root, Slot::Primary).unwrap();
+        assert!(owners.peer_active(&root, Slot::Secondary));
+        drop(guard);
+        assert!(!owners.peer_active(&root, Slot::Secondary));
+    }
+    stop.store(true, Ordering::Relaxed);
+    spawner.join().unwrap();
+}
+
+#[test]
+fn mixed_wave2_capabilities_stamp_session_rows_even_when_git_diff_and_checkpoints_match() {
+    use super::views::Views;
+    use ox_desk_core::host_protocol::{
+        GIT_DIFF_SCOPES_CAPABILITY, OUTBOX_DEDUPE, PR_WATCH_CAPABILITY, QUOTA_RESUME_CAPABILITY,
+        TURN_CHECKPOINTS,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let pool = pool(&root, Some(backend(&root.join("s"), Slot::Secondary)));
+    let backend = pool.current().unwrap();
+    let scope = scope(&root);
+    pool.owners
+        .bind(&scope, "native", "pri-thread", Slot::Primary)
+        .unwrap();
+    pool.owners
+        .bind(&scope, "native", "sec-thread", Slot::Secondary)
+        .unwrap();
+
+    let mut views = Views::new();
+    views.set_engine_capabilities(
+        false,
+        &[
+            GIT_DIFF_SCOPES_CAPABILITY.into(),
+            TURN_CHECKPOINTS.into(),
+            OUTBOX_DEDUPE.into(),
+        ],
+    );
+    views.set_engine_capabilities(
+        true,
+        &[
+            GIT_DIFF_SCOPES_CAPABILITY.into(),
+            TURN_CHECKPOINTS.into(),
+            OUTBOX_DEDUPE.into(),
+            PR_WATCH_CAPABILITY.into(),
+            QUOTA_RESUME_CAPABILITY.into(),
+        ],
+    );
+    views.subscribe(true);
+    let snap = |remote: bool, id: &str| Server::Snapshot {
+        cursor: wire::Cursor {
+            seq: 1,
+            epoch: if remote { "s" } else { "p" }.into(),
+        },
+        scopes: vec![ScopeState {
+            scope: scope.clone(),
+            connection: "ready".into(),
+            capabilities: vec![OUTBOX_DEDUPE.into()],
+            sessions: vec![wire::SessionView {
+                id: id.into(),
+                title: id.into(),
+                status: "idle".into(),
+                updated_at: 1,
+                parent: None,
+                capabilities: vec![TURN_CHECKPOINTS.into(), OUTBOX_DEDUPE.into()],
+                detail: json!({"owned": true}),
+            }],
+            asks: vec![],
+            transcripts: Default::default(),
+            detail: json!({}),
+            synced: Default::default(),
+        }],
+    };
+    assert!(
+        views
+            .incoming(&pool, &backend, false, snap(false, "pri-thread"))
+            .unwrap()
+            .is_empty()
+    );
+    let mut emitted = views
+        .incoming(&pool, &backend, true, snap(true, "sec-thread"))
+        .unwrap();
+    let Server::Snapshot { scopes, .. } = emitted.pop().unwrap() else {
+        panic!("expected merged snapshot");
+    };
+    let pri = scopes[0]
+        .sessions
+        .iter()
+        .find(|r| r.id == "pri-thread")
+        .unwrap();
+    let sec = scopes[0]
+        .sessions
+        .iter()
+        .find(|r| r.id == "sec-thread")
+        .unwrap();
+    assert!(pri.capabilities.contains(&TURN_CHECKPOINTS.to_owned()));
+    assert!(sec.capabilities.contains(&TURN_CHECKPOINTS.to_owned()));
+    assert_eq!(pri.detail["pr_watch"], json!(false));
+    assert_eq!(pri.detail["quota_resume"], json!(false));
+    assert_eq!(sec.detail["pr_watch"], json!(true));
+    assert_eq!(sec.detail["quota_resume"], json!(true));
 }
 
 #[test]
@@ -1661,7 +1790,13 @@ fn mixed_generation_git_diff_scopes_tracks_per_owner_capability_and_refuses_unsu
     secondary_hello["capabilities"] = json!([
         GIT_DIFF_SCOPES_CAPABILITY,
         wire::TURN_CHECKPOINTS,
-        wire::OUTBOX_DEDUPE
+        wire::OUTBOX_DEDUPE,
+        wire::REVIEW_GUIDE_CAPABILITY,
+        wire::SIDE_CHAT_CAPABILITY,
+        wire::PR_WATCH_CAPABILITY,
+        wire::PROJECT_ACTIONS_CAPABILITY,
+        wire::TRANSCRIPT_SEARCH_CAPABILITY,
+        wire::QUOTA_RESUME_CAPABILITY
     ]);
     let remote = engine(UnixListener::bind(&socket).unwrap(), secondary_hello);
     let pool = pool(&root, Some(backend(&socket, Slot::Secondary)));
@@ -1680,7 +1815,9 @@ fn mixed_generation_git_diff_scopes_tracks_per_owner_capability_and_refuses_unsu
     );
     assert_eq!(line(&mut c.local)["type"], "hello");
     // Primary does NOT advertise `git_diff_scopes`.
-    send(&mut c.local_writer, &hello());
+    let mut primary = hello();
+    primary["capabilities"] = json!([wire::SIDE_CHAT_CAPABILITY]);
+    send(&mut c.local_writer, &primary);
     let public_hello = line(&mut c.reader);
     assert_eq!(public_hello["type"], "hello");
     assert!(
@@ -1690,6 +1827,22 @@ fn mixed_generation_git_diff_scopes_tracks_per_owner_capability_and_refuses_unsu
             .contains(&json!(GIT_DIFF_SCOPES_CAPABILITY)),
         "merged Hello advertises git_diff_scopes when either engine supports it: {public_hello}"
     );
+
+    for cap in [
+        wire::REVIEW_GUIDE_CAPABILITY,
+        wire::SIDE_CHAT_CAPABILITY,
+        wire::PR_WATCH_CAPABILITY,
+        wire::PROJECT_ACTIONS_CAPABILITY,
+        wire::TRANSCRIPT_SEARCH_CAPABILITY,
+        wire::QUOTA_RESUME_CAPABILITY,
+    ] {
+        let caps = public_hello["capabilities"].as_array().unwrap();
+        assert_eq!(
+            caps.iter().filter(|value| **value == cap).count(),
+            1,
+            "{cap}"
+        );
+    }
 
     // Subscribe so merged Snapshot stamps per-owner `detail.git_diff_scopes`.
     send(
@@ -2335,6 +2488,76 @@ fn review_tools_require_the_owning_generation_to_advertise_each_operation() {
                 assert!(matches!(decision, Destination::Remote))
             } else {
                 assert!(matches!(decision, Destination::Refuse(_)))
+            }
+        }
+    }
+}
+
+#[test]
+fn large_primary_hello_gates_review_and_watch_actions_independently() {
+    use ox_desk_core::actions::Action;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let scope = scope(&root);
+    let mut c = connect(pool(&root, None));
+    send(
+        &mut c.public,
+        &json!({"type": "hello", "version": wire::VERSION}),
+    );
+    assert_eq!(line(&mut c.local)["type"], "hello");
+    let mut greeting = hello();
+    greeting["capabilities"] = json!([wire::SIDE_CHAT_CAPABILITY, wire::PR_WATCH_CAPABILITY]);
+    greeting["padding"] = json!("x".repeat(65_536));
+    send(&mut c.local_writer, &greeting);
+    assert_eq!(line(&mut c.reader), greeting);
+
+    for action in [
+        Action::ClearSideChat("t".into()),
+        Action::StopWatchingPr("t".into(), None),
+    ] {
+        let frame = act("supported", &scope, action);
+        send(&mut c.public, &frame);
+        assert_eq!(line(&mut c.local), frame);
+    }
+    for action in [
+        Action::CancelReviewGuide("t".into()),
+        Action::CancelQuotaResume("t".into()),
+    ] {
+        send(&mut c.public, &act("unsupported", &scope, action));
+        let response = line(&mut c.reader);
+        assert_eq!(response["type"], "error");
+        assert_eq!(response["id"], "unsupported");
+    }
+}
+
+#[test]
+fn takeover_preserves_all_sidecars_without_a_ledger_or_queues() {
+    use crate::engine::{pr_watch, quota_resume, review_guide};
+    use std::os::unix::fs::PermissionsExt;
+    let mut private = tempfile::Builder::new();
+    private.permissions(std::fs::Permissions::from_mode(0o700));
+    let state = private.tempdir().unwrap();
+    let other = private.tempdir().unwrap();
+    let files = [
+        pr_watch::SIDECAR_FILE,
+        quota_resume::SIDECAR_FILE,
+        crate::repo_config::SIDECAR_FILE,
+        crate::repo_config::WORKTREE_OPS_FILE,
+        review_guide::GUIDES,
+        review_guide::CHATS,
+    ];
+    for name in files {
+        for (dir, key) in [(state.path(), "primary"), (other.path(), "secondary")] {
+            std::fs::write(dir.join(name), json!({(key): {"updated": 1}}).to_string()).unwrap();
+        }
+    }
+    for _ in 0..2 {
+        super::absorb::merge(state.path(), other.path()).unwrap();
+        for name in files {
+            let value: Value =
+                serde_json::from_slice(&std::fs::read(state.path().join(name)).unwrap()).unwrap();
+            for key in ["primary", "secondary"] {
+                assert_eq!(value[key]["updated"], 1, "{name} {key}");
             }
         }
     }

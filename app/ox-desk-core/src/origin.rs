@@ -518,6 +518,10 @@ pub enum ParentCall {
         host: Option<String>,
         request: crate::routines::RoutineRequest,
     },
+    /// Watch, unwatch, or list host-polled GitHub pull requests for this session.
+    PrWatch {
+        request: crate::pr_watch::PrWatchCall,
+    },
     ListHosts,
     ListSessions,
     MessageSession {

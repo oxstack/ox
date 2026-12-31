@@ -86,6 +86,12 @@ AskSideChat(String,Box<crate::side_chat::SideChatRequest>)=>Target::Host,
 CancelSideChat(String)=>Target::Host,
 ClearSideChat(String)=>Target::Host,
 CloseSideChat(String)=>Target::Host,
+    WatchPr(String,crate::pr_watch::PrWatchSpec)=>Target::Host,
+    StopWatchingPr(String,Option<u64>)=>Target::Host,
+    InvestigatePr(String)=>Target::Host,
+    ArmQuotaResume(String,Option<i64>)=>Target::Host,
+    CancelQuotaResume(String)=>Target::Host,
+    CompactThread(String)=>Target::Host,
     SearchThreads(String)=>Target::Runtime(Operation::SearchThreads),
     MoreThreads=>Target::Runtime(Operation::MoreThreads),
     ExecuteCommand(Option<String>)=>Target::Runtime(Operation::ExecuteCommand),
@@ -233,6 +239,18 @@ impl Store {
             Action::ReadGitDiff(..) => {
                 return Err(io::Error::other(
                     "Git diff scopes require the OX session host.",
+                ));
+            }
+            Action::WatchPr(..) | Action::StopWatchingPr(..) | Action::InvestigatePr(_) => {
+                return Err(io::Error::other(
+                    "Pull request watching requires the OX session host.",
+                ));
+            }
+            Action::ArmQuotaResume(..)
+            | Action::CancelQuotaResume(_)
+            | Action::CompactThread(_) => {
+                return Err(io::Error::other(
+                    "Quota auto-resume and idle compaction require the OX session host.",
                 ));
             }
             Action::MoveSession(_)
