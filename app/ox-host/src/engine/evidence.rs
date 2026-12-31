@@ -315,8 +315,8 @@ impl Writer {
                         board.facts.push(f);
                     }
                 }
+                let mut extras = HashMap::new();
                 for (turn, text) in claims {
-                    let mut extras = HashMap::new();
                     board.claims.retain_mut(|c| {
                         if c.source_turn_id == turn && c.status == ClaimStatus::Stale {
                             extras.insert(c.id.clone(), std::mem::take(&mut c.extra));
@@ -334,6 +334,12 @@ impl Writer {
                 }
             });
         });
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 fn command_fact(host: &str, item: &wire::TimelineItem, duration: u64) -> Option<EvidenceFact> {
@@ -632,7 +638,10 @@ fn rolling_evidence_preserves_future_fields_through_refresh_and_replacement() {
             ..Default::default()
         },
         vec![result],
-        vec![("turn".into(), "cargo test passed".into())],
+        vec![
+            ("turn".into(), "Running tests".into()),
+            ("turn".into(), "cargo test passed".into()),
+        ],
     );
     writer.shutdown();
     let rows = review_guide::read_records(&dir.join(FILE)).unwrap();
