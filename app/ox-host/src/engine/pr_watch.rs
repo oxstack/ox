@@ -58,6 +58,8 @@ fn default_version() -> u32 {
 pub(crate) struct PendingPrWake {
     pub delivery_id: String,
     pub reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub event_keys: Vec<String>,
     pub created_at: i64,
 }
 
@@ -127,6 +129,42 @@ pub(crate) enum WakeOutcome {
     ScopeUnavailable(String),
 }
 
+#[derive(Clone, Debug)]
+struct PendingRegistration {
+    generation: u64,
+    selector_pr: Option<u64>,
+    cancelled_prs: HashSet<u64>,
+}
+
+fn selector_pr_number(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if let Some(num) = trimmed.strip_prefix('#') {
+        return num.parse::<u64>().ok().filter(|&n| n > 0);
+    }
+    if let Some(after_scheme) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        let path_part = after_scheme
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('/');
+        let parts: Vec<&str> = path_part.split('/').collect();
+        if parts.len() == 5 && !parts[0].is_empty() && parts[3] == "pull" {
+            return parts[4].parse::<u64>().ok().filter(|&n| n > 0);
+        }
+        return None;
+    }
+    if let Some((_, num_part)) = trimmed.split_once('#') {
+        return num_part.parse::<u64>().ok().filter(|&n| n > 0);
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return trimmed.parse::<u64>().ok().filter(|&n| n > 0);
+    }
+    None
+}
+
 /// Runtime state held by `Engine` for active PR watches.
 pub(crate) struct PrWatchStore {
     state_dir: PathBuf,
@@ -136,6 +174,7 @@ pub(crate) struct PrWatchStore {
     /// Latest expected generation per `(scope, thread)` so stale probes or polls
     /// after an `Unwatch` or newer `WatchPr` are discarded cleanly.
     target_generation: HashMap<(Scope, String), u64>,
+    pending_registrations: HashMap<(Scope, String), PendingRegistration>,
     in_flight_registrations: usize,
     next_poll: HashMap<(Scope, String), Instant>,
     wake_retry_not_before: HashMap<(Scope, String), Instant>,
@@ -199,6 +238,7 @@ impl PrWatchStore {
             next_generation: max_gen,
             entries,
             target_generation,
+            pending_registrations: HashMap::new(),
             in_flight_registrations: 0,
             next_poll,
             wake_retry_not_before: HashMap::new(),
@@ -256,11 +296,29 @@ impl PrWatchStore {
         self.in_flight_registrations
     }
 
+    #[cfg(test)]
     pub(crate) fn begin_registration(&mut self, scope: &Scope, thread: &str) -> u64 {
+        self.begin_registration_for(scope, thread, None)
+    }
+
+    pub(crate) fn begin_registration_for(
+        &mut self,
+        scope: &Scope,
+        thread: &str,
+        selector: Option<&str>,
+    ) -> u64 {
         self.next_generation = self.next_generation.saturating_add(1);
         let generation = self.next_generation;
-        self.target_generation
-            .insert((scope.clone(), thread.to_owned()), generation);
+        let key = (scope.clone(), thread.to_owned());
+        self.target_generation.insert(key.clone(), generation);
+        self.pending_registrations.insert(
+            key,
+            PendingRegistration {
+                generation,
+                selector_pr: selector.and_then(selector_pr_number),
+                cancelled_prs: HashSet::new(),
+            },
+        );
         self.in_flight_registrations = self.in_flight_registrations.saturating_add(1);
         generation
     }
@@ -268,6 +326,13 @@ impl PrWatchStore {
     pub(crate) fn cancel_registration(&mut self, scope: &Scope, thread: &str, generation: u64) {
         self.in_flight_registrations = self.in_flight_registrations.saturating_sub(1);
         let key = (scope.clone(), thread.to_owned());
+        if self
+            .pending_registrations
+            .get(&key)
+            .is_some_and(|p| p.generation == generation)
+        {
+            self.pending_registrations.remove(&key);
+        }
         if self.target_generation.get(&key).copied() == Some(generation) {
             if let Some(existing) = self.entries.get(&key) {
                 self.target_generation.insert(key, existing.generation);
@@ -277,15 +342,54 @@ impl PrWatchStore {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn finish_registration(
         &mut self,
         scope: &Scope,
         thread: &str,
         generation: u64,
     ) -> bool {
+        self.finish_registration_for(scope, thread, generation, None)
+    }
+
+    pub(crate) fn finish_registration_for(
+        &mut self,
+        scope: &Scope,
+        thread: &str,
+        generation: u64,
+        resolved_pr: Option<u64>,
+    ) -> bool {
         self.in_flight_registrations = self.in_flight_registrations.saturating_sub(1);
         let key = (scope.clone(), thread.to_owned());
-        self.target_generation.get(&key).copied() == Some(generation)
+        let cancelled_by_pr = self
+            .pending_registrations
+            .get(&key)
+            .filter(|p| p.generation == generation)
+            .is_some_and(|p| {
+                resolved_pr.is_some_and(|pr| p.cancelled_prs.contains(&pr))
+                    || (resolved_pr.is_none()
+                        && !p.cancelled_prs.is_empty()
+                        && p.selector_pr.is_none())
+            });
+        if self
+            .pending_registrations
+            .get(&key)
+            .is_some_and(|p| p.generation == generation)
+        {
+            self.pending_registrations.remove(&key);
+        }
+        if self.target_generation.get(&key).copied() != Some(generation) {
+            return false;
+        }
+        if cancelled_by_pr {
+            if let Some(existing) = self.entries.get(&key) {
+                self.target_generation.insert(key, existing.generation);
+            } else {
+                self.target_generation.remove(&key);
+            }
+            return false;
+        }
+        true
     }
 
     pub(crate) fn get(&self, scope: &Scope, thread: &str) -> Option<&PrWatchView> {
@@ -486,24 +590,62 @@ impl PrWatchStore {
         pr: Option<u64>,
     ) -> io::Result<bool> {
         let key = (scope.clone(), thread.to_owned());
-        if let Some(target_pr) = pr {
-            if target_pr == 0 {
-                return Ok(false);
+        if pr == Some(0) {
+            return Ok(false);
+        }
+
+        let existing_gen = self.entries.get(&key).map(|e| e.generation);
+        let existing_matches = match (self.entries.get(&key), pr) {
+            (Some(_), None) => true,
+            (Some(existing), Some(target_pr)) => existing.view.number == target_pr,
+            (None, _) => false,
+        };
+
+        let mut keep_pending_gen_after_remove = None;
+        match pr {
+            None => {
+                if self.pending_registrations.contains_key(&key)
+                    || (!existing_matches && self.target_generation.contains_key(&key))
+                {
+                    self.pending_registrations.remove(&key);
+                    self.next_generation = self.next_generation.saturating_add(1);
+                    self.target_generation.remove(&key);
+                }
             }
-            if self
-                .entries
-                .get(&key)
-                .is_some_and(|existing| existing.view.number != target_pr)
-            {
-                return Ok(false);
+            Some(target_pr) => {
+                if let Some(pending) = self.pending_registrations.get(&key) {
+                    match pending.selector_pr {
+                        Some(sel_pr) if sel_pr == target_pr => {
+                            self.pending_registrations.remove(&key);
+                            self.next_generation = self.next_generation.saturating_add(1);
+                            match (!existing_matches).then_some(existing_gen).flatten() {
+                                Some(generation) => {
+                                    self.target_generation.insert(key.clone(), generation);
+                                }
+                                None => {
+                                    self.target_generation.remove(&key);
+                                }
+                            }
+                        }
+                        Some(_) => {
+                            if existing_matches {
+                                keep_pending_gen_after_remove = Some(pending.generation);
+                            }
+                        }
+                        None => {
+                            if let Some(p) = self.pending_registrations.get_mut(&key) {
+                                p.cancelled_prs.insert(target_pr);
+                                if existing_matches {
+                                    keep_pending_gen_after_remove = Some(p.generation);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
-        if !self.entries.contains_key(&key) {
-            // Still invalidate any in-flight registration for `(scope, thread)` when `pr.is_none()`.
-            if pr.is_none() && self.target_generation.contains_key(&key) {
-                self.next_generation = self.next_generation.saturating_add(1);
-                self.target_generation.remove(&key);
-            }
+
+        if !existing_matches {
             return Ok(false);
         }
         let next_gen = self.next_generation.saturating_add(1);
@@ -513,7 +655,14 @@ impl PrWatchStore {
 
         self.entries = candidate;
         self.next_generation = next_gen;
-        self.target_generation.remove(&key);
+        match keep_pending_gen_after_remove {
+            Some(generation) => {
+                self.target_generation.insert(key.clone(), generation);
+            }
+            None => {
+                self.target_generation.remove(&key);
+            }
+        }
         self.next_poll.remove(&key);
         self.wake_retry_not_before.remove(&key);
         Ok(true)
@@ -546,20 +695,22 @@ impl PrWatchStore {
             {
                 continue;
             }
+            let mut schedule_next =
+                Some(Instant::now() + Duration::from_secs(entry.interval_secs.max(60)));
+
             if let Ok(snap) = &outcome.snapshot {
                 if snap.view.number != entry.view.number {
+                    next_polls.push((key, schedule_next));
                     continue;
                 }
                 if !entry.view.repo.is_empty()
                     && !snap.view.repo.is_empty()
                     && !snap.view.repo.eq_ignore_ascii_case(&entry.view.repo)
                 {
+                    next_polls.push((key, schedule_next));
                     continue;
                 }
             }
-
-            let mut schedule_next =
-                Some(Instant::now() + Duration::from_secs(entry.interval_secs.max(60)));
 
             match outcome.snapshot {
                 Err(err) => {
@@ -573,10 +724,12 @@ impl PrWatchStore {
                     dirty = true;
                     let cap = StoredPrWatch::desired_event_cap(snap.events.len() + 1);
                     let mut new_reasons = Vec::new();
+                    let mut new_event_keys = Vec::new();
                     if entry.was_in_merge_queue && !snap.in_merge_queue && snap.view.state == "OPEN"
                     {
                         let mq_key = format!("mq_ejected:{}", snap.head_oid);
-                        if entry.record_event_with_cap(mq_key, cap) {
+                        if entry.record_event_with_cap(mq_key.clone(), cap) {
+                            new_event_keys.push(mq_key);
                             new_reasons.push(format!(
                                 "Ejected from the merge queue (merge state: {}).",
                                 snap.view
@@ -589,7 +742,8 @@ impl PrWatchStore {
                     entry.was_in_merge_queue = snap.in_merge_queue;
 
                     for ev in snap.events.drain(..) {
-                        if entry.record_event_with_cap(ev.key, cap) {
+                        if entry.record_event_with_cap(ev.key.clone(), cap) {
+                            new_event_keys.push(ev.key);
                             new_reasons.push(ev.summary);
                         }
                     }
@@ -609,6 +763,11 @@ impl PrWatchStore {
                                         pending.reasons.push(r);
                                     }
                                 }
+                                for ek in new_event_keys {
+                                    if !pending.event_keys.contains(&ek) {
+                                        pending.event_keys.push(ek);
+                                    }
+                                }
                             }
                             None => {
                                 entry.pending_wake = Some(PendingPrWake {
@@ -620,6 +779,7 @@ impl PrWatchStore {
                                         entry.wake_count + 1
                                     ),
                                     reasons: new_reasons,
+                                    event_keys: new_event_keys,
                                     created_at: now_unix,
                                 });
                             }
@@ -644,14 +804,14 @@ impl PrWatchStore {
         if dirty {
             self.write_entries_to_disk(&candidate, self.next_generation)?;
             self.entries = candidate;
-            for (key, maybe_at) in next_polls {
-                match maybe_at {
-                    Some(at) => {
-                        self.next_poll.insert(key, at);
-                    }
-                    None => {
-                        self.next_poll.remove(&key);
-                    }
+        }
+        for (key, maybe_at) in next_polls {
+            match maybe_at {
+                Some(at) => {
+                    self.next_poll.insert(key, at);
+                }
+                None => {
+                    self.next_poll.remove(&key);
                 }
             }
         }
@@ -793,6 +953,63 @@ fn merge_duplicate_watch(ours: StoredPrWatch, theirs: StoredPrWatch) -> StoredPr
             || older.view.repo.is_empty()
             || winner.view.repo.eq_ignore_ascii_case(&older.view.repo))
     {
+        if winner.generation == older.generation
+            && let Some(mut loser_pw) = older.pending_wake
+        {
+            let winner_already_had_pending_events = if !loser_pw.event_keys.is_empty() {
+                loser_pw
+                    .event_keys
+                    .iter()
+                    .all(|k| winner.reported_events.contains(k))
+            } else {
+                !older.reported_events.is_empty()
+                    && older
+                        .reported_events
+                        .iter()
+                        .all(|k| winner.reported_events.contains(k))
+            };
+            let completion_proven =
+                winner.wake_count > older.wake_count && winner_already_had_pending_events;
+
+            if !completion_proven {
+                match &mut winner.pending_wake {
+                    None => {
+                        if winner.wake_count > older.wake_count {
+                            loser_pw.delivery_id = format!(
+                                "pr-wake:{}:{}:{}:{}",
+                                winner.generation,
+                                winner.view.repo,
+                                winner.view.number,
+                                winner.wake_count + 1
+                            );
+                        }
+                        winner.pending_wake = Some(loser_pw);
+                    }
+                    Some(win_pw) => {
+                        let mut added_reason = false;
+                        for r in loser_pw.reasons {
+                            if !win_pw.reasons.contains(&r) {
+                                win_pw.reasons.push(r);
+                                added_reason = true;
+                            }
+                        }
+                        for ek in loser_pw.event_keys {
+                            if !win_pw.event_keys.contains(&ek) {
+                                win_pw.event_keys.push(ek);
+                            }
+                        }
+                        win_pw.created_at = win_pw.created_at.min(loser_pw.created_at);
+                        if win_pw.delivery_id.is_empty() {
+                            win_pw.delivery_id = loser_pw.delivery_id;
+                        } else if added_reason && win_pw.delivery_id == loser_pw.delivery_id {
+                            win_pw.delivery_id =
+                                format!("{}:m{}", win_pw.delivery_id, win_pw.reasons.len());
+                        }
+                    }
+                }
+            }
+        }
+
         let cap = StoredPrWatch::desired_event_cap(
             winner.reported_events.len() + older.reported_events.len(),
         );
@@ -1626,6 +1843,14 @@ impl super::Engine {
         match reply {
             WatchReply::Gateway(replier) => self.answer(replier, result),
             WatchReply::Client { client_id, req_id } => match result {
+                Ok(val) if val.get("superseded").and_then(Value::as_bool) == Some(true) => self
+                    .reply(
+                        client_id,
+                        Server::Error {
+                            id: Some(req_id),
+                            message: "PR watch request was superseded by a newer request.".into(),
+                        },
+                    ),
                 Ok(_) => self.reply(client_id, Server::Ack { id: req_id }),
                 Err(message) => self.reply(
                     client_id,
@@ -1645,7 +1870,9 @@ impl super::Engine {
         spec: PrWatchSpec,
         reply: WatchReply,
     ) -> io::Result<()> {
-        let generation = self.pr_watches.begin_registration(&scope, &thread);
+        let generation =
+            self.pr_watches
+                .begin_registration_for(&scope, &thread, spec.pr.as_deref());
         let reply_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(reply)));
         let worker_slot = reply_slot.clone();
         let tx = self.tx.clone();
@@ -1778,15 +2005,20 @@ impl super::Engine {
                 reply,
                 result,
             } => {
-                let is_current = self
-                    .pr_watches
-                    .finish_registration(&scope, &thread, generation);
+                let resolved_pr = (*result).as_ref().ok().map(|s| s.view.number);
+                let is_current = self.pr_watches.finish_registration_for(
+                    &scope,
+                    &thread,
+                    generation,
+                    resolved_pr,
+                );
                 if !is_current {
-                    let payload = match self.pr_watches.get(&scope, &thread).cloned() {
-                        Some(current) => Ok(json!({ "watch": current, "superseded": true })),
-                        None => Err("PR watch registration was superseded or cancelled.".into()),
+                    let message = if self.pr_watches.get(&scope, &thread).is_some() {
+                        "PR watch request was superseded by a newer request."
+                    } else {
+                        "PR watch registration was superseded or cancelled."
                     };
-                    return self.answer_watch_reply(reply, payload);
+                    return self.answer_watch_reply(reply, Err(message.into()));
                 }
                 match *result {
                     Ok(snapshot) => {
@@ -1888,6 +2120,12 @@ impl super::Engine {
                     thread.to_owned(),
                 ));
         }
+        let (initial_after, initial_matches) = live
+            .store
+            .transcript(thread)
+            .filter(|t| t.is_ready())
+            .map(|t| (t.last_key(), Some(t.user_messages(&prompt, &[]))))
+            .unwrap_or((None, None));
         let already_queued = event_id.as_deref().is_some_and(|eid| {
             self.ledger
                 .data
@@ -1913,6 +2151,8 @@ impl super::Engine {
                     announced: true,
                     published_to_routines: false,
                     event_id,
+                    submitted_after: initial_after,
+                    baseline_matches: initial_matches,
                 });
             })?;
         }
@@ -2406,5 +2646,257 @@ mod tests {
             1,
             "absorb must preserve secondary's pending wake progress rather than dropping duplicate (scope, thread)"
         );
+    }
+
+    #[test]
+    fn targeted_stop_cancels_pending_registration_and_mismatched_poll_advances_next_poll_at() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let state = root.join("state");
+        let proj = root.join("repo");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+
+        let scope = Scope {
+            project: proj,
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let make_snap = |number: u64, repo: &str| GhPrSnapshot {
+            view: PrWatchView {
+                number,
+                repo: repo.into(),
+                title: format!("PR {number}"),
+                url: format!("https://github.com/{repo}/pull/{number}"),
+                state: "OPEN".into(),
+                watching: true,
+                max_wakes: 5,
+                interval_secs: 120,
+                ..Default::default()
+            },
+            head_oid: "sha1".into(),
+            in_merge_queue: false,
+            events: Vec::new(),
+        };
+
+        // 1. P1-04(a): `WatchPr(42)` -> `remove(Some(42))` while registration is in flight -> rejected!
+        let mut store = PrWatchStore::open(&state);
+        let g_42 = store.begin_registration_for(&scope, "t1", Some("#42"));
+        assert!(!store.remove(&scope, "t1", Some(42)).unwrap());
+        assert!(
+            !store.finish_registration_for(&scope, "t1", g_42, Some(42)),
+            "in-flight registration for #42 must be invalidated by targeted StopWatchingPr(Some(42))"
+        );
+        assert!(store.get(&scope, "t1").is_none());
+
+        // 2. P1-04(b): Mismatched poll snapshot (wrong PR number OR wrong repo) STILL advances `next_poll_at`!
+        let spec = PrWatchSpec {
+            pr: Some("900".into()),
+            repo: Some("oxstack/ox".into()),
+            interval_secs: Some(120),
+            max_wakes: Some(5),
+            reset_wakes: false,
+        };
+        let g_ok = store.begin_registration_for(&scope, "t1", spec.pr.as_deref());
+        assert!(store.finish_registration_for(&scope, "t1", g_ok, Some(900)));
+        store
+            .upsert_from_probe(
+                scope.clone(),
+                "t1".into(),
+                g_ok,
+                &spec,
+                make_snap(900, "oxstack/ox"),
+                1_000,
+            )
+            .unwrap();
+
+        // Force the watch to be overdue right now:
+        let key = (scope.clone(), "t1".to_owned());
+        let overdue = Instant::now() - Duration::from_secs(10);
+        store.next_poll.insert(key.clone(), overdue);
+        let jobs = store.due_batch(Instant::now());
+        assert_eq!(jobs.len(), 1);
+
+        // Poll resolves to mismatched PR #901: discarded, yet `next_poll` advances by ~120s!
+        let before_apply = Instant::now();
+        store
+            .apply_poll_results(
+                vec![PollOutcome {
+                    scope: scope.clone(),
+                    thread: "t1".into(),
+                    generation: g_ok,
+                    expected_repo: "oxstack/ox".into(),
+                    expected_number: 900,
+                    snapshot: Ok(make_snap(901, "oxstack/ox")),
+                }],
+                1_060,
+            )
+            .unwrap();
+        assert_eq!(store.get(&scope, "t1").unwrap().number, 900);
+        assert!(
+            store.due_batch(Instant::now()).is_empty(),
+            "overdue watch must not immediately re-poll after discarding a mismatched PR number"
+        );
+        let scheduled = store
+            .next_deadline(before_apply)
+            .expect("watching PR has a next_poll deadline");
+        assert!(
+            scheduled >= before_apply + Duration::from_secs(115),
+            "expected next_poll to advance by 120s interval, got delta {:?}",
+            scheduled.saturating_duration_since(before_apply)
+        );
+
+        // Repeat for mismatched repo (`other/fork#900`):
+        store.next_poll.insert(key, overdue);
+        assert_eq!(store.due_batch(Instant::now()).len(), 1);
+        let before_repo_mismatch = Instant::now();
+        store
+            .apply_poll_results(
+                vec![PollOutcome {
+                    scope: scope.clone(),
+                    thread: "t1".into(),
+                    generation: g_ok,
+                    expected_repo: "oxstack/ox".into(),
+                    expected_number: 900,
+                    snapshot: Ok(make_snap(900, "other/fork")),
+                }],
+                1_120,
+            )
+            .unwrap();
+        assert_eq!(store.get(&scope, "t1").unwrap().repo, "oxstack/ox");
+        assert!(store.due_batch(Instant::now()).is_empty());
+        assert!(
+            store.next_deadline(before_repo_mismatch).unwrap()
+                >= before_repo_mismatch + Duration::from_secs(115)
+        );
+    }
+
+    #[test]
+    fn merge_duplicate_watch_preserves_and_unions_undelivered_pending_wakes() {
+        let scope = Scope {
+            project: PathBuf::from("/work/repo"),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let make_watch = |last_checked_at: i64,
+                          wake_count: u32,
+                          reported: &[&str],
+                          pending: Option<(&str, &[&str], &[&str])>| {
+            StoredPrWatch {
+                scope: scope.clone(),
+                thread: "t1".into(),
+                generation: 7,
+                selector: Some("42".into()),
+                repo_override: Some("oxstack/ox".into()),
+                interval_secs: 90,
+                max_wakes: 5,
+                wake_count,
+                watching: true,
+                paused_reason: None,
+                was_in_merge_queue: false,
+                reported_events: reported.iter().map(|s| (*s).to_owned()).collect(),
+                pending_wake: pending.map(|(id, reasons, keys)| PendingPrWake {
+                    delivery_id: id.to_owned(),
+                    reasons: reasons.iter().map(|s| (*s).to_owned()).collect(),
+                    event_keys: keys.iter().map(|s| (*s).to_owned()).collect(),
+                    created_at: last_checked_at,
+                }),
+                view: PrWatchView {
+                    repo: "oxstack/ox".into(),
+                    number: 42,
+                    url: "https://github.com/oxstack/ox/pull/42".into(),
+                    title: "PR 42".into(),
+                    state: "OPEN".into(),
+                    watching: true,
+                    wake_count,
+                    max_wakes: 5,
+                    interval_secs: 90,
+                    last_checked_at: Some(last_checked_at),
+                    ..Default::default()
+                },
+                extra: Map::new(),
+            }
+        };
+
+        // 1. P1-15 core regression: newer snapshot (`last_checked_at = 2000`, `pending_wake = None`,
+        //    same `wake_count = 0`) merges with older snapshot (`1000`) holding an undelivered `pending_wake`!
+        let older_with_wake = make_watch(
+            1_000,
+            0,
+            &["ev:base", "ev:ci-fail"],
+            Some(("pr-wake:7:oxstack/ox:42:1", &["CI failed"], &["ev:ci-fail"])),
+        );
+        let newer_without_wake = make_watch(2_000, 0, &["ev:base"], None);
+
+        for (a, b) in [
+            (older_with_wake.clone(), newer_without_wake.clone()),
+            (newer_without_wake, older_with_wake),
+        ] {
+            let merged = merge_duplicate_watch(a, b);
+            assert_eq!(merged.view.last_checked_at, Some(2_000));
+            let pw = merged
+                .pending_wake
+                .expect("undelivered pending_wake from older snapshot must be preserved");
+            assert_eq!(pw.reasons, vec!["CI failed"]);
+            assert!(merged.reported_events.contains(&"ev:ci-fail".to_owned()));
+        }
+
+        // 2. Both snapshots hold distinct undelivered `pending_wake` events -> reasons & keys union cleanly!
+        let wake_a = make_watch(
+            1_000,
+            0,
+            &["ev:a"],
+            Some(("pr-wake:7:oxstack/ox:42:1", &["Check A failed"], &["ev:a"])),
+        );
+        let wake_b = make_watch(
+            1_050,
+            0,
+            &["ev:b"],
+            Some(("pr-wake:7:oxstack/ox:42:1", &["Check B failed"], &["ev:b"])),
+        );
+        let merged_both = merge_duplicate_watch(wake_a, wake_b);
+        let pw_both = merged_both.pending_wake.expect("merged pending_wake");
+        assert!(pw_both.reasons.contains(&"Check A failed".to_owned()));
+        assert!(pw_both.reasons.contains(&"Check B failed".to_owned()));
+        assert!(pw_both.event_keys.contains(&"ev:a".to_owned()));
+        assert!(pw_both.event_keys.contains(&"ev:b".to_owned()));
+
+        // 3. `winner.wake_count > loser.wake_count` AND `winner.reported_events` ALREADY included
+        //    the pending event key BEFORE unioning -> completion is proven, so `pending_wake` stays `None`!
+        let before_delivery = make_watch(
+            1_000,
+            0,
+            &["ev:delivered"],
+            Some((
+                "pr-wake:7:oxstack/ox:42:1",
+                &["Delivered failure"],
+                &["ev:delivered"],
+            )),
+        );
+        let after_delivery = make_watch(1_060, 1, &["ev:delivered"], None);
+        let merged_completed = merge_duplicate_watch(before_delivery, after_delivery);
+        assert_eq!(merged_completed.wake_count, 1);
+        assert!(
+            merged_completed.pending_wake.is_none(),
+            "already-completed wake must not be re-queued when completion is proven"
+        );
+
+        // 4. `winner.wake_count > loser.wake_count`, `winner.pending_wake = None`, yet `loser` has
+        //    a pending event key NOT in `winner.reported_events` -> NOT proven complete, preserved!
+        let loser_unseen = make_watch(
+            1_020,
+            0,
+            &["ev:unseen"],
+            Some((
+                "pr-wake:7:oxstack/ox:42:1",
+                &["Unseen failure"],
+                &["ev:unseen"],
+            )),
+        );
+        let winner_other_wake = make_watch(1_060, 1, &["ev:other"], None);
+        let merged_unseen = merge_duplicate_watch(loser_unseen, winner_other_wake);
+        let pw_unseen = merged_unseen.pending_wake.expect(
+            "unseen event must preserve pending_wake even when winner has higher wake_count",
+        );
+        assert_eq!(pw_unseen.reasons, vec!["Unseen failure"]);
+        assert_eq!(pw_unseen.delivery_id, "pr-wake:7:oxstack/ox:42:2");
     }
 }

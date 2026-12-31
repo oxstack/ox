@@ -2312,7 +2312,23 @@ impl Engine {
                             )
                         } else {
                             match worktree_ops.acquire(&state_dir, &project, operation_id.as_deref()) {
-                                crate::repo_config::WorktreeOpTicket::Replay(done) => match done {
+                                Err(err) => (
+                                    None,
+                                    Server::Error {
+                                        id: Some(key),
+                                        message: format!(
+                                            "Could not read worktree operation receipt: {err}"
+                                        ),
+                                    },
+                                ),
+                                Ok(crate::repo_config::WorktreeOpTicket::Replay(done)) => match done {
+                                    crate::repo_config::WorktreeOpOutcome::InFlight { .. } => (
+                                        None,
+                                        Server::Error {
+                                            id: Some(key),
+                                            message: "Previous worktree creation with this operation ID was interrupted while in flight and its outcome on the host is uncertain. Inspect the project's worktrees before starting a fresh operation.".into(),
+                                        },
+                                    ),
                                     crate::repo_config::WorktreeOpOutcome::Created {
                                         path,
                                         branch,
@@ -2359,7 +2375,7 @@ impl Engine {
                                         },
                                     ),
                                 },
-                                crate::repo_config::WorktreeOpTicket::Execute(flight) => {
+                                Ok(crate::repo_config::WorktreeOpTicket::Execute(flight)) => {
                                     let wt_cfg_res = crate::repo_config::parse_worktree_config(&project);
                                     match wt_cfg_res {
                                         Err(cfg_err) if !skip_hooks => (
@@ -2410,6 +2426,21 @@ impl Engine {
                                                         hooks: unapproved,
                                                     },
                                                 )
+                                            } else if let Err(persist_err) = flight.record_in_flight(
+                                                &state_dir,
+                                                "create",
+                                                None,
+                                                now,
+                                            ) {
+                                                (
+                                                    None,
+                                                    Server::Error {
+                                                        id: Some(key),
+                                                        message: format!(
+                                                            "Could not persist write-ahead worktree operation receipt: {persist_err}"
+                                                        ),
+                                                    },
+                                                )
                                             } else {
                                                 match crate::worktrees::create(&project, name.as_deref()) {
                                                     Ok((path, branch, base)) => {
@@ -2430,7 +2461,7 @@ impl Engine {
                                                         } else {
                                                             None
                                                         };
-                                                        flight.finish(
+                                                        let persist_res = flight.finish(
                                                             &state_dir,
                                                             crate::repo_config::WorktreeOpOutcome::Created {
                                                                 path: path.clone(),
@@ -2441,8 +2472,8 @@ impl Engine {
                                                             true,
                                                             now,
                                                         );
-                                                        match hook_err {
-                                                            Some(err) => (
+                                                        match (hook_err, persist_res) {
+                                                            (Some(err), Ok(())) => (
                                                                 Some(path.clone()),
                                                                 Server::Error {
                                                                     id: Some(key),
@@ -2452,7 +2483,27 @@ impl Engine {
                                                                     ),
                                                                 },
                                                             ),
-                                                            None => (
+                                                            (Some(err), Err(pe)) => (
+                                                                Some(path.clone()),
+                                                                Server::Error {
+                                                                    id: Some(key),
+                                                                    message: format!(
+                                                                        "Worktree {} created, setup hook failed ({err}), and receipt persistence failed: {pe}",
+                                                                        path.display()
+                                                                    ),
+                                                                },
+                                                            ),
+                                                            (None, Err(pe)) => (
+                                                                Some(path.clone()),
+                                                                Server::Error {
+                                                                    id: Some(key),
+                                                                    message: format!(
+                                                                        "Worktree {} created, but could not persist operation receipt: {pe}",
+                                                                        path.display()
+                                                                    ),
+                                                                },
+                                                            ),
+                                                            (None, Ok(())) => (
                                                                 Some(path.clone()),
                                                                 Server::Worktree {
                                                                     id: key,
@@ -2464,14 +2515,19 @@ impl Engine {
                                                         }
                                                     }
                                                     Err(message) => {
-                                                        flight.finish(
+                                                        let message = match flight.finish(
                                                             &state_dir,
                                                             crate::repo_config::WorktreeOpOutcome::Failed {
                                                                 message: message.clone(),
                                                             },
-                                                            false,
+                                                            true,
                                                             now,
-                                                        );
+                                                        ) {
+                                                            Ok(()) => message,
+                                                            Err(pe) => format!(
+                                                                "{message} (could not persist failure receipt: {pe})"
+                                                            ),
+                                                        };
                                                         (
                                                             None,
                                                             Server::Error {
@@ -2598,7 +2654,23 @@ impl Engine {
                             )
                         } else {
                             match worktree_ops.acquire(&state_dir, &project, operation_id.as_deref()) {
-                                crate::repo_config::WorktreeOpTicket::Replay(done) => match done {
+                                Err(err) => (
+                                    None,
+                                    Server::Error {
+                                        id: Some(key),
+                                        message: format!(
+                                            "Could not read worktree operation receipt: {err}"
+                                        ),
+                                    },
+                                ),
+                                Ok(crate::repo_config::WorktreeOpTicket::Replay(done)) => match done {
+                                    crate::repo_config::WorktreeOpOutcome::InFlight { .. } => (
+                                        None,
+                                        Server::Error {
+                                            id: Some(key),
+                                            message: "Previous worktree removal with this operation ID was interrupted while in flight and its outcome on the host is uncertain. Inspect the project's worktrees before starting a fresh operation.".into(),
+                                        },
+                                    ),
                                     crate::repo_config::WorktreeOpOutcome::Removed { path } => (
                                         Some(path.clone()),
                                         Server::WorktreeRemoved { id: key, path },
@@ -2621,7 +2693,7 @@ impl Engine {
                                         },
                                     ),
                                 },
-                                crate::repo_config::WorktreeOpTicket::Execute(flight) => {
+                                Ok(crate::repo_config::WorktreeOpTicket::Execute(flight)) => {
                                     let wt_cfg_res = crate::repo_config::parse_worktree_config(&project);
                                     match wt_cfg_res {
                                         Err(cfg_err) if !skip_hooks => (
@@ -2673,6 +2745,21 @@ impl Engine {
                                                         hooks: unapproved,
                                                     },
                                                 )
+                                            } else if let Err(persist_err) = flight.record_in_flight(
+                                                &state_dir,
+                                                "remove",
+                                                Some(&path),
+                                                now,
+                                            ) {
+                                                (
+                                                    None,
+                                                    Server::Error {
+                                                        id: Some(key),
+                                                        message: format!(
+                                                            "Could not persist write-ahead worktree operation receipt: {persist_err}"
+                                                        ),
+                                                    },
+                                                )
                                             } else {
                                                 let cleanup_res = if !skip_hooks
                                                     && let Some(cfg) = &parsed_cfg
@@ -2691,39 +2778,69 @@ impl Engine {
                                                     Ok(())
                                                 };
                                                 match cleanup_res {
-                                                    Err(err) if !force => (
-                                                        None,
-                                                        Server::Error {
-                                                            id: Some(key),
-                                                            message: format!(
-                                                                "Cleanup hook failed before removing worktree (use force or skip hooks): {err}"
+                                                    Err(err) if !force => {
+                                                        let base_msg = format!(
+                                                            "Cleanup hook failed before removing worktree (use force or skip hooks): {err}"
+                                                        );
+                                                        let message = match flight.finish(
+                                                            &state_dir,
+                                                            crate::repo_config::WorktreeOpOutcome::Failed {
+                                                                message: base_msg.clone(),
+                                                            },
+                                                            true,
+                                                            now,
+                                                        ) {
+                                                            Ok(()) => base_msg,
+                                                            Err(pe) => format!(
+                                                                "{base_msg} (could not persist failure receipt: {pe})"
                                                             ),
-                                                        },
-                                                    ),
+                                                        };
+                                                        (
+                                                            None,
+                                                            Server::Error {
+                                                                id: Some(key),
+                                                                message,
+                                                            },
+                                                        )
+                                                    }
                                                     _ => match crate::worktrees::remove(&project, &path, force) {
-                                                        Ok(()) => {
-                                                            flight.finish(
-                                                                &state_dir,
-                                                                crate::repo_config::WorktreeOpOutcome::Removed {
-                                                                    path: path.clone(),
-                                                                },
-                                                                true,
-                                                                now,
-                                                            );
-                                                            (
+                                                        Ok(()) => match flight.finish(
+                                                            &state_dir,
+                                                            crate::repo_config::WorktreeOpOutcome::Removed {
+                                                                path: path.clone(),
+                                                            },
+                                                            true,
+                                                            now,
+                                                        ) {
+                                                            Ok(()) => (
                                                                 Some(path.clone()),
                                                                 Server::WorktreeRemoved { id: key, path },
-                                                            )
-                                                        }
+                                                            ),
+                                                            Err(pe) => (
+                                                                Some(path.clone()),
+                                                                Server::Error {
+                                                                    id: Some(key),
+                                                                    message: format!(
+                                                                        "Worktree {} removed, but could not persist operation receipt: {pe}",
+                                                                        path.display()
+                                                                    ),
+                                                                },
+                                                            ),
+                                                        },
                                                         Err(message) => {
-                                                            flight.finish(
+                                                            let message = match flight.finish(
                                                                 &state_dir,
                                                                 crate::repo_config::WorktreeOpOutcome::Failed {
                                                                     message: message.clone(),
                                                                 },
-                                                                false,
+                                                                true,
                                                                 now,
-                                                            );
+                                                            ) {
+                                                                Ok(()) => message,
+                                                                Err(pe) => format!(
+                                                                    "{message} (could not persist failure receipt: {pe})"
+                                                                ),
+                                                            };
                                                             (
                                                                 None,
                                                                 Server::Error {
@@ -9398,6 +9515,8 @@ mod tests {
                 announced: false,
                 published_to_routines: false,
                 event_id: None,
+                submitted_after: None,
+                baseline_matches: None,
             };
             secondary
                 .ledger
@@ -18939,6 +19058,168 @@ for line in sys.stdin:
             assert!(saved.notes[0].starts_with("OX kept the unreadable projects file as "));
             launched(engine.accept_launch(&thread(&parent, "a"), inherit(Runtime::Codex)));
         }
+
+        #[test]
+        fn second_quota_continuation_crash_after_submitted_does_not_falsely_match_earlier_continuation()
+         {
+            let root = tempfile::tempdir().unwrap();
+            let continuation =
+                "Continue from where the previous turn paused at the subscription usage limit.";
+            let (tx, _rx) = std::sync::mpsc::sync_channel(16);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx.clone()).unwrap();
+            let (scope, _) = scopes(root.path());
+
+            let mut saved_parent = live(&scope, vec![], &[], vec![]).0.state;
+            saved_parent.sessions = vec![view(&scope, "t-quota", "idle", "read_only")];
+            engine
+                .ledger
+                .update(SavedScope::from_state(&saved_parent))
+                .unwrap();
+
+            // Transcript ALREADY contains an earlier identical quota continuation (`q1`)!
+            let existing_history = || {
+                timeline(
+                    &[
+                        ("u1", "user", "Build wave 2"),
+                        ("q1", "user", continuation),
+                        ("a1", "assistant", "Resumed and hit second quota window"),
+                    ],
+                    false,
+                )
+            };
+            let (parent_before_crash, _log1) = live_with(
+                &scope,
+                vec![view(&scope, "t-quota", "idle", "read_only")],
+                vec![("t-quota", existing_history())],
+                vec![],
+            );
+            engine.running.insert(scope.clone(), parent_before_crash);
+
+            engine
+                .quota_resumes
+                .arm(
+                    scope.clone(),
+                    "t-quota".into(),
+                    Some(5_000),
+                    Some((5_000, Some("5h".into()))),
+                    4_000,
+                )
+                .unwrap();
+            let prepared = engine
+                .quota_resumes
+                .prepare_due(5_001, Instant::now())
+                .unwrap();
+            assert_eq!(prepared.len(), 1);
+            let delivery_id = prepared[0]
+                .pending_delivery
+                .as_ref()
+                .unwrap()
+                .delivery_id
+                .clone();
+            assert_eq!(
+                engine
+                    .wake_session_advisory(
+                        &scope,
+                        "t-quota",
+                        continuation.into(),
+                        Some(delivery_id.clone()),
+                    )
+                    .unwrap(),
+                pr_watch::WakeOutcome::Accepted
+            );
+            engine
+                .quota_resumes
+                .complete_delivery(&scope, "t-quota", &delivery_id)
+                .unwrap();
+            assert_eq!(engine.ledger.data.worker_notices.pending.len(), 1);
+            assert!(engine.ledger.data.worker_notices.pending[0].submitted);
+            assert_eq!(
+                engine.ledger.data.worker_notices.pending[0].baseline_matches,
+                Some(1)
+            );
+            assert!(
+                engine.ledger.data.worker_notices.pending[0]
+                    .submitted_after
+                    .is_some()
+            );
+            drop(engine);
+
+            // 1. Restart host where the transcript STILL has only the FIRST quota continuation (`q1`).
+            //    Recovery MUST NOT mistake `q1` for the second delivery — it must re-send `continuation`!
+            let mut restarted = Engine::open(config(root.path()), root.path(), tx.clone()).unwrap();
+            let (reloaded_parent, log_after_crash) = live_with(
+                &scope,
+                vec![view(&scope, "t-quota", "idle", "read_only")],
+                vec![("t-quota", existing_history())],
+                vec![],
+            );
+            restarted.running.insert(scope.clone(), reloaded_parent);
+            restarted.advance_flows().unwrap();
+
+            assert_eq!(
+                restarted.ledger.data.worker_notices.pending.len(),
+                1,
+                "second quota continuation must NOT be dropped as already delivered!"
+            );
+            let sent_actions: Vec<_> = log_after_crash
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(a, _)| {
+                    matches!(
+                        a,
+                        Action::SendText(Some(t), text) if t == "t-quota" && text == continuation
+                    )
+                })
+                .cloned()
+                .collect();
+            assert_eq!(
+                sent_actions.len(),
+                1,
+                "recovery must re-dispatch the undelivered second quota continuation"
+            );
+            drop(restarted);
+
+            // 2. Conversely, if the second continuation DID reach the transcript before restart (`q2` after `a1`),
+            //    restart reconciliation recognizes it (`after > 0` / `2 > 1`) and clears it without resending!
+            let mut restarted_delivered =
+                Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (delivered_parent, log_delivered) = live_with(
+                &scope,
+                vec![view(&scope, "t-quota", "idle", "read_only")],
+                vec![(
+                    "t-quota",
+                    timeline(
+                        &[
+                            ("u1", "user", "Build wave 2"),
+                            ("q1", "user", continuation),
+                            ("a1", "assistant", "Resumed and hit second quota window"),
+                            ("q2", "user", continuation),
+                        ],
+                        false,
+                    ),
+                )],
+                vec![],
+            );
+            restarted_delivered.running.insert(scope, delivered_parent);
+            restarted_delivered.advance_flows().unwrap();
+            assert!(
+                restarted_delivered
+                    .ledger
+                    .data
+                    .worker_notices
+                    .pending
+                    .is_empty(),
+                "once second continuation is present after baseline, reconciliation must clear it"
+            );
+            assert!(
+                log_delivered
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|(a, _)| !matches!(a, Action::SendText(..)))
+            );
+        }
     }
 
     #[test]
@@ -23024,6 +23305,7 @@ for line in sys.stdin:
             pending_wake: Some(pr_watch::PendingPrWake {
                 delivery_id: "pr-watch:oxstack/ox#42:1:ci-fail:test:abcdef0".into(),
                 reasons: vec!["CI check `test` failed".into()],
+                event_keys: vec!["ci-fail:test:abcdef0".into()],
                 created_at: 1_000,
             }),
             view: ox_desk_core::pr_watch::PrWatchView {
@@ -23629,6 +23911,492 @@ for line in sys.stdin:
             }
             other => panic!("expected idempotent Server::Worktree replay, got {other:?}"),
         }
+
+        mailbox.send(Message::Stop).unwrap();
+        host.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn pr_watch_superseded_and_targeted_cancelled_registrations_return_error_and_never_install() {
+        let root = tempfile::tempdir().unwrap();
+        let root_canon = root.path().canonicalize().unwrap();
+        let state_dir = root_canon.join("state");
+        let project = root_canon.join("proj");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+
+        let scope = Scope {
+            project: project.clone(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: root_canon.join("desktop"),
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let (tx, _rx) = std::sync::mpsc::sync_channel(32);
+        let mut engine = Engine::open(config, &state_dir, tx).unwrap();
+
+        let (peer, frames) = crate::transport::test_peer();
+        engine.clients.insert(
+            1,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: Some(wire::VERSION),
+                prepared: None,
+                subscription: Some(Some(scope.clone())),
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+
+        let drain_reply_for = |req_id: &str| -> Server {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let raw = frames
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("expected reply frame");
+                let frame: Server = serde_json::from_slice(&raw).unwrap();
+                match &frame {
+                    Server::Ack { id } if id == req_id => return frame,
+                    Server::Error { id: Some(id), .. } if id == req_id => return frame,
+                    _ => continue,
+                }
+            }
+        };
+
+        let make_snap = |number: u64| pr_watch::GhPrSnapshot {
+            view: ox_desk_core::pr_watch::PrWatchView {
+                repo: "oxstack/ox".into(),
+                number,
+                url: format!("https://github.com/oxstack/ox/pull/{number}"),
+                title: format!("PR {number}"),
+                state: "OPEN".into(),
+                watching: true,
+                max_wakes: 5,
+                interval_secs: 90,
+                ..Default::default()
+            },
+            head_oid: format!("sha-{number}"),
+            in_merge_queue: false,
+            events: Vec::new(),
+        };
+
+        // 1. P1-04(a): `WatchPr(42)` -> `StopWatchingPr(Some(42))` before probe finishes
+        //    (when no watch exists yet) -> probe completes and MUST NOT install PR 42!
+        let spec_42 = ox_desk_core::pr_watch::PrWatchSpec {
+            pr: Some("42".into()),
+            repo: Some("oxstack/ox".into()),
+            interval_secs: Some(90),
+            max_wakes: Some(5),
+            reset_wakes: false,
+        };
+        let g_cancel =
+            engine
+                .pr_watches
+                .begin_registration_for(&scope, "t1", spec_42.pr.as_deref());
+        engine
+            .request(
+                1,
+                Client::Act {
+                    id: "stop-42".into(),
+                    scope: scope.clone(),
+                    action: Action::StopWatchingPr("t1".into(), Some(42)),
+                    approval: None,
+                },
+            )
+            .unwrap();
+        assert!(matches!(drain_reply_for("stop-42"), Server::Ack { .. }));
+
+        engine
+            .finish_pr_watch_async(pr_watch::PrWatchAsync::Watched {
+                scope: scope.clone(),
+                thread: "t1".into(),
+                generation: g_cancel,
+                spec: spec_42.clone(),
+                reply: pr_watch::WatchReply::Client {
+                    client_id: 1,
+                    req_id: "watch-42-cancelled".into(),
+                },
+                result: Box::new(Ok(make_snap(42))),
+            })
+            .unwrap();
+        match drain_reply_for("watch-42-cancelled") {
+            Server::Error { message, .. } => assert!(
+                message.contains("superseded") || message.contains("cancelled"),
+                "unexpected cancellation error: {message}"
+            ),
+            other => panic!("expected Server::Error for cancelled WatchPr(42), got {other:?}"),
+        }
+        assert!(
+            engine.pr_watches.get(&scope, "t1").is_none(),
+            "PR 42 must NOT be installed after targeted StopWatchingPr(Some(42))"
+        );
+
+        // Also test branch/default selector (`pr: None`) resolving to PR 42 after `StopWatchingPr(Some(42))`:
+        let spec_branch = ox_desk_core::pr_watch::PrWatchSpec {
+            pr: None,
+            ..spec_42.clone()
+        };
+        let g_branch =
+            engine
+                .pr_watches
+                .begin_registration_for(&scope, "t1", spec_branch.pr.as_deref());
+        engine
+            .request(
+                1,
+                Client::Act {
+                    id: "stop-42-branch".into(),
+                    scope: scope.clone(),
+                    action: Action::StopWatchingPr("t1".into(), Some(42)),
+                    approval: None,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            drain_reply_for("stop-42-branch"),
+            Server::Ack { .. }
+        ));
+        engine
+            .finish_pr_watch_async(pr_watch::PrWatchAsync::Watched {
+                scope: scope.clone(),
+                thread: "t1".into(),
+                generation: g_branch,
+                spec: spec_branch,
+                reply: pr_watch::WatchReply::Client {
+                    client_id: 1,
+                    req_id: "watch-branch-cancelled".into(),
+                },
+                result: Box::new(Ok(make_snap(42))),
+            })
+            .unwrap();
+        assert!(matches!(
+            drain_reply_for("watch-branch-cancelled"),
+            Server::Error { .. }
+        ));
+        assert!(engine.pr_watches.get(&scope, "t1").is_none());
+
+        // 2. P1-03: Superseded `WatchPr` request (even after a newer watch IS installed!)
+        //    MUST receive `Server::Error`, NEVER `Server::Ack`!
+        let spec_99 = ox_desk_core::pr_watch::PrWatchSpec {
+            pr: Some("99".into()),
+            ..spec_42.clone()
+        };
+        let g1 = engine
+            .pr_watches
+            .begin_registration_for(&scope, "t1", spec_42.pr.as_deref());
+        let g2 = engine
+            .pr_watches
+            .begin_registration_for(&scope, "t1", spec_99.pr.as_deref());
+        // Newer probe g2 finishes first and installs PR #99:
+        engine
+            .finish_pr_watch_async(pr_watch::PrWatchAsync::Watched {
+                scope: scope.clone(),
+                thread: "t1".into(),
+                generation: g2,
+                spec: spec_99,
+                reply: pr_watch::WatchReply::Client {
+                    client_id: 1,
+                    req_id: "watch-99-current".into(),
+                },
+                result: Box::new(Ok(make_snap(99))),
+            })
+            .unwrap();
+        assert!(matches!(
+            drain_reply_for("watch-99-current"),
+            Server::Ack { .. }
+        ));
+        assert_eq!(engine.pr_watches.get(&scope, "t1").unwrap().number, 99);
+
+        // Now older superseded probe g1 completes: must receive `Server::Error` (not `Server::Ack`)
+        // and leave PR #99 installed!
+        engine
+            .finish_pr_watch_async(pr_watch::PrWatchAsync::Watched {
+                scope: scope.clone(),
+                thread: "t1".into(),
+                generation: g1,
+                spec: spec_42.clone(),
+                reply: pr_watch::WatchReply::Client {
+                    client_id: 1,
+                    req_id: "watch-42-superseded".into(),
+                },
+                result: Box::new(Ok(make_snap(42))),
+            })
+            .unwrap();
+        match drain_reply_for("watch-42-superseded") {
+            Server::Error { message, .. } => assert!(
+                message.contains("superseded"),
+                "expected superseded error message, got: {message}"
+            ),
+            other => panic!("superseded WatchPr must receive Server::Error, got {other:?}"),
+        }
+        assert_eq!(engine.pr_watches.get(&scope, "t1").unwrap().number, 99);
+
+        // 3. Targeted `StopWatchingPr(Some(42))` while PR #99 is already installed and `WatchPr(42)`
+        //    is in-flight cancels the pending `#42` probe without removing `#99`!
+        let g3 = engine
+            .pr_watches
+            .begin_registration_for(&scope, "t1", spec_42.pr.as_deref());
+        engine
+            .request(
+                1,
+                Client::Act {
+                    id: "stop-pending-42".into(),
+                    scope: scope.clone(),
+                    action: Action::StopWatchingPr("t1".into(), Some(42)),
+                    approval: None,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            drain_reply_for("stop-pending-42"),
+            Server::Ack { .. }
+        ));
+        assert_eq!(engine.pr_watches.get(&scope, "t1").unwrap().number, 99);
+        engine
+            .finish_pr_watch_async(pr_watch::PrWatchAsync::Watched {
+                scope: scope.clone(),
+                thread: "t1".into(),
+                generation: g3,
+                spec: spec_42,
+                reply: pr_watch::WatchReply::Client {
+                    client_id: 1,
+                    req_id: "watch-42-after-99".into(),
+                },
+                result: Box::new(Ok(make_snap(42))),
+            })
+            .unwrap();
+        assert!(matches!(
+            drain_reply_for("watch-42-after-99"),
+            Server::Error { .. }
+        ));
+        assert_eq!(engine.pr_watches.get(&scope, "t1").unwrap().number, 99);
+    }
+
+    #[test]
+    fn write_ahead_in_flight_worktree_receipt_refuses_duplicate_retry_and_propagates_save_errors() {
+        const WAIT: Duration = Duration::from_secs(30);
+        let root = tempfile::tempdir().unwrap();
+        let root_canon = root.path().canonicalize().unwrap();
+        let state_dir = root_canon.join("state");
+        let project = root_canon.join("repo");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "test@ox.local"][..],
+            &["config", "user.name", "OX Test"][..],
+            &["commit", "--allow-empty", "-q", "-m", "init"][..],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&project)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let hook_log = root_canon.join("hook-runs.log");
+        std::fs::write(
+            project.join("codeox.toml"),
+            format!(
+                "[worktrees]\nsetup = [\"printf 'setup\\\\n' >> '{}'\"]\ncleanup = [\"printf 'cleanup\\\\n' >> '{}'\"]\n",
+                hook_log.display(),
+                hook_log.display()
+            ),
+        )
+        .unwrap();
+        let wt_cfg = crate::repo_config::parse_worktree_config(&project)
+            .unwrap()
+            .unwrap();
+        let setup_sha = wt_cfg.setup_hooks[0].sha256.clone();
+        let cleanup_sha = wt_cfg.cleanup_hooks[0].sha256.clone();
+        crate::repo_config::approve_declared_repo_digests(
+            &project,
+            &state_dir,
+            &[setup_sha, cleanup_sha],
+            1_000,
+        )
+        .unwrap();
+
+        crate::projects::edit(
+            &state_dir,
+            wire::ProjectEdit::Create {
+                name: "Repo".into(),
+                repository: None,
+                folders: vec![project.clone()],
+            },
+        )
+        .unwrap();
+        let desktop_dir = root_canon.join("desktop");
+
+        // 1. Write-ahead persistence error MUST abort BEFORE running Git or setup hooks!
+        let blocker_dir = state_dir.join(crate::repo_config::WORKTREE_OPS_FILE);
+        std::fs::create_dir_all(blocker_dir.join("nested")).unwrap();
+
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+            desktop: desktop_dir,
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(32);
+        let mailbox = tx.clone();
+        let mut engine = Engine::open(config, &state_dir, tx).unwrap();
+        let (peer, frames) = crate::transport::test_peer();
+        engine.clients.insert(
+            1,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: None,
+                prepared: None,
+                subscription: None,
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        let host = std::thread::spawn(move || engine.serve(rx));
+        let ask = |client: Client| {
+            mailbox.send(Message::Request(1, Box::new(client))).unwrap();
+            serde_json::from_slice::<Server>(&frames.recv_timeout(WAIT).expect("reply")).unwrap()
+        };
+        assert!(matches!(
+            ask(Client::Hello {
+                version: wire::VERSION
+            }),
+            Server::Hello { .. }
+        ));
+
+        match ask(Client::NewWorktree {
+            id: "blocked-persist".into(),
+            project: project.clone(),
+            name: Some("must-not-run".into()),
+            approved_hooks: Vec::new(),
+            skip_hooks: false,
+            operation_id: Some("op-persist-err".into()),
+        }) {
+            Server::Error { message, .. } => assert!(
+                message.contains("receipt"),
+                "expected receipt persistence error, got: {message}"
+            ),
+            other => panic!("expected Server::Error when receipt write fails, got {other:?}"),
+        }
+        assert!(
+            !hook_log.exists(),
+            "setup hook must NEVER run if write-ahead receipt persistence failed"
+        );
+        assert_eq!(crate::worktrees::list(&project).unwrap().len(), 1);
+        std::fs::remove_dir_all(&blocker_dir).unwrap();
+
+        // 2. Normal create (`op-create-1`) succeeds once and runs setup hook once.
+        let wt_path = match ask(Client::NewWorktree {
+            id: "create-ok".into(),
+            project: project.clone(),
+            name: Some("feat-wt".into()),
+            approved_hooks: Vec::new(),
+            skip_hooks: false,
+            operation_id: Some("op-create-1".into()),
+        }) {
+            Server::Worktree { path, .. } => path,
+            other => panic!("expected Server::Worktree, got {other:?}"),
+        };
+        assert_eq!(std::fs::read_to_string(&hook_log).unwrap(), "setup\n");
+
+        // 3. Simulate crash mid-create (`op-crashed-create`) and mid-remove (`op-crashed-remove`)
+        //    leaving `InFlight` receipts in `worktree-ops-v1.json`:
+        {
+            let crash_coord =
+                std::sync::Arc::new(crate::repo_config::WorktreeOpCoordinator::default());
+            let crate::repo_config::WorktreeOpTicket::Execute(g1) = crash_coord
+                .acquire(&state_dir, &project, Some("op-crashed-create"))
+                .unwrap()
+            else {
+                panic!("expected Execute");
+            };
+            g1.record_in_flight(&state_dir, "create", None, 2_000)
+                .unwrap();
+            drop(g1);
+
+            let crate::repo_config::WorktreeOpTicket::Execute(g2) = crash_coord
+                .acquire(&state_dir, &project, Some("op-crashed-remove"))
+                .unwrap()
+            else {
+                panic!("expected Execute");
+            };
+            g2.record_in_flight(&state_dir, "remove", Some(&wt_path), 2_001)
+                .unwrap();
+            drop(g2);
+        }
+
+        // Retrying `NewWorktree` with `op-crashed-create` refuses duplicate execution & surfaces uncertainty!
+        match ask(Client::NewWorktree {
+            id: "retry-crashed-create".into(),
+            project: project.clone(),
+            name: Some("feat-wt".into()),
+            approved_hooks: Vec::new(),
+            skip_hooks: false,
+            operation_id: Some("op-crashed-create".into()),
+        }) {
+            Server::Error { message, .. } => assert!(
+                message.contains("uncertain") && message.contains("worktrees"),
+                "expected uncertain-outcome guidance, got: {message}"
+            ),
+            other => {
+                panic!("expected uncertain Server::Error on crashed create retry, got {other:?}")
+            }
+        }
+        assert_eq!(
+            crate::worktrees::list(&project).unwrap().len(),
+            2,
+            "crashed create retry must NEVER create a duplicate -2 worktree"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&hook_log).unwrap(),
+            "setup\n",
+            "crashed create retry must NEVER re-run setup hooks"
+        );
+
+        // Retrying `RemoveWorktree` with `op-crashed-remove` refuses duplicate execution & surfaces uncertainty!
+        match ask(Client::RemoveWorktree {
+            id: "retry-crashed-remove".into(),
+            project: project.clone(),
+            path: wt_path.clone(),
+            force: true,
+            approved_hooks: Vec::new(),
+            skip_hooks: false,
+            operation_id: Some("op-crashed-remove".into()),
+        }) {
+            Server::Error { message, .. } => assert!(
+                message.contains("uncertain") && message.contains("worktrees"),
+                "expected uncertain-outcome guidance, got: {message}"
+            ),
+            other => {
+                panic!("expected uncertain Server::Error on crashed remove retry, got {other:?}")
+            }
+        }
+        assert!(
+            wt_path.is_dir(),
+            "crashed remove retry must NOT remove the worktree behind the scenes"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&hook_log).unwrap(),
+            "setup\n",
+            "crashed remove retry must NEVER re-run cleanup hooks"
+        );
 
         mailbox.send(Message::Stop).unwrap();
         host.join().unwrap().unwrap();

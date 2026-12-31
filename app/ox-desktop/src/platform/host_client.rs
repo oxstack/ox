@@ -83,12 +83,43 @@ fn remote_read<T>(
 /// Like [`remote_read`], ensuring `project` was listed in the link's `Hello`.
 /// A newly created project or worktree not in the pooled `Hello` runs on a
 /// fresh link and retires the older pooled link for future reads.
+///
+/// Pass `retry = false` for non-idempotent side-effectful commands (such as
+/// `Client::RunProjectAction`) so a connection lost after the request was sent
+/// never re-executes the command on a second connection.
 fn remote_read_project<T>(
     host: &super::hosts::SavedHost,
     project: &Path,
     run: impl Fn(&ReadLink<RemoteHello>) -> io::Result<T>,
 ) -> io::Result<T> {
-    if let Some(result) = remote_read(host, true, |link| {
+    remote_project_request(host, project, true, run)
+}
+
+fn remote_project_request<T>(
+    host: &super::hosts::SavedHost,
+    project: &Path,
+    retry: bool,
+    run: impl Fn(&ReadLink<RemoteHello>) -> io::Result<T>,
+) -> io::Result<T> {
+    run_remote_project_on_pool(
+        &REMOTE_READ_LINKS,
+        host.pairing_id(),
+        project,
+        retry,
+        || open_remote_read_link(host),
+        run,
+    )
+}
+
+fn run_remote_project_on_pool<T>(
+    pool: &read_link::Pool<RemoteHello>,
+    pairing_id: &str,
+    project: &Path,
+    retry: bool,
+    open: impl Fn() -> io::Result<ReadLink<RemoteHello>>,
+    run: impl Fn(&ReadLink<RemoteHello>) -> io::Result<T>,
+) -> io::Result<T> {
+    if let Some(result) = pool.with(pairing_id, retry, &open, |link| {
         if link.hello.projects.iter().any(|known| known == project) {
             run(link).map(Some)
         } else {
@@ -97,16 +128,72 @@ fn remote_read_project<T>(
     })? {
         return Ok(result);
     }
-    let once = open_remote_read_link(host)?;
+    let once = open()?;
     let now_listed = once.hello.projects.iter().any(|known| known == project);
     let result = run(&once);
     once.close();
     if now_listed {
-        REMOTE_READ_LINKS.retire_if(host.pairing_id(), |hello| {
+        pool.retire_if(pairing_id, |hello| {
             !hello.projects.iter().any(|known| known == project)
         });
     }
     result
+}
+
+fn map_uncertain_project_action_error(action: &str, err: io::Error) -> io::Error {
+    if err.kind() != io::ErrorKind::NotConnected && is_interrupted_worktree_transport(&err) {
+        io::Error::new(
+            err.kind(),
+            format!(
+                "Connection interrupted while running project action '{action}' — its outcome on the host is uncertain. Check the project state before running it again."
+            ),
+        )
+    } else {
+        err
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_remote_project_action_on_pool(
+    pool: &read_link::Pool<RemoteHello>,
+    pairing_id: &str,
+    open: impl Fn() -> io::Result<ReadLink<RemoteHello>>,
+    project: PathBuf,
+    checkout: Option<PathBuf>,
+    action: String,
+    automatic: bool,
+    approved_sha256: Option<String>,
+    timeout: Duration,
+) -> io::Result<ox_desk_core::host_protocol::ProjectActionOutcome> {
+    let action_label = action.clone();
+    run_remote_project_on_pool(pool, pairing_id, &project, false, open, |link| {
+        if !link
+            .hello
+            .caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::PROJECT_ACTIONS_CAPABILITY)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Update OX on this host to run repository actions.",
+            ));
+        }
+        let id = remote_request_id("desktop-project-action")?;
+        let frame = Client::RunProjectAction {
+            id: id.clone(),
+            project: project.clone(),
+            checkout: checkout.clone(),
+            action: action.clone(),
+            automatic,
+            approved_sha256: approved_sha256.clone(),
+        };
+        link.request_with_timeout(&frame, &id, timeout, |frame| match frame {
+            Server::ProjectActionResult { outcome, .. } => Some(Ok(outcome)),
+            Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+            _ => None,
+        })
+    })
+    .map_err(|err| map_uncertain_project_action_error(&action_label, err))
 }
 
 fn scope_reachable_from_hello(projects: &[PathBuf], routes: &[Route], scope: &Scope) -> bool {
@@ -1226,7 +1313,7 @@ impl HostLink {
             if let Self::Remote(host) = self {
                 let name = name.map(str::to_owned);
                 let op_id = operation_id.clone();
-                remote_read_project(host, project, move |link| {
+                remote_project_request(host, project, false, move |link| {
                     if !link
                         .hello
                         .caps
@@ -1392,7 +1479,7 @@ impl HostLink {
     ) -> io::Result<WorktreeRemoveOutcome> {
         let rpc_res = if let Self::Remote(host) = self {
             let op_id = operation_id.clone();
-            remote_read_project(host, project, move |link| {
+            remote_project_request(host, project, false, move |link| {
                 if !link
                     .hello
                     .caps
@@ -1482,38 +1569,17 @@ impl HostLink {
         approved_sha256: Option<String>,
     ) -> io::Result<ox_desk_core::host_protocol::ProjectActionOutcome> {
         if let Self::Remote(host) = self {
-            return remote_read_project(host, &project, |link| {
-                if !link
-                    .hello
-                    .caps
-                    .iter()
-                    .any(|c| c == ox_desk_core::host_protocol::PROJECT_ACTIONS_CAPABILITY)
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "Update OX on this host to run repository actions.",
-                    ));
-                }
-                let id = remote_request_id("desktop-project-action")?;
-                let frame = Client::RunProjectAction {
-                    id: id.clone(),
-                    project: project.clone(),
-                    checkout: checkout.clone(),
-                    action: action.clone(),
-                    automatic,
-                    approved_sha256: approved_sha256.clone(),
-                };
-                link.request_with_timeout(
-                    &frame,
-                    &id,
-                    Duration::from_secs(300),
-                    |frame| match frame {
-                        Server::ProjectActionResult { outcome, .. } => Some(Ok(outcome)),
-                        Server::Error { message, .. } => Some(Err(io::Error::other(message))),
-                        _ => None,
-                    },
-                )
-            });
+            return run_remote_project_action_on_pool(
+                &REMOTE_READ_LINKS,
+                host.pairing_id(),
+                || open_remote_read_link(host),
+                project,
+                checkout,
+                action,
+                automatic,
+                approved_sha256,
+                Duration::from_secs(300),
+            );
         }
         let (mut input, mut stream, caps, _) = self.handshake()?;
         if !caps
@@ -1525,6 +1591,7 @@ impl HostLink {
                 "Update OX on this host to run repository actions.",
             ));
         }
+        let action_label = action.clone();
         stream.set_read_timeout(Some(Duration::from_secs(300)))?;
         write_frame(
             &mut stream,
@@ -1537,7 +1604,9 @@ impl HostLink {
                 approved_sha256,
             },
         )?;
-        match read_frame(&mut input)? {
+        match read_frame(&mut input)
+            .map_err(|e| map_uncertain_project_action_error(&action_label, e))?
+        {
             Server::ProjectActionResult { outcome, .. } => Ok(outcome),
             Server::Error { message, .. } => Err(io::Error::other(message)),
             _ => Err(io::Error::other(
@@ -2786,5 +2855,125 @@ mod process_monitor_tests {
                 route: Route::CODEX_SUBSCRIPTION,
             }
         ));
+    }
+
+    #[test]
+    fn remote_run_project_action_never_auto_retries_after_dropped_or_timed_out_reply() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let project = PathBuf::from("/work/repo");
+        for drop_connection in [true, false] {
+            let pool = read_link::Pool::<RemoteHello>::new();
+            let action_executions = Arc::new(AtomicUsize::new(0));
+            let opened = Arc::new(AtomicUsize::new(0));
+            let proj_for_open = project.clone();
+            let exec_for_open = Arc::clone(&action_executions);
+            let opened_for_open = Arc::clone(&opened);
+
+            let open = move || {
+                let conn_num = opened_for_open.fetch_add(1, Ordering::SeqCst) + 1;
+                let exec = Arc::clone(&exec_for_open);
+                let proj = proj_for_open.clone();
+                let (client, host_sock) = UnixStream::pair().unwrap();
+                thread::spawn(move || {
+                    let input = BufReader::new(host_sock.try_clone().unwrap());
+                    let mut out = host_sock;
+                    for line in input.lines() {
+                        let Ok(line) = line else { break };
+                        let Ok(frame) = serde_json::from_str::<Client>(&line) else {
+                            continue;
+                        };
+                        match frame {
+                            Client::Worktrees { id, .. } => {
+                                let mut buf = serde_json::to_vec(&Server::Worktrees {
+                                    id,
+                                    worktrees: Vec::new(),
+                                })
+                                .unwrap();
+                                buf.push(b'\n');
+                                let _ = out.write_all(&buf);
+                            }
+                            Client::RunProjectAction { id, action, .. } => {
+                                exec.fetch_add(1, Ordering::SeqCst);
+                                if conn_num == 1 {
+                                    if drop_connection {
+                                        let _ = out.shutdown(Shutdown::Both);
+                                        break;
+                                    }
+                                    // Otherwise stay silent so the client times out!
+                                    continue;
+                                }
+                                let mut buf = serde_json::to_vec(&Server::ProjectActionResult {
+                                    id,
+                                    project: proj.clone(),
+                                    action,
+                                    outcome:
+                                        ox_desk_core::host_protocol::ProjectActionOutcome::Completed {
+                                            exit_code: Some(0),
+                                            output: None,
+                                            host: None,
+                                            duration_ms: 1,
+                                        },
+                                })
+                                .unwrap();
+                                buf.push(b'\n');
+                                let _ = out.write_all(&buf);
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                let input = BufReader::new(client.try_clone().unwrap());
+                ReadLink::start(
+                    client,
+                    input,
+                    RemoteHello {
+                        caps: vec![ox_desk_core::host_protocol::PROJECT_ACTIONS_CAPABILITY.into()],
+                        projects: vec![proj_for_open.clone()],
+                    },
+                )
+            };
+
+            // Warm the pooled link first so `RunProjectAction` executes on a reused (`!fresh`) link.
+            run_remote_project_on_pool(&pool, "paired-host", &project, true, &open, |link| {
+                link.request(
+                    &Client::Worktrees {
+                        id: "warm".into(),
+                        project: project.clone(),
+                    },
+                    "warm",
+                    |frame| match frame {
+                        Server::Worktrees { .. } => Some(Ok(())),
+                        _ => None,
+                    },
+                )
+            })
+            .unwrap();
+            assert_eq!(opened.load(Ordering::SeqCst), 1);
+
+            let err = run_remote_project_action_on_pool(
+                &pool,
+                "paired-host",
+                &open,
+                project.clone(),
+                None,
+                "migrate".into(),
+                false,
+                None,
+                Duration::from_millis(120),
+            )
+            .unwrap_err();
+
+            assert_eq!(
+                action_executions.load(Ordering::SeqCst),
+                1,
+                "RunProjectAction must NEVER auto-retry after lost reply (drop_connection={drop_connection})"
+            );
+            assert_eq!(opened.load(Ordering::SeqCst), 1);
+            assert!(
+                err.to_string().contains("uncertain"),
+                "expected explicit uncertain-outcome error, got: {err}"
+            );
+        }
     }
 }

@@ -291,7 +291,7 @@ struct WorktreeOpsSidecar {
     #[serde(default = "default_version")]
     version: u32,
     #[serde(default)]
-    receipts: Vec<WorktreeOpRecord>,
+    receipts: Vec<Value>,
     #[serde(flatten)]
     extra: Map<String, Value>,
 }
@@ -299,6 +299,12 @@ struct WorktreeOpsSidecar {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub(crate) enum WorktreeOpOutcome {
+    InFlight {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<PathBuf>,
+    },
     Created {
         path: PathBuf,
         branch: String,
@@ -314,15 +320,90 @@ pub(crate) enum WorktreeOpOutcome {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+impl WorktreeOpOutcome {
+    pub(crate) fn is_in_flight(&self) -> bool {
+        matches!(self, Self::InFlight { .. })
+    }
+}
+
+const KNOWN_WORKTREE_RECEIPT_KEYS: &[&str] = &[
+    "project",
+    "operation_id",
+    "finished_at",
+    "outcome",
+    "kind",
+    "target",
+    "path",
+    "branch",
+    "base",
+    "hook_error",
+    "message",
+];
+
+#[derive(Clone, Debug)]
 struct WorktreeOpRecord {
     project: PathBuf,
     operation_id: String,
     finished_at: i64,
-    #[serde(flatten)]
     outcome: WorktreeOpOutcome,
-    #[serde(flatten)]
     extra: Map<String, Value>,
+}
+
+impl WorktreeOpRecord {
+    fn matches_key_in_value(val: &Value, canonical_project: &Path, operation_id: &str) -> bool {
+        let Some(obj) = val.as_object() else {
+            return false;
+        };
+        obj.get("project")
+            .and_then(Value::as_str)
+            .is_some_and(|p| Path::new(p) == canonical_project)
+            && obj.get("operation_id").and_then(Value::as_str) == Some(operation_id)
+    }
+
+    fn from_value(val: &Value) -> Option<Self> {
+        let obj = val.as_object()?;
+        let project = PathBuf::from(obj.get("project")?.as_str()?);
+        let operation_id = obj.get("operation_id")?.as_str()?.to_owned();
+        let finished_at = obj.get("finished_at").and_then(Value::as_i64).unwrap_or(0);
+        let outcome: WorktreeOpOutcome = serde_json::from_value(val.clone()).ok()?;
+        let mut extra = Map::new();
+        for (k, v) in obj {
+            if !KNOWN_WORKTREE_RECEIPT_KEYS.contains(&k.as_str()) {
+                extra.insert(k.clone(), v.clone());
+            }
+        }
+        Some(Self {
+            project,
+            operation_id,
+            finished_at,
+            outcome,
+            extra,
+        })
+    }
+
+    fn to_value(&self) -> io::Result<Value> {
+        let mut obj = self.extra.clone();
+        for &k in KNOWN_WORKTREE_RECEIPT_KEYS {
+            obj.remove(k);
+        }
+        obj.insert(
+            "project".into(),
+            serde_json::to_value(&self.project).map_err(io::Error::other)?,
+        );
+        obj.insert(
+            "operation_id".into(),
+            Value::String(self.operation_id.clone()),
+        );
+        obj.insert("finished_at".into(), Value::Number(self.finished_at.into()));
+        if let Value::Object(outcome_map) =
+            serde_json::to_value(&self.outcome).map_err(io::Error::other)?
+        {
+            for (k, v) in outcome_map {
+                obj.insert(k, v);
+            }
+        }
+        Ok(Value::Object(obj))
+    }
 }
 
 #[derive(Default)]
@@ -342,34 +423,70 @@ pub(crate) struct WorktreeOpFlightGuard {
 }
 
 impl WorktreeOpFlightGuard {
+    /// Persist a write-ahead `InFlight` receipt BEFORE executing any Git or hook side
+    /// effects so a crash or disconnect mid-operation never permits an automatic retry
+    /// with the same `operation_id` to create a duplicate suffix or re-run hooks.
+    pub(crate) fn record_in_flight(
+        &self,
+        state_dir: &Path,
+        kind: &str,
+        target: Option<&Path>,
+        now_unix: i64,
+    ) -> io::Result<()> {
+        let Some(key) = &self.key else {
+            return Ok(());
+        };
+        persist_worktree_op_receipt(
+            state_dir,
+            &key.0,
+            &key.1,
+            WorktreeOpOutcome::InFlight {
+                kind: kind.to_owned(),
+                target: target.map(Path::to_path_buf),
+            },
+            now_unix,
+        )
+    }
+
     pub(crate) fn finish(
         mut self,
         state_dir: &Path,
         outcome: WorktreeOpOutcome,
         persist_receipt: bool,
         now_unix: i64,
-    ) {
+    ) -> io::Result<()> {
+        let mut persist_res = Ok(());
         if let Some(key) = self.key.take() {
             if persist_receipt {
-                let _ = persist_worktree_op_receipt(
+                persist_res = persist_worktree_op_receipt(
                     state_dir,
                     &key.0,
                     &key.1,
                     outcome.clone(),
                     now_unix,
                 );
+                if let Err(ref err) = persist_res {
+                    ox_host_service::errlog::record(&format!(
+                        "failed to persist worktree operation receipt for {} ({}): {err}",
+                        key.0.display(),
+                        key.1
+                    ));
+                }
             }
             let mut guard = self
                 .coordinator
                 .in_flight
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            if let Some(slot) = guard.get_mut(&key) {
+            if persist_res.is_ok()
+                && let Some(slot) = guard.get_mut(&key)
+            {
                 *slot = Some(outcome);
             }
             self.coordinator.wake.notify_all();
             guard.remove(&key);
         }
+        persist_res
     }
 }
 
@@ -393,41 +510,35 @@ impl WorktreeOpCoordinator {
         state_dir: &Path,
         canonical_project: &Path,
         operation_id: Option<&str>,
-    ) -> WorktreeOpTicket {
+    ) -> io::Result<WorktreeOpTicket> {
         let Some(op_id) = operation_id.map(str::trim).filter(|s| !s.is_empty()) else {
-            return WorktreeOpTicket::Execute(WorktreeOpFlightGuard {
+            return Ok(WorktreeOpTicket::Execute(WorktreeOpFlightGuard {
                 coordinator: self.clone(),
                 key: None,
-            });
+            }));
         };
-        if let Some(done) = read_worktree_op_receipt(state_dir, canonical_project, op_id) {
-            return WorktreeOpTicket::Replay(done);
-        }
         let key = (canonical_project.to_path_buf(), op_id.to_owned());
         let mut guard = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
         loop {
             if let Some(maybe_done) = guard.get(&key) {
                 if let Some(done) = maybe_done.clone() {
-                    return WorktreeOpTicket::Replay(done);
+                    return Ok(WorktreeOpTicket::Replay(done));
                 }
                 guard = self
                     .wake
                     .wait_timeout(guard, Duration::from_millis(100))
                     .unwrap_or_else(|p| p.into_inner())
                     .0;
-                if let Some(done) = read_worktree_op_receipt(state_dir, canonical_project, op_id) {
-                    return WorktreeOpTicket::Replay(done);
-                }
                 continue;
             }
-            if let Some(done) = read_worktree_op_receipt(state_dir, canonical_project, op_id) {
-                return WorktreeOpTicket::Replay(done);
+            if let Some(existing) = read_worktree_op_receipt(state_dir, canonical_project, op_id)? {
+                return Ok(WorktreeOpTicket::Replay(existing));
             }
             guard.insert(key.clone(), None);
-            return WorktreeOpTicket::Execute(WorktreeOpFlightGuard {
+            return Ok(WorktreeOpTicket::Execute(WorktreeOpFlightGuard {
                 coordinator: self.clone(),
                 key: Some(key),
-            });
+            }));
         }
     }
 }
@@ -436,15 +547,35 @@ fn read_worktree_op_receipt(
     state_dir: &Path,
     canonical_project: &Path,
     operation_id: &str,
-) -> Option<WorktreeOpOutcome> {
+) -> io::Result<Option<WorktreeOpOutcome>> {
     let path = state_dir.join(WORKTREE_OPS_FILE);
-    let bytes = fs::read(&path).ok()?;
-    let sidecar: WorktreeOpsSidecar = serde_json::from_slice(&bytes).ok()?;
-    sidecar
-        .receipts
-        .into_iter()
-        .find(|r| r.project == canonical_project && r.operation_id == operation_id)
-        .map(|r| r.outcome)
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let sidecar: WorktreeOpsSidecar = serde_json::from_slice(&bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Refusing to ignore unreadable {}: {e}", path.display()),
+        )
+    })?;
+    for raw in &sidecar.receipts {
+        if let Some(rec) = WorktreeOpRecord::from_value(raw) {
+            if rec.project == canonical_project && rec.operation_id == operation_id {
+                return Ok(Some(rec.outcome));
+            }
+        } else if WorktreeOpRecord::matches_key_in_value(raw, canonical_project, operation_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Worktree receipt for operation '{operation_id}' in {} uses an unrecognized format.",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    Ok(None)
 }
 
 fn persist_worktree_op_receipt(
@@ -479,16 +610,25 @@ fn persist_worktree_op_receipt(
         Err(e) => return Err(e),
     };
     sidecar.version = sidecar.version.max(SIDECAR_VERSION);
-    sidecar
-        .receipts
-        .retain(|r| !(r.project == canonical_project && r.operation_id == operation_id));
-    sidecar.receipts.push(WorktreeOpRecord {
+    let mut preserved_extra = Map::new();
+    sidecar.receipts.retain(|raw| {
+        if let Some(existing) = WorktreeOpRecord::from_value(raw)
+            && existing.project == canonical_project
+            && existing.operation_id == operation_id
+        {
+            preserved_extra = existing.extra;
+            return false;
+        }
+        !WorktreeOpRecord::matches_key_in_value(raw, canonical_project, operation_id)
+    });
+    let rec = WorktreeOpRecord {
         project: canonical_project.to_path_buf(),
         operation_id: operation_id.to_owned(),
         finished_at: now_unix,
         outcome,
-        extra: Map::new(),
-    });
+        extra: preserved_extra,
+    };
+    sidecar.receipts.push(rec.to_value()?);
     if sidecar.receipts.len() > MAX_WORKTREE_OP_RECEIPTS {
         let drop_n = sidecar.receipts.len() - MAX_WORKTREE_OP_RECEIPTS;
         sidecar.receipts.drain(..drop_n);
@@ -589,19 +729,49 @@ fn absorb_worktree_ops(state: &Path, other: &Path) -> io::Result<()> {
     for (k, v) in theirs.extra {
         ours.extra.entry(k).or_insert(v);
     }
-    for rec in theirs.receipts {
-        if let Some(existing) = ours
-            .receipts
-            .iter_mut()
-            .find(|r| r.project == rec.project && r.operation_id == rec.operation_id)
-        {
-            if rec.finished_at >= existing.finished_at {
-                *existing = rec;
-            }
-        } else {
-            ours.receipts.push(rec);
+    let mut known_records: Vec<WorktreeOpRecord> = Vec::new();
+    let mut preserved_unknown: Vec<Value> = Vec::new();
+    for raw in ours.receipts.drain(..) {
+        match WorktreeOpRecord::from_value(&raw) {
+            Some(rec) => known_records.push(rec),
+            None => preserved_unknown.push(raw),
         }
     }
+    for raw in theirs.receipts {
+        match WorktreeOpRecord::from_value(&raw) {
+            Some(mut rec) => {
+                if let Some(existing) = known_records
+                    .iter_mut()
+                    .find(|r| r.project == rec.project && r.operation_id == rec.operation_id)
+                {
+                    let replace = (!rec.outcome.is_in_flight() && existing.outcome.is_in_flight())
+                        || (rec.outcome.is_in_flight() == existing.outcome.is_in_flight()
+                            && rec.finished_at >= existing.finished_at);
+                    if replace {
+                        for (k, v) in &existing.extra {
+                            rec.extra.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                        *existing = rec;
+                    } else {
+                        for (k, v) in rec.extra {
+                            existing.extra.entry(k).or_insert(v);
+                        }
+                    }
+                } else {
+                    known_records.push(rec);
+                }
+            }
+            None => {
+                if !preserved_unknown.contains(&raw) {
+                    preserved_unknown.push(raw);
+                }
+            }
+        }
+    }
+    for rec in known_records {
+        ours.receipts.push(rec.to_value()?);
+    }
+    ours.receipts.extend(preserved_unknown);
     if ours.receipts.len() > MAX_WORKTREE_OP_RECEIPTS {
         let drop_n = ours.receipts.len() - MAX_WORKTREE_OP_RECEIPTS;
         ours.receipts.drain(..drop_n);
@@ -1855,16 +2025,17 @@ setup = ["./scripts/setup.sh"]
             base: "abc1234".into(),
             hook_error: None,
         };
-        match coord.acquire(&state, &proj, Some("op-123")) {
+        match coord.acquire(&state, &proj, Some("op-123")).unwrap() {
             WorktreeOpTicket::Execute(guard) => {
-                guard.finish(&state, expected.clone(), true, 1000);
+                guard.record_in_flight(&state, "create", None, 999).unwrap();
+                guard.finish(&state, expected.clone(), true, 1000).unwrap();
             }
             WorktreeOpTicket::Replay(_) => panic!("first acquire must execute"),
         }
 
         // Re-acquiring across a fresh coordinator (host restart) replays idempotently!
         let restarted = Arc::new(WorktreeOpCoordinator::default());
-        match restarted.acquire(&state, &proj, Some("op-123")) {
+        match restarted.acquire(&state, &proj, Some("op-123")).unwrap() {
             WorktreeOpTicket::Replay(got) => assert_eq!(got, expected),
             WorktreeOpTicket::Execute(_) => panic!("second acquire must replay durable receipt"),
         }

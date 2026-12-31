@@ -347,7 +347,7 @@ impl Transcript {
             .count()
     }
     /// The last item held, which every item that arrives later comes after.
-    pub(crate) fn last_key(&self) -> Option<ItemKey> {
+    pub fn last_key(&self) -> Option<ItemKey> {
         self.entries
             .iter()
             .max_by_key(|(_, e)| e.position)
@@ -356,7 +356,7 @@ impl Transcript {
     /// [`Self::user_messages`] after the item `mark`, or `None` when that item is not
     /// held: a reader can then tell a send arriving from an older copy of it, whatever
     /// part of the thread it holds.
-    pub(crate) fn user_messages_after(
+    pub fn user_messages_after(
         &self,
         mark: &ItemKey,
         text: &str,

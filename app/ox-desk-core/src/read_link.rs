@@ -12,10 +12,10 @@
 //! them, so it ends the socket and fails every waiting read; the next read
 //! opens a new one. A subscription, a catalog watch or anything streamed keeps
 //! a socket of its own.
-use crate::host_protocol::{Client, Server, read_frame, write_frame};
+use crate::host_protocol::{Client, Server, read_frame};
 use std::{
     collections::HashMap,
-    io::{self, BufRead as _, BufReader},
+    io::{self, BufRead as _, BufReader, Write as _},
     net::Shutdown,
     os::unix::net::UnixStream,
     sync::{
@@ -246,7 +246,9 @@ impl<H> ReadLink<H> {
         timeout: Duration,
         answer: &mut impl FnMut(Server) -> Option<io::Result<T>>,
     ) -> io::Result<T> {
-        if write_frame(&mut *self.writer.lock().unwrap(), frame).is_err() {
+        let mut line = serde_json::to_vec(frame).map_err(io::Error::other)?;
+        line.push(b'\n');
+        if self.writer.lock().unwrap().write_all(&line).is_err() {
             self.close();
             return Err(unsent());
         }
@@ -350,8 +352,9 @@ impl<H> Pool<H> {
     /// Run `read` on `key`'s link, opening one with `open` when there is none
     /// or it ended. A read whose request never left runs again on a new link.
     /// A reused link lost after the request left is replaced too and, when
-    /// `retry`, the read runs once more on the new link: only reads that may
-    /// run twice ask for that.
+    /// `retry`, the read runs once more on the new link: only idempotent reads
+    /// that may run twice ask for that (never side-effectful mutations such as
+    /// `Client::RunProjectAction`, which must pass `retry = false`).
     pub fn with<T>(
         &self,
         key: &str,
@@ -562,7 +565,7 @@ fn close_slot<H>(slot: &Slot<H>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io::Write as _, sync::atomic::AtomicUsize};
+    use std::sync::atomic::AtomicUsize;
 
     /// A host on the other end of a socket pair. It answers `ListProcesses`
     /// with its id after `delay`, unless the id is "silent" (never) or
@@ -1034,5 +1037,101 @@ mod tests {
             assert_eq!(in_flight.join().unwrap().unwrap(), (1, "in-flight".into()));
         });
         assert_eq!(opened.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn run_project_action_never_auto_retries_on_reused_link_after_dropped_reply() {
+        let pool = Pool::<()>::new();
+        let opened = AtomicUsize::new(0);
+        let action_runs = Arc::new(AtomicUsize::new(0));
+        let open = || {
+            let conn_num = opened.fetch_add(1, Ordering::SeqCst) + 1;
+            let runs = Arc::clone(&action_runs);
+            let (client, host_sock) = UnixStream::pair().unwrap();
+            thread::spawn(move || {
+                use std::io::BufRead as _;
+                let input = BufReader::new(host_sock.try_clone().unwrap());
+                let mut out = host_sock;
+                for line in input.lines() {
+                    let Ok(line) = line else { break };
+                    let Ok(frame) = serde_json::from_str::<Client>(&line) else {
+                        continue;
+                    };
+                    match frame {
+                        Client::ListProcesses { id } => {
+                            let mut buf = serde_json::to_vec(&Server::Processes {
+                                id,
+                                processes: Vec::new(),
+                            })
+                            .unwrap();
+                            buf.push(b'\n');
+                            let _ = out.write_all(&buf);
+                        }
+                        Client::RunProjectAction { id, .. } => {
+                            runs.fetch_add(1, Ordering::SeqCst);
+                            if conn_num == 1 {
+                                // Simulate connection drop AFTER receiving the side-effectful action!
+                                let _ = out.shutdown(Shutdown::Both);
+                                break;
+                            }
+                            let mut buf = serde_json::to_vec(&Server::ProjectActionResult {
+                                id,
+                                project: "/repo".into(),
+                                action: "deploy".into(),
+                                outcome: crate::host_protocol::ProjectActionOutcome::Completed {
+                                    exit_code: Some(0),
+                                    output: Some("deployed".into()),
+                                    host: None,
+                                    duration_ms: 5,
+                                },
+                            })
+                            .unwrap();
+                            buf.push(b'\n');
+                            let _ = out.write_all(&buf);
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let input = BufReader::new(client.try_clone().unwrap());
+            ReadLink::start(client, input, ())
+        };
+
+        // Warm the pool so the next request reuses an established (`!held.fresh`) link.
+        let open_ref = &open;
+        pool.with("host", true, open_ref, |link| list(link, "warm"))
+            .unwrap();
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+
+        // Execute `RunProjectAction` with `retry = false`: when the socket drops after
+        // the request was sent, it MUST fail with `ConnectionAborted` and NEVER auto-retry!
+        let err = pool
+            .with("host", false, open_ref, |link| {
+                let id = "act-1";
+                link.request(
+                    &Client::RunProjectAction {
+                        id: id.into(),
+                        project: "/repo".into(),
+                        checkout: None,
+                        action: "deploy".into(),
+                        automatic: false,
+                        approved_sha256: None,
+                    },
+                    id,
+                    |frame| match frame {
+                        Server::ProjectActionResult { outcome, .. } => Some(Ok(outcome)),
+                        Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+                        _ => None,
+                    },
+                )
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(
+            action_runs.load(Ordering::SeqCst),
+            1,
+            "side-effectful RunProjectAction must NEVER execute twice on a dropped reply"
+        );
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
     }
 }
