@@ -86,6 +86,16 @@ fn a_full_add_request_serializes_scope_kind_sensitivity_pin_and_tags() {
         Some("ios-simulator".into())
     );
     assert_eq!(normalize_capability("   "), None);
+    assert_eq!(validate_capability("   "), Ok(None));
+    assert_eq!(
+        validate_capability("  iOS-Simulator "),
+        Ok(Some("ios-simulator".into()))
+    );
+    assert!(
+        validate_capability("ios simulator").is_err(),
+        "invalid non-empty capability must report a validation error rather than coercing to None"
+    );
+    assert!(validate_capability(&"x".repeat(65)).is_err());
     for scope in ScopeChoice::ALL {
         assert!(!scope.as_str().is_empty() && !scope.label().is_empty());
     }

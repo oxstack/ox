@@ -117,7 +117,7 @@ pub(crate) async fn reserve(
         .slots
         .try_acquire_owned()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-    let result = tokio::task::spawn_blocking(move || {
+    let result: io::Result<Value> = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let returned = receiver(Incoming::Reserve(reservation.clone()))?;
         let plan = returned
@@ -131,7 +131,13 @@ pub(crate) async fn reserve(
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(reply(result))
+    Ok(Json(match result {
+        Ok(receipt) => json!({
+            "receipt": receipt,
+            "capabilities": [crate::move_manifest::PORTABLE_MOVE_CAPABILITY],
+        }),
+        Err(error) => json!({"error": error.to_string()}),
+    }))
 }
 
 pub(crate) async fn prepare(
@@ -185,7 +191,7 @@ pub(crate) async fn activate(
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     let activation = VerifiedActivation::open(app.state, &device, &open.request, &open.proof)
         .map_err(|_| StatusCode::FORBIDDEN)?;
-    let result = tokio::task::spawn_blocking(move || {
+    let result: io::Result<Value> = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         receiver(Incoming::Activate(activation))
     })
@@ -226,7 +232,7 @@ pub(crate) async fn cancel(
         device,
         request,
     };
-    let result = tokio::task::spawn_blocking(move || {
+    let result: io::Result<Value> = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         receiver(Incoming::Cancel(verified))
     })
@@ -249,7 +255,13 @@ pub struct Sender<'a> {
 
 impl Sender<'_> {
     pub fn reserve(&self, request: &Reservation) -> io::Result<Value> {
-        self.control("move-reserve", serde_json::to_string(request)?)
+        self.reserve_negotiated(request).map(|(receipt, _)| receipt)
+    }
+
+    /// Reserve a move plan and return both the receipt and any move capabilities
+    /// advertised by the destination (`[]` when talking to an older OX release).
+    pub fn reserve_negotiated(&self, request: &Reservation) -> io::Result<(Value, Vec<String>)> {
+        self.control_with_capabilities("move-reserve", serde_json::to_string(request)?)
     }
 
     pub fn prepare<T: serde::de::DeserializeOwned>(
@@ -280,6 +292,15 @@ impl Sender<'_> {
     }
 
     fn control(&self, path: &str, request: String) -> io::Result<Value> {
+        self.control_with_capabilities(path, request)
+            .map(|(receipt, _)| receipt)
+    }
+
+    fn control_with_capabilities(
+        &self,
+        path: &str,
+        request: String,
+    ) -> io::Result<(Value, Vec<String>)> {
         let peer = self.destination.client()?;
         client::runtime()?.block_on(async {
             let proof = peer.proof("worker", Some(&request)).await?;
@@ -294,13 +315,22 @@ impl Sender<'_> {
             if let Some(message) = reply["error"].as_str() {
                 return Err(io::Error::other(message.to_owned()));
             }
+            let capabilities: Vec<String> = reply
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
             let receipt = reply["receipt"].take();
             if receipt.is_null() {
                 return Err(io::Error::other(
                     "The destination returned no move receipt.",
                 ));
             }
-            Ok(receipt)
+            Ok((receipt, capabilities))
         })
     }
 }

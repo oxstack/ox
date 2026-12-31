@@ -349,8 +349,16 @@ impl Mobile {
             },
             None => {
                 let tags = project_memory::parse_tags(&draft.tags.read(cx).value());
+                let raw_capability = draft.capability.read(cx).value();
                 let applies_to_capability =
-                    project_memory::normalize_capability(&draft.capability.read(cx).value());
+                    match project_memory::validate_capability(&raw_capability) {
+                        Ok(cap) => cap,
+                        Err(error) => {
+                            state.error = Some(error.to_owned());
+                            cx.notify();
+                            return;
+                        }
+                    };
                 let project = match draft.scope {
                     ScopeChoice::Project => state.project.clone(),
                     ScopeChoice::Global | ScopeChoice::Host => state.active_project(),
@@ -619,8 +627,13 @@ impl Mobile {
             let draft_id = draft.text.entity_id();
             let expected = draft.edit.as_ref().map(|edit| edit.base.clone());
             let text = draft.text.read(cx).value();
+            let raw_capability = draft.capability.read(cx).value();
+            let capability_validation_err = (draft.edit.is_none())
+                .then(|| project_memory::validate_capability(&raw_capability).err())
+                .flatten();
             let can_save = !busy
                 && !text.trim().is_empty()
+                && capability_validation_err.is_none()
                 && draft.edit.as_ref().is_none_or(|edit| {
                     state
                         .entries
@@ -778,7 +791,15 @@ impl Mobile {
                             .min_h(px(arcade::TOUCH_TARGET))
                             .disabled(busy),
                         cap_focus,
-                    ));
+                    ))
+                    .when_some(capability_validation_err, |card, cap_err| {
+                        card.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(palette.warning))
+                                .child(cap_err),
+                        )
+                    });
             }
             if let Some(edit) = &draft.edit {
                 match state.entries.as_deref() {

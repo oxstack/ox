@@ -214,6 +214,10 @@ pub struct PortableTaskSummary {
     pub withheld_sensitive_memories: usize,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// One candidate destination host offered in the Continue Elsewhere picker.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -227,10 +231,56 @@ pub struct PortableTaskDestination {
     pub os: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<Route>,
+    /// Whether the destination host's route inventory is authoritative (`worker_routes_known`).
+    #[serde(default = "default_true")]
+    pub routes_known: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// True when the destination host explicitly reported probed capability evidence
+    /// (rather than only OS / runtime metadata from an older release).
+    #[serde(default)]
+    pub capabilities_verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable_reason: Option<String>,
+}
+
+/// Shared move-eligibility check matching `move_send` / `move_receive` requirements:
+/// online destination, runtime supports session moves, destination advertises
+/// `supports_session_moves` + applicable move grant (`dest.supports_move`), and the
+/// exact target billing route is known and available on the destination host.
+pub fn destination_move_block_reason(
+    dest: &PortableTaskDestination,
+    target_route: &Route,
+) -> Option<String> {
+    if !dest.online {
+        return Some(
+            dest.unavailable_reason
+                .clone()
+                .unwrap_or_else(|| format!("{} is offline.", dest.name)),
+        );
+    }
+    if !target_route.runtime.supports_session_moves() {
+        return Some(format!(
+            "{} does not support live session moves; export the portable bundle or use handoff.",
+            target_route.runtime.name()
+        ));
+    }
+    if !dest.supports_move {
+        return Some(dest.unavailable_reason.clone().unwrap_or_else(|| {
+            format!(
+                "Session moves are not enabled or supported on {}.",
+                dest.name
+            )
+        }));
+    }
+    if !dest.routes_known || !dest.routes.contains(target_route) {
+        return Some(format!(
+            "{} is unavailable on {}.",
+            target_route.label(),
+            dest.name
+        ));
+    }
+    None
 }
 
 /// Client request for `Action::PreflightPortableTask`.
@@ -479,33 +529,49 @@ pub fn evaluate_portable_preflight(
         });
     }
 
-    // 1. Repo availability
-    if dest.has_project || dest.supports_move {
-        checks.push(PortablePreflightCheck {
-            status: PreflightStatus::Ready,
-            kind: "repo".into(),
-            label: if dest.has_project {
-                "repo available".into()
-            } else {
-                "repo bundle staged on move".into()
-            },
-            detail: None,
-        });
-    } else {
+    // 1. Session move eligibility & repo availability (matching `move_send` / `move_receive`)
+    if !target_route.runtime.supports_session_moves() {
         blocked = true;
         checks.push(PortablePreflightCheck {
             status: PreflightStatus::Blocked,
             kind: "repo".into(),
-            label: "missing repository checkout".into(),
-            detail: Some(format!(
-                "Open or clone this repository on {} or enable move acceptance.",
-                dest.name
-            )),
+            label: format!(
+                "{} does not support live session moves",
+                target_route.runtime.name()
+            ),
+            detail: Some("Export the portable bundle or start a cross-runtime handoff.".into()),
+        });
+    } else if !dest.supports_move {
+        blocked = true;
+        checks.push(PortablePreflightCheck {
+            status: PreflightStatus::Blocked,
+            kind: "repo".into(),
+            label: "session moves unavailable on destination".into(),
+            detail: Some(dest.unavailable_reason.clone().unwrap_or_else(|| {
+                format!(
+                    "Enable move acceptance and ensure {} supports session moves.",
+                    dest.name
+                )
+            })),
+        });
+    } else if dest.has_project {
+        checks.push(PortablePreflightCheck {
+            status: PreflightStatus::Ready,
+            kind: "repo".into(),
+            label: "repo available · session moves enabled".into(),
+            detail: None,
+        });
+    } else {
+        checks.push(PortablePreflightCheck {
+            status: PreflightStatus::Ready,
+            kind: "repo".into(),
+            label: "repo bundle staged on move".into(),
+            detail: None,
         });
     }
 
-    // 2. Runtime & route availability
-    let has_exact_route = dest.routes.contains(target_route);
+    // 2. Runtime & exact compatible route availability (`move_send` / `move_receive` require exact route match)
+    let has_exact_route = dest.routes_known && dest.routes.contains(target_route);
     let has_runtime = dest
         .routes
         .iter()
@@ -518,15 +584,32 @@ pub fn evaluate_portable_preflight(
             detail: Some(target_route.label()),
         });
     } else if has_runtime {
+        blocked = true;
         checks.push(PortablePreflightCheck {
-            status: PreflightStatus::Warning,
+            status: PreflightStatus::Blocked,
             kind: "runtime".into(),
             label: format!(
-                "{} installed (route differs on {})",
+                "{} installed (billing route unavailable on {})",
                 target_route.runtime.name(),
                 dest.name
             ),
-            detail: Some("Select an available billing route on the destination host.".into()),
+            detail: Some(format!(
+                "Session moves require exact route {} on {}.",
+                target_route.label(),
+                dest.name
+            )),
+        });
+    } else if !dest.routes_known {
+        blocked = true;
+        checks.push(PortablePreflightCheck {
+            status: PreflightStatus::Blocked,
+            kind: "runtime".into(),
+            label: format!("route inventory unverified on {}", dest.name),
+            detail: Some(format!(
+                "Update OX on {} so it can verify {}.",
+                dest.name,
+                target_route.label()
+            )),
         });
     } else {
         blocked = true;
@@ -542,7 +625,7 @@ pub fn evaluate_portable_preflight(
         });
     }
 
-    // 3. Required capabilities (e.g. ios-simulator, docker, gpu)
+    // 3. Required capabilities (e.g. ios-simulator, docker, gpu) — never assume macOS implies ios-simulator!
     let dest_caps: BTreeSet<String> = dest
         .capabilities
         .iter()
@@ -550,31 +633,49 @@ pub fn evaluate_portable_preflight(
         .collect();
     for req_cap in required_capabilities {
         let satisfied = dest_caps.contains(req_cap)
-            || (req_cap == "ios-simulator"
-                && (dest_caps.contains("simctl")
-                    || dest.os.as_deref() == Some("macos") && dest_caps.is_empty()))
+            || (req_cap == "ios-simulator" && dest_caps.contains("simctl"))
             || (req_cap == "antigravity" && dest_caps.contains("agy"));
-        if !satisfied {
-            let short = if req_cap == "ios-simulator" {
-                "missing simulator".to_owned()
-            } else {
-                format!("missing {req_cap}")
-            };
-            checks.push(PortablePreflightCheck {
-                status: PreflightStatus::Warning,
-                kind: "capability".into(),
-                label: short,
-                detail: Some(format!(
-                    "Project memory references '{req_cap}', which {} did not report.",
-                    dest.name
-                )),
-            });
-        } else {
+        if satisfied {
             checks.push(PortablePreflightCheck {
                 status: PreflightStatus::Ready,
                 kind: "capability".into(),
                 label: format!("{req_cap} available"),
                 detail: None,
+            });
+        } else {
+            let definitively_missing = dest.capabilities_verified
+                || (req_cap == "ios-simulator"
+                    && dest
+                        .os
+                        .as_deref()
+                        .is_some_and(|os| !os.eq_ignore_ascii_case("macos")));
+            let (label, detail) = if definitively_missing {
+                let short = if req_cap == "ios-simulator" {
+                    "missing simulator".to_owned()
+                } else {
+                    format!("missing {req_cap}")
+                };
+                (
+                    short,
+                    format!(
+                        "Project memory references '{req_cap}', which {} did not report.",
+                        dest.name
+                    ),
+                )
+            } else {
+                (
+                    format!("{req_cap} unknown/unverified"),
+                    format!(
+                        "Project memory references '{req_cap}', and {} has not reported capability evidence for it.",
+                        dest.name
+                    ),
+                )
+            };
+            checks.push(PortablePreflightCheck {
+                status: PreflightStatus::Warning,
+                kind: "capability".into(),
+                label,
+                detail: Some(detail),
             });
         }
     }
@@ -711,7 +812,9 @@ mod tests {
             has_project: true,
             os: Some("linux".into()),
             routes: vec![Route::CODEX_SUBSCRIPTION],
+            routes_known: true,
             capabilities: vec!["linux".into(), "docker".into(), "codex".into()],
+            capabilities_verified: true,
             unavailable_reason: None,
         };
         let (checks, can_continue) = evaluate_portable_preflight(
@@ -724,9 +827,9 @@ mod tests {
         );
         assert!(can_continue);
         assert!(
-            checks
-                .iter()
-                .any(|c| c.status == PreflightStatus::Ready && c.label == "repo available")
+            checks.iter().any(
+                |c| c.status == PreflightStatus::Ready && c.label.starts_with("repo available")
+            )
         );
         assert!(
             checks.iter().any(
@@ -740,5 +843,74 @@ mod tests {
         );
         assert!(checks.iter().any(|c| c.status == PreflightStatus::Warning
             && c.label.starts_with("sensitivity policy check")));
+
+        // Missing `supports_move` (e.g. `supports_session_moves == false` or `may_accept_moves == false`)
+        // MUST block readiness cleanly even when `has_project == true`!
+        let mut no_move_dest = dest.clone();
+        no_move_dest.supports_move = false;
+        no_move_dest.unavailable_reason = Some("Destination has not enabled session moves.".into());
+        let (no_move_checks, no_move_ready) = evaluate_portable_preflight(
+            Some(&no_move_dest),
+            &Route::CODEX_SUBSCRIPTION,
+            0,
+            true,
+            0,
+            &BTreeSet::new(),
+        );
+        assert!(!no_move_ready);
+        assert!(
+            no_move_checks
+                .iter()
+                .any(|c| c.status == PreflightStatus::Blocked && c.kind == "repo")
+        );
+
+        // Mismatched billing route (same runtime Codex, different billing route) MUST block readiness!
+        let mismatched_route = Route::codex_api("openai/gpt-5-mini".into());
+        let (mismatch_checks, mismatch_ready) = evaluate_portable_preflight(
+            Some(&dest),
+            &mismatched_route,
+            0,
+            true,
+            0,
+            &BTreeSet::new(),
+        );
+        assert!(!mismatch_ready);
+        assert!(
+            mismatch_checks
+                .iter()
+                .any(|c| c.status == PreflightStatus::Blocked && c.kind == "runtime")
+        );
+
+        // macOS without reported capability probe evidence must NEVER assume `ios-simulator` is available:
+        // it must surface `ios-simulator unknown/unverified`!
+        let mac_unprobed = PortableTaskDestination {
+            id: "mac-mini".into(),
+            name: "mac-mini".into(),
+            online: true,
+            supports_move: true,
+            has_project: true,
+            os: Some("macos".into()),
+            routes: vec![Route::CODEX_SUBSCRIPTION],
+            routes_known: true,
+            capabilities: vec!["macos".into(), "codex".into()],
+            capabilities_verified: false,
+            unavailable_reason: None,
+        };
+        let (mac_checks, _) = evaluate_portable_preflight(
+            Some(&mac_unprobed),
+            &Route::CODEX_SUBSCRIPTION,
+            0,
+            true,
+            0,
+            &req_caps,
+        );
+        assert!(
+            mac_checks.iter().any(|c| {
+                c.status == PreflightStatus::Warning
+                    && c.kind == "capability"
+                    && c.label.contains("unknown/unverified")
+            }),
+            "macOS without capability evidence must report unknown/unverified, got: {mac_checks:?}"
+        );
     }
 }

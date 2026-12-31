@@ -7,13 +7,32 @@ use super::*;
 use ox_desk_core::{
     planner::{
         ExecutionPlan, ExecutionPlanRequest, PlannerHostCandidate, PlannerInputs,
-        build_execution_plan,
+        ProviderEndpointClassifier, build_execution_plan,
     },
     portable_task::MemoryLifecycleAction,
     runtime::Route,
 };
 use ox_memory::{Kind, MemoryStore, ReverifyOutcome, Sensitivity, now_secs};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, VecDeque};
+
+const MAX_COMPLETED_MEMORY_RECEIPTS: usize = 256;
+
+struct InFlightMemoryMutation {
+    client_id: u64,
+    op: MemoryLifecycleAction,
+}
+
+#[derive(Default)]
+pub(crate) struct MemoryMutationTracker {
+    in_flight: HashMap<(Scope, String), InFlightMemoryMutation>,
+    completed: VecDeque<((Scope, String), MemoryLifecycleAction, Server)>,
+}
+
+impl MemoryMutationTracker {
+    pub(crate) fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+}
 
 struct PlanJob {
     client_id: u64,
@@ -88,9 +107,14 @@ impl Engine {
         client_id: u64,
         req_id: String,
         scope: Scope,
+        thread: Option<String>,
         op: MemoryLifecycleAction,
     ) -> io::Result<()> {
-        if !op.is_valid() {
+        if thread
+            .as_deref()
+            .is_some_and(|t| t.is_empty() || t.len() > 256 || t.chars().any(char::is_control))
+            || !op.is_valid()
+        {
             return self.reply(
                 client_id,
                 Server::Error {
@@ -99,6 +123,57 @@ impl Engine {
                 },
             );
         }
+        let op_key = (scope.clone(), req_id.clone());
+        if let Some(existing) = self.memory_mutations.in_flight.get_mut(&op_key) {
+            if existing.op != op {
+                return self.reply(
+                    client_id,
+                    Server::Error {
+                        id: Some(req_id),
+                        message: "Action ID was reused for a different request".into(),
+                    },
+                );
+            }
+            if client_id > existing.client_id || !self.clients.contains_key(&existing.client_id) {
+                existing.client_id = client_id;
+            }
+            return Ok(());
+        }
+        if let Some((_, recorded_op, recorded_frame)) = self
+            .memory_mutations
+            .completed
+            .iter()
+            .find(|(k, _, _)| k == &op_key)
+        {
+            if recorded_op != &op {
+                return self.reply(
+                    client_id,
+                    Server::Error {
+                        id: Some(req_id),
+                        message: "Action ID was reused for a different request".into(),
+                    },
+                );
+            }
+            return self.reply(client_id, recorded_frame.clone());
+        }
+        if self.draining.is_some() || self.update_reserved() {
+            return self.reply(
+                client_id,
+                Server::Error {
+                    id: Some(req_id),
+                    message: crate::handover::REFUSAL.into(),
+                },
+            );
+        }
+        // Register in-flight mutation synchronously before spawning so drain and replacement
+        // accounting immediately observe the mutation until completion is processed.
+        self.memory_mutations.in_flight.insert(
+            op_key.clone(),
+            InFlightMemoryMutation {
+                client_id,
+                op: op.clone(),
+            },
+        );
         let host_dir = self.host_dir.clone();
         let host_id = self.host_id.to_string();
         let host_name = self
@@ -117,6 +192,33 @@ impl Engine {
         let spawn = thread::Builder::new()
             .name("ox-memory-lifecycle".into())
             .spawn(move || {
+                struct CompletionGuard {
+                    tx: SyncSender<Message>,
+                    scope: Scope,
+                    req_id: String,
+                    sent: bool,
+                }
+                impl Drop for CompletionGuard {
+                    fn drop(&mut self) {
+                        if !self.sent {
+                            let frame = Server::Error {
+                                id: Some(self.req_id.clone()),
+                                message: "Memory lifecycle worker terminated unexpectedly.".into(),
+                            };
+                            let _ = self.tx.send(Message::MemoryLifecycleDone {
+                                scope: self.scope.clone(),
+                                req_id: self.req_id.clone(),
+                                frame: Box::new(frame),
+                            });
+                        }
+                    }
+                }
+                let mut guard = CompletionGuard {
+                    tx,
+                    scope: scope.clone(),
+                    req_id: req_id.clone(),
+                    sent: false,
+                };
                 let mut extra_caps: Vec<String> = config
                     .installed_runtimes()
                     .into_iter()
@@ -132,20 +234,26 @@ impl Engine {
                 let frame =
                     match apply_memory_lifecycle(&store, &project_id, &host_name, &caps, now, op) {
                         Ok((entry_id, status, stale_reason)) => Server::MemoryLifecycle {
-                            id: req_id,
-                            scope,
+                            id: req_id.clone(),
+                            scope: scope.clone(),
                             entry_id,
                             status,
                             stale_reason,
                         },
                         Err(message) => Server::Error {
-                            id: Some(req_id),
+                            id: Some(req_id.clone()),
                             message,
                         },
                     };
-                let _ = tx.send(Message::Discovered(client_id, Box::new(frame)));
+                guard.sent = true;
+                let _ = guard.tx.send(Message::MemoryLifecycleDone {
+                    scope,
+                    req_id,
+                    frame: Box::new(frame),
+                });
             });
         if let Err(error) = spawn {
+            self.memory_mutations.in_flight.remove(&op_key);
             return self.reply(
                 client_id,
                 Server::Error {
@@ -153,6 +261,30 @@ impl Engine {
                     message: format!("Could not update memory freshness: {error}"),
                 },
             );
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_memory_lifecycle(
+        &mut self,
+        scope: Scope,
+        req_id: String,
+        frame: Server,
+    ) -> io::Result<()> {
+        let op_key = (scope, req_id);
+        let Some(in_flight) = self.memory_mutations.in_flight.remove(&op_key) else {
+            return Ok(());
+        };
+        if matches!(frame, Server::MemoryLifecycle { .. }) {
+            if self.memory_mutations.completed.len() >= MAX_COMPLETED_MEMORY_RECEIPTS {
+                self.memory_mutations.completed.pop_front();
+            }
+            self.memory_mutations
+                .completed
+                .push_back((op_key, in_flight.op, frame.clone()));
+        }
+        if self.clients.contains_key(&in_flight.client_id) {
+            self.reply(in_flight.client_id, frame)?;
         }
         Ok(())
     }
@@ -217,7 +349,9 @@ fn apply_memory_lifecycle(
 fn compute_execution_plan(job: &PlanJob) -> ExecutionPlan {
     let runtimes = job.config.installed_runtimes();
     let prepared = job.config.prepare();
-    let mut local_routes: Vec<Route> = prepared
+    // Only include routes currently available on this host; never silently reinsert
+    // `job.scope.route` when the session's historical route is no longer available.
+    let local_routes: Vec<Route> = prepared
         .as_ref()
         .into_iter()
         .flat_map(|p| {
@@ -227,9 +361,6 @@ fn compute_execution_plan(job: &PlanJob) -> ExecutionPlan {
                 .cloned()
         })
         .collect();
-    if !local_routes.contains(&job.scope.route) {
-        local_routes.insert(0, job.scope.route.clone());
-    }
 
     let local_host_name = job
         .host_info
@@ -331,8 +462,13 @@ fn compute_execution_plan(job: &PlanJob) -> ExecutionPlan {
     let sensitivity_cap = std::env::var("OX_MEMORY_MAX_SENSITIVITY")
         .ok()
         .and_then(|v| Sensitivity::parse(&v).ok());
-    let local_api_aliases =
-        detect_loopback_aliases(job.config.codex_home.as_deref(), &local_routes);
+    let local_api_aliases = match &prepared {
+        Ok(prep) => prep
+            .provider_endpoints
+            .verified_local_aliases(&local_routes),
+        Err(_) => classifier_from_codex_home(job.config.codex_home.as_deref())
+            .verified_local_aliases(&local_routes),
+    };
 
     build_execution_plan(&PlannerInputs {
         current_route: job.scope.route.clone(),
@@ -352,49 +488,56 @@ fn compute_execution_plan(job: &PlanJob) -> ExecutionPlan {
     })
 }
 
-fn detect_loopback_aliases(codex_home: Option<&Path>, routes: &[Route]) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
+/// Structured TOML provider endpoint classifier used only when the `ox` settings helper
+/// snapshot was unavailable (e.g. isolated unit tests without a companion `ox` binary).
+fn classifier_from_codex_home(codex_home: Option<&Path>) -> ProviderEndpointClassifier {
+    let mut classifier = ProviderEndpointClassifier::default();
     let Some(home) = codex_home else {
-        return out;
+        return classifier;
     };
-    let Ok(raw) = std::fs::read_to_string(home.join("codeox.toml")) else {
-        return out;
-    };
-    let mut current_provider: Option<String> = None;
-    let mut loopback_providers = BTreeSet::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if let Some(sec) = trimmed
-            .strip_prefix("[providers.")
-            .and_then(|s| s.strip_suffix(']'))
-        {
-            if !sec.contains('.') {
-                current_provider = Some(sec.trim().to_ascii_lowercase());
-            }
-            continue;
-        }
-        if let Some((k, v)) = trimmed.split_once('=')
-            && k.trim() == "base_url"
-            && let Some(prov) = &current_provider
-        {
-            let url = v.trim().trim_matches('"').to_ascii_lowercase();
-            if url.contains("://127.0.0.1")
-                || url.contains("://localhost")
-                || url.contains("://[::1]")
-            {
-                loopback_providers.insert(prov.clone());
+    if let Ok(raw) = std::fs::read_to_string(home.join("codeox.toml"))
+        && let Ok(doc) = raw.parse::<toml_edit::DocumentMut>()
+        && let Some(providers) = doc
+            .get("providers")
+            .and_then(toml_edit::Item::as_table_like)
+    {
+        for (provider_id, item) in providers.iter() {
+            let Some(table) = item.as_table_like() else {
+                continue;
+            };
+            let base_url = table
+                .get("base_url")
+                .and_then(toml_edit::Item::as_str)
+                .unwrap_or("");
+            classifier.record_provider(provider_id, base_url);
+            if let Some(models) = table.get("models").and_then(toml_edit::Item::as_table_like) {
+                for (model_key, m_item) in models.iter() {
+                    let Some(m_table) = m_item.as_table_like() else {
+                        continue;
+                    };
+                    let model_id = m_table
+                        .get("id")
+                        .and_then(toml_edit::Item::as_str)
+                        .unwrap_or(model_key);
+                    let alias = m_table.get("alias").and_then(toml_edit::Item::as_str);
+                    classifier.record_model(provider_id, Some(model_id), alias);
+                }
             }
         }
     }
-    for route in routes {
-        if let ox_desk_core::runtime::Billing::Api(alias) = &route.billing
-            && let Some((prov, _)) = alias.split_once('/')
-            && loopback_providers.contains(&prov.to_ascii_lowercase())
-        {
-            out.insert(alias.clone());
-        }
+    if let Ok(raw) = std::fs::read_to_string(home.join("config.toml"))
+        && let Ok(doc) = raw.parse::<toml_edit::DocumentMut>()
+        && let Some(selected) = doc.get("model_provider").and_then(toml_edit::Item::as_str)
+        && let Some(base_url) = doc
+            .get("model_providers")
+            .and_then(|p| p.get(selected))
+            .and_then(toml_edit::Item::as_table_like)
+            .and_then(|t| t.get("base_url"))
+            .and_then(toml_edit::Item::as_str)
+    {
+        classifier.set_legacy_base_url(base_url);
     }
-    out
+    classifier
 }
 
 #[cfg(test)]
@@ -498,5 +641,43 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn toml_provider_classifier_verifies_resolved_endpoints_not_provider_prefixes() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("codeox.toml"),
+            r#"
+[providers.ollama]
+base_url = "https://api.example.com/v1"
+wire_api = "chat_completions"
+env_key = "CLOUD_KEY"
+
+[providers.local_box]
+base_url = "http://127.0.0.1:11434/v1"
+wire_api = "chat_completions"
+env_key = "LOCAL_KEY"
+
+[providers.local_box.models.qwen]
+id = "qwen2.5-coder:32b"
+alias = "private-qwen"
+"#,
+        )
+        .unwrap();
+
+        let classifier = classifier_from_codex_home(Some(tmp.path()));
+        let routes = vec![
+            Route::codex_api("ollama/foo".into()),
+            Route::codex_api("local_box/deepseek".into()),
+            Route::codex_api("private-qwen".into()),
+        ];
+        let verified = classifier.verified_local_aliases(&routes);
+        assert!(
+            !verified.contains("ollama/foo"),
+            "ollama/foo pointed at https://api.example.com must NOT be classified local"
+        );
+        assert!(verified.contains("local_box/deepseek"));
+        assert!(verified.contains("private-qwen"));
     }
 }

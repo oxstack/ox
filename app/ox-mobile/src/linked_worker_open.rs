@@ -199,6 +199,18 @@ impl HostIds {
         let (_, name) = matches.next()?;
         (matches.next().is_none() && !name.trim().is_empty()).then_some(name)
     }
+
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+    pub(crate) fn pairing<'a>(
+        &self,
+        host: &str,
+        keys: impl Iterator<Item = &'a str>,
+    ) -> Option<&'a str> {
+        let id = host_id(host)?;
+        let mut matches = keys.filter(|key| self.0.get(*key) == Some(&id));
+        let found = matches.next()?;
+        matches.next().is_none().then_some(found)
+    }
 }
 
 #[cfg(test)]

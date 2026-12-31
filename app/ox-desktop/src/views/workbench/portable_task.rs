@@ -18,9 +18,11 @@ use ox_desk_core::{
     mentions::ComposerContext,
     portable_task::{
         MemoryLifecycleAction, PortablePreflightRequest, PortableStaleMemory,
-        PortableTaskDestination, PortableTaskSummary, PreflightStatus,
+        PortableTaskDestination, PortableTaskPreflight, PortableTaskSummary, PreflightStatus,
+        destination_move_block_reason,
     },
-    store::Connection,
+    runtime::Route,
+    store::{Connection, PortablePreflightState},
 };
 use uuid::Uuid;
 
@@ -459,6 +461,7 @@ impl Workbench {
         let thread = sheet.thread.clone();
         let selected_host = sheet.selected_host.clone();
         let editing_memory = sheet.editing_memory.clone();
+        let expected_route = self.store.as_ref().map(|s| s.thread_route(Some(&thread)));
         let running = self
             .store
             .as_ref()
@@ -509,29 +512,81 @@ impl Workbench {
             );
 
         let mut body = col().w_full().gap(px(SPACE_M));
-        let mut active_destination: Option<PortableTaskDestination> = None;
-        let mut can_continue_on_host = false;
-        let mut export_json: Option<String> = None;
+        let (ready_pf, active_destination, can_continue_on_host, export_json) =
+            evaluate_desktop_portable_readiness(
+                state.as_ref(),
+                &thread,
+                selected_host.as_deref(),
+                expected_route.as_ref(),
+            );
 
-        match state {
+        let render_dest_picker =
+            |destinations: &[PortableTaskDestination], cx: &mut Context<Self>| -> Div {
+                let mut dest_row = row().flex_wrap().gap(px(SPACE_XS));
+                for (idx, dest) in destinations.iter().enumerate() {
+                    let dest_id = dest.id.clone();
+                    let is_selected = selected_host.as_deref() == Some(dest.id.as_str());
+                    let suffix = if !dest.online {
+                        " · offline"
+                    } else if let Some(os) = &dest.os {
+                        match os.as_str() {
+                            "macos" => " · macOS",
+                            "linux" => " · Linux",
+                            _ => "",
+                        }
+                    } else {
+                        ""
+                    };
+                    let label = format!("{}{suffix}", dest.name);
+                    dest_row = dest_row.child(choice_button(
+                        p,
+                        ("portable-dest-host", idx),
+                        label,
+                        is_selected,
+                        true,
+                        cx.listener(move |s, _, _, cx| {
+                            if let Some(sh) = s.portable_sheet.as_mut() {
+                                sh.selected_host = Some(dest_id.clone());
+                                sh.user_picked_export = false;
+                            }
+                            s.refresh_portable_task(cx);
+                        }),
+                    ));
+                }
+                let export_selected = selected_host.is_none();
+                dest_row = dest_row.child(choice_button(
+                    p,
+                    "portable-dest-export",
+                    "Export portable bundle",
+                    export_selected,
+                    true,
+                    cx.listener(|s, _, _, cx| {
+                        if let Some(sh) = s.portable_sheet.as_mut() {
+                            sh.selected_host = None;
+                            sh.user_picked_export = true;
+                        }
+                        s.refresh_portable_task(cx);
+                    }),
+                ));
+                col()
+                    .gap(px(SPACE_XS))
+                    .child(micro_label(p, "DESTINATION"))
+                    .child(dest_row)
+            };
+
+        match state.as_ref() {
             None => {
                 body = body.child(small(p, "Inspecting portable task bundle…"));
             }
-            Some(ref st) if st.loading && st.preflight.is_none() => {
-                body = body.child(small(
-                    p,
-                    "Evaluating workspace snapshot, paired host readiness, and memory freshness…",
-                ));
-            }
-            Some(ref st) if st.error.is_some() => {
+            Some(st) if st.error.is_some() => {
+                if !st.known_destinations.is_empty() {
+                    body = body.child(render_dest_picker(&st.known_destinations, cx));
+                }
                 let err = st.error.clone().unwrap_or_default();
                 body = body.child(crate::kit::banner_tone(p, "portable-error", p.error, err));
             }
-            Some(ref st) => {
-                if let Some(pf) = &st.preflight {
-                    export_json = pf.bundle.as_ref().map(|b| b.to_pretty_json());
-                    can_continue_on_host = pf.can_continue;
-
+            Some(st) => {
+                if let Some(pf) = ready_pf {
                     // 1. Objective & bundle summary chips
                     body = body.child(
                         col()
@@ -548,61 +603,7 @@ impl Workbench {
                     );
 
                     // 2. Destination host picker
-                    let mut dest_row = row().flex_wrap().gap(px(SPACE_XS));
-                    for (idx, dest) in pf.destinations.iter().enumerate() {
-                        let dest_id = dest.id.clone();
-                        let is_selected = selected_host.as_deref() == Some(dest.id.as_str());
-                        if is_selected {
-                            active_destination = Some(dest.clone());
-                        }
-                        let suffix = if !dest.online {
-                            " · offline"
-                        } else if let Some(os) = &dest.os {
-                            match os.as_str() {
-                                "macos" => " · macOS",
-                                "linux" => " · Linux",
-                                _ => "",
-                            }
-                        } else {
-                            ""
-                        };
-                        let label = format!("{}{suffix}", dest.name);
-                        dest_row = dest_row.child(choice_button(
-                            p,
-                            ("portable-dest-host", idx),
-                            label,
-                            is_selected,
-                            true,
-                            cx.listener(move |s, _, _, cx| {
-                                if let Some(sh) = s.portable_sheet.as_mut() {
-                                    sh.selected_host = Some(dest_id.clone());
-                                    sh.user_picked_export = false;
-                                }
-                                s.refresh_portable_task(cx);
-                            }),
-                        ));
-                    }
-                    let export_selected = selected_host.is_none();
-                    dest_row = dest_row.child(choice_button(
-                        p,
-                        "portable-dest-export",
-                        "Export portable bundle",
-                        export_selected,
-                        true,
-                        cx.listener(|s, _, _, cx| {
-                            if let Some(sh) = s.portable_sheet.as_mut() {
-                                sh.selected_host = None;
-                                sh.user_picked_export = true;
-                            }
-                            s.refresh_portable_task(cx);
-                        }),
-                    ));
-                    body = body.child(
-                        col()
-                            .gap(px(SPACE_XS))
-                            .child(micro_label(p, "DESTINATION"))
-                            .child(dest_row),
-                    );
+                    body = body.child(render_dest_picker(&pf.destinations, cx));
 
                     // 3. Live capability preflight checks
                     if !pf.checks.is_empty() {
@@ -694,6 +695,14 @@ impl Workbench {
                                 .child(stale_col),
                         );
                     }
+                } else {
+                    if !st.known_destinations.is_empty() {
+                        body = body.child(render_dest_picker(&st.known_destinations, cx));
+                    }
+                    body = body.child(small(
+                        p,
+                        "Evaluating workspace snapshot, paired host readiness, and memory freshness…",
+                    ));
                 }
                 if let Some(status_msg) = st.last_memory_status.as_deref() {
                     body = body.child(small(p, status_msg.to_owned()).text_color(rgb(p.accent)));
@@ -704,20 +713,17 @@ impl Workbench {
         let copy_key = format!("portable-bundle:{thread}");
         let copied = copied_recently(&copy_key);
 
-        let (cta_label, cta_enabled) = match &active_destination {
-            Some(dest) => {
+        let (cta_label, cta_enabled) = match (&selected_host, &active_destination) {
+            (Some(_), Some(dest)) => {
                 let label = if running {
                     format!("Continue on {} after turn", dest.name)
                 } else {
                     format!("Continue on {}", dest.name)
                 };
-                let ok = can_continue_on_host
-                    && dest.online
-                    && dest.supports_move
-                    && dest.unavailable_reason.is_none();
-                (label, ok)
+                (label, can_continue_on_host)
             }
-            None => (
+            (Some(_), None) => ("Checking destination…".to_owned(), false),
+            (None, _) => (
                 if copied {
                     "Copied bundle ✓".to_owned()
                 } else {
@@ -839,5 +845,160 @@ impl Workbench {
                 .child(footer)
                 .into_any_element(),
         )
+    }
+}
+
+fn evaluate_desktop_portable_readiness<'a>(
+    state: Option<&'a PortablePreflightState>,
+    thread: &str,
+    selected_host: Option<&str>,
+    expected_route: Option<&Route>,
+) -> (
+    Option<&'a PortableTaskPreflight>,
+    Option<PortableTaskDestination>,
+    bool,
+    Option<String>,
+) {
+    let Some(st) = state else {
+        return (None, None, false, None);
+    };
+    let all_destinations = st
+        .preflight
+        .as_ref()
+        .map(|pf| pf.destinations.as_slice())
+        .unwrap_or(st.known_destinations.as_slice());
+    let active_destination = selected_host
+        .and_then(|id| all_destinations.iter().find(|d| d.id == id))
+        .cloned();
+    let Some(ready_pf) = st.ready_preflight(thread, selected_host, expected_route) else {
+        return (None, active_destination, false, None);
+    };
+    let export_json = ready_pf.bundle.as_ref().map(|b| b.to_pretty_json());
+    let can_continue = match (&active_destination, expected_route) {
+        (Some(dest), Some(route)) => {
+            ready_pf.can_continue && destination_move_block_reason(dest, route).is_none()
+        }
+        (Some(dest), None) => {
+            ready_pf.can_continue
+                && dest.online
+                && dest.supports_move
+                && dest.unavailable_reason.is_none()
+        }
+        (None, _) => false,
+    };
+    (
+        Some(ready_pf),
+        active_destination,
+        can_continue,
+        export_json,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ox_desk_core::portable_task::{
+        PORTABLE_TASK_SCHEMA_VERSION, PortableTaskBundle, PortableWorkspaceSnapshot,
+    };
+
+    #[::core::prelude::v1::test]
+    fn switching_from_passing_host_a_to_host_b_disables_continue_and_export_until_host_b_preflight_lands()
+     {
+        let route = Route::CODEX_SUBSCRIPTION;
+        let host_a = PortableTaskDestination {
+            id: "host-a".into(),
+            name: "Studio A".into(),
+            online: true,
+            supports_move: true,
+            has_project: true,
+            os: Some("macos".into()),
+            routes: vec![route.clone()],
+            routes_known: true,
+            capabilities: vec!["macos".into(), "codex".into()],
+            capabilities_verified: true,
+            unavailable_reason: None,
+        };
+        let host_b = PortableTaskDestination {
+            id: "host-b".into(),
+            name: "Linux B".into(),
+            online: true,
+            supports_move: false,
+            has_project: true,
+            os: Some("linux".into()),
+            routes: vec![route.clone()],
+            routes_known: true,
+            capabilities: vec!["linux".into()],
+            capabilities_verified: true,
+            unavailable_reason: Some("Moves disabled".into()),
+        };
+        let pf_a = PortableTaskPreflight {
+            thread: "t1".into(),
+            destination_host: Some("host-a".into()),
+            summary: PortableTaskSummary::default(),
+            destinations: vec![host_a.clone(), host_b.clone()],
+            checks: vec![],
+            stale_memories: vec![],
+            can_continue: true,
+            bundle: Some(Box::new(PortableTaskBundle {
+                schema_version: PORTABLE_TASK_SCHEMA_VERSION,
+                created_at: 1,
+                source_host_id: "src".into(),
+                source_host_name: "src".into(),
+                source_session: "t1".into(),
+                source_route: route.clone(),
+                title: "T".into(),
+                objective: "Obj".into(),
+                handoff_excerpt: vec![],
+                total_items: 0,
+                omitted_items: 0,
+                context_chips: vec![],
+                queued_prompts: vec![],
+                workspace: PortableWorkspaceSnapshot::default(),
+                workers: vec![],
+                verification_summary: None,
+                memories: vec![],
+                withheld_sensitive_memories: 0,
+            })),
+        };
+        let state_a = PortablePreflightState {
+            request_id: None,
+            loading: false,
+            thread: "t1".into(),
+            requested_destination: Some("host-a".into()),
+            destination_host: Some("host-a".into()),
+            target_route: Some(route.clone()),
+            known_destinations: vec![host_a, host_b],
+            last_request: None,
+            preflight: Some(pf_a),
+            error: None,
+            last_memory_status: None,
+        };
+
+        // Host A is selected and matches `(thread, destination, route)` -> Continue & export enabled!
+        let (ready, _, can_cont, export) =
+            evaluate_desktop_portable_readiness(Some(&state_a), "t1", Some("host-a"), Some(&route));
+        assert!(ready.is_some());
+        assert!(can_cont);
+        assert!(export.is_some());
+
+        // User switches selection to Host B before Host B's preflight resolves -> Continue & export disabled!
+        let (ready_b, dest_b, can_cont_b, export_b) =
+            evaluate_desktop_portable_readiness(Some(&state_a), "t1", Some("host-b"), Some(&route));
+        assert!(ready_b.is_none());
+        assert_eq!(dest_b.unwrap().id, "host-b");
+        assert!(!can_cont_b);
+        assert!(export_b.is_none());
+
+        // Route mismatch also invalidates readiness immediately!
+        let other_route = Route::codex_api("openai/gpt-5".into());
+        let (ready_r, _, can_cont_r, export_r) = evaluate_desktop_portable_readiness(
+            Some(&state_a),
+            "t1",
+            Some("host-a"),
+            Some(&other_route),
+        );
+        assert!(ready_r.is_none());
+        assert!(!can_cont_r);
+        assert!(export_r.is_none());
     }
 }

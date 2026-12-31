@@ -43,6 +43,11 @@ private let oxLiveActivityDispatcher = OXSessionLiveActivityDispatcher<OXSession
             phase: phase,
             startedAt: startedAt
         )
+    case let .remoteShowFleet(generation, snapshot):
+        _ = await OXSessionLiveActivityBridge.shared.remoteShow(
+            generation: generation,
+            snapshot: snapshot
+        )
     case .end:
         _ = await OXSessionLiveActivityBridge.shared.end()
     }
@@ -78,13 +83,49 @@ public func ox_live_activity_remote_show(
     guard let phase = OXSessionActivityPhase(rawValue: String(cString: phaseName)) else {
         return
     }
-    oxLiveActivityDispatcher.submit(
+    oxSubmitRemoteShow(
         .remoteShow(
             generation: generation,
             phase: phase,
             startedAt: oxLiveActivityDate(fromEpoch: startedAtEpoch)
         )
     )
+}
+
+@_cdecl("ox_live_activity_remote_show_fleet")
+public func ox_live_activity_remote_show_fleet(
+    _ generation: UInt64,
+    _ phaseName: UnsafePointer<CChar>,
+    _ startedAtEpoch: Double,
+    _ workingCount: Int32,
+    _ needsYouCount: Int32,
+    _ readyCount: Int32,
+    _ headlinePtr: UnsafePointer<CChar>?
+) {
+    // Copy and decode C strings synchronously before returning to Rust.
+    guard let phase = OXSessionActivityPhase(rawValue: String(cString: phaseName)) else {
+        return
+    }
+    let headline = headlinePtr
+        .map { String(cString: $0).trimmingCharacters(in: .whitespacesAndNewlines) }
+        .flatMap { $0.isEmpty ? nil : $0 }
+    oxSubmitRemoteShow(
+        .remoteShowFleet(
+            generation: generation,
+            snapshot: OXSessionActivitySnapshot(
+                phase: phase,
+                startedAt: oxLiveActivityDate(fromEpoch: startedAtEpoch),
+                working_count: max(0, Int(workingCount)),
+                needs_you_count: max(0, Int(needsYouCount)),
+                ready_count: max(0, Int(readyCount)),
+                headline: headline
+            )
+        )
+    )
+}
+
+private func oxSubmitRemoteShow(_ request: OXSessionLiveActivityRequest) {
+    oxLiveActivityDispatcher.submit(request)
 }
 
 @_cdecl("ox_live_activity_copy_push_token")

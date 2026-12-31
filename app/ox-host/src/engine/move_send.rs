@@ -1,7 +1,7 @@
 //! Source-side validation at the boundary of the connected destination host.
 use super::{Change, Engine, Message, Scope, Server, target_moves::TargetMoves};
 use crate::{
-    move_bundle::{Bundle, Presentation},
+    move_bundle::{Bundle, MoveSidecarExtras, Presentation},
     move_ledger::{
         Activated, ArchivePin, Cancelled, Commit, Ledger, Plan, Prepared, Proposal, Status,
     },
@@ -9,11 +9,12 @@ use crate::{
 use ox_desk_core::{
     actions::{Action, MoveSession},
     host_protocol::{SessionView, Timeline},
+    mentions::ComposerContext,
     store::Connection,
 };
 use ox_host_service::checkout::project_location;
 use ox_host_web::{
-    move_manifest::Manifest,
+    move_manifest::{Manifest, PORTABLE_MOVE_CAPABILITY},
     move_transport::{Cancellation, Offer, Reservation, Sender},
     paired_hosts::SavedHost,
 };
@@ -73,7 +74,7 @@ struct Request {
 }
 
 pub(crate) enum Outcome {
-    Reserved(Uuid, io::Result<Plan>),
+    Reserved(Uuid, io::Result<(Plan, bool)>),
     Prepared(Plan, io::Result<(ArchivePin, Prepared)>),
     Activated(Plan, io::Result<Activated>),
     Cancelled(Cancelled, io::Result<()>),
@@ -149,12 +150,28 @@ impl Outgoing {
             .as_ref()
             .map_or("Connected host", |host| host.name.as_str());
         let origin = destination.as_ref().map(|host| host.origin.as_str());
-        let receipt = stage.filter(|_| status == Status::Confirmed).map(
-            |stage| json!({"operation":plan.id, "host":plan.target_host, "thread":stage.native, "scope":plan.target_scope}),
-        );
+        let portable_transferred = ledger.portable_transfer(plan.id).unwrap_or(false);
+        let fallback_note = (status == Status::Confirmed
+            && ledger.portable_transfer(plan.id) == Some(false)
+            && error.is_none())
+        .then(|| {
+            format!(
+                "Moved transcript and Git checkout to {name} (legacy host release: portable task sidecar was omitted)."
+            )
+        });
+        let message = error.cloned().or(fallback_note);
+        let receipt = stage.filter(|_| status == Status::Confirmed).map(|stage| {
+            json!({
+                "operation": plan.id,
+                "host": plan.target_host,
+                "thread": stage.native,
+                "scope": plan.target_scope,
+                "portable_task_transferred": portable_transferred,
+            })
+        });
         Ok(Some(
             json!({"id":plan.id, "destination":{"id":plan.target_host, "name":name, "origin":origin},
-            "phase":phase, "message":error, "receipt":receipt}),
+            "phase":phase, "message":message, "receipt":receipt}),
         ))
     }
 }
@@ -412,11 +429,14 @@ impl Engine {
                 let Some(request) = self.move_send.reserving.remove(&id) else {
                     return Ok(());
                 };
-                let result = result.and_then(|plan| {
+                let result = result.and_then(|(plan, supports_portable)| {
                     match request.turn {
                         Some(turn) => self.queue_move_for_turn(&plan, turn)?,
                         None => self.prepare_source_move(&plan, false)?,
                     };
+                    self.source_moves
+                        .ledger
+                        .set_portable_transfer(plan.id, supports_portable)?;
                     self.publish_move_progress(&plan.source.scope, &plan.source.native)
                 });
                 let frame = match result {
@@ -541,7 +561,31 @@ impl Engine {
                     else {
                         continue;
                     };
-                    Work::Prepare(Presentation::from(row), timeline.clone())
+                    let presentation = Presentation::from(row);
+                    let context_chips = self.running[&plan.source.scope]
+                        .store
+                        .contexts(Some(&plan.source.native))
+                        .iter()
+                        .map(ComposerContext::label)
+                        .collect();
+                    let workers =
+                        self.collect_portable_workers(&plan.source.scope, &plan.source.native);
+                    let pr_watch_summary = self
+                        .pr_watches
+                        .get(&plan.source.scope, &plan.source.native)
+                        .map(|pr| pr.summary_line());
+                    let extras = MoveSidecarExtras {
+                        host_dir: self.host_dir.clone(),
+                        context_chips,
+                        workers,
+                        pr_watch_summary,
+                    };
+                    let supports_portable = self
+                        .source_moves
+                        .ledger
+                        .portable_transfer(plan.id)
+                        .unwrap_or(false);
+                    Work::Prepare(presentation, timeline.clone(), extras, supports_portable)
                 }
                 Status::Committed => Work::Activate(self.committed_move(&plan)?),
                 _ => continue,
@@ -552,15 +596,30 @@ impl Engine {
             let actor = self.tx.clone();
             thread::spawn(move || {
                 let outcome = match work {
-                    Work::Prepare(presentation, timeline) => {
+                    Work::Prepare(presentation, timeline, extras, supports_portable) => {
                         let result = (|| {
                             let destination = linked_host(&links, plan.target_host)?;
-                            let bundle = Bundle::capture(&state, &plan, presentation, &timeline)?;
+                            let bundle = Bundle::capture_with_extras(
+                                &state,
+                                &plan,
+                                presentation,
+                                &timeline,
+                                extras,
+                            )?;
+                            let wire_manifest = bundle.manifest_for_peer(supports_portable);
                             let archive = ArchivePin {
-                                manifest: bundle.manifest.sha256()?,
-                                transcript: bundle.manifest.transcript.sha256,
+                                manifest: wire_manifest.sha256()?,
+                                transcript: wire_manifest.transcript.sha256,
                             };
-                            Ok((archive, prepare(&destination, &plan, &bundle)?))
+                            Ok((
+                                archive,
+                                prepare_with_manifest(
+                                    &destination,
+                                    &plan,
+                                    &bundle,
+                                    &wire_manifest,
+                                )?,
+                            ))
                         })();
                         Outcome::Prepared(plan, result)
                     }
@@ -677,7 +736,7 @@ fn is_owned_lead(row: &ox_desk_core::host_protocol::SessionView) -> bool {
 }
 
 enum Work {
-    Prepare(Presentation, Timeline),
+    Prepare(Presentation, Timeline, MoveSidecarExtras, bool),
     Activate(Commit),
 }
 
@@ -761,7 +820,7 @@ pub(super) fn reserve(
     destination: &SavedHost,
     operation: Uuid,
     proposal: Proposal,
-) -> io::Result<Plan> {
+) -> io::Result<(Plan, bool)> {
     let sender = Sender { destination };
     let reserve = Reservation {
         source: proposal.source.host.to_string(),
@@ -769,7 +828,10 @@ pub(super) fn reserve(
         transfer: operation.to_string(),
         proposal: serde_json::to_string(&proposal)?,
     };
-    let receipt = sender.reserve(&reserve)?;
+    let (receipt, capabilities) = sender.reserve_negotiated(&reserve)?;
+    let supports_portable = capabilities
+        .iter()
+        .any(|cap| cap == PORTABLE_MOVE_CAPABILITY);
     let raw = receipt
         .as_str()
         .ok_or_else(|| io::Error::other("The destination did not return a session move plan."))?;
@@ -784,15 +846,25 @@ pub(super) fn reserve(
             "The destination approved a different session move.",
         ));
     }
-    Ok(plan)
+    Ok((plan, supports_portable))
 }
 
+#[allow(dead_code)]
 pub(super) fn prepare(
     destination: &SavedHost,
     plan: &Plan,
     bundle: &Bundle,
 ) -> io::Result<Prepared> {
-    let offer = offer(destination, plan, &bundle.manifest)?;
+    prepare_with_manifest(destination, plan, bundle, &bundle.manifest)
+}
+
+pub(super) fn prepare_with_manifest(
+    destination: &SavedHost,
+    plan: &Plan,
+    bundle: &Bundle,
+    manifest: &Manifest,
+) -> io::Result<Prepared> {
+    let offer = offer(destination, plan, manifest)?;
     let prepared: Prepared = Sender { destination }.prepare(&offer, bundle.directory())?;
     if prepared.plan != *plan || prepared.stage.digest != offer.manifest.sha256()? {
         return Err(io::Error::other(
@@ -809,12 +881,17 @@ pub(super) fn activate(
 ) -> io::Result<Activated> {
     let plan = &commit.prepared.plan;
     let bundle = Bundle::recover(state, plan)?;
-    let offer = offer(destination, plan, &bundle.manifest)?;
-    if offer.manifest.sha256()? != commit.prepared.stage.digest {
+    let legacy_manifest = bundle.manifest_for_peer(false);
+    let selected_manifest = if bundle.manifest.sha256()? == commit.prepared.stage.digest {
+        &bundle.manifest
+    } else if legacy_manifest.sha256()? == commit.prepared.stage.digest {
+        &legacy_manifest
+    } else {
         return Err(io::Error::other(
             "The staged files differ from the committed move.",
         ));
-    }
+    };
+    let offer = offer(destination, plan, selected_manifest)?;
     let activated: Activated =
         serde_json::from_value(Sender { destination }.activate(&offer, commit)?)?;
     if activated.commit != *commit {

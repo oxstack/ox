@@ -1755,6 +1755,7 @@ mod tests {
                 plan: spec(PLAN, PLAN_JSON.as_bytes()),
                 transcript: spec(TRANSCRIPT, b"conversation"),
                 checkout: spec(CHECKOUT, b"project"),
+                portable_task: None,
             },
         };
         let commit = json!({"offer": offer, "commit": {"native": "studio"}}).to_string();

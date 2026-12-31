@@ -57,6 +57,161 @@ fn default_version() -> u32 {
     SCHEMA_VERSION
 }
 
+const KNOWN_CLEARED_PROVENANCE_TAGS: &[&str] =
+    &["source_run", "verified", "applies_to_capability", "stale"];
+
+fn normalize_entry_provenance(entry: &mut MemoryEntry) {
+    entry.source_run = entry
+        .source_run
+        .as_deref()
+        .and_then(|s| normalize_provenance_field(s, MAX_PROVENANCE_CHARS));
+    entry.verified_at = entry.verified_at.filter(|ts| *ts > 0);
+    entry.verified_host = entry
+        .verified_host
+        .as_deref()
+        .and_then(|s| normalize_provenance_field(s, MAX_PROVENANCE_CHARS));
+    entry.applies_to_capability = entry
+        .applies_to_capability
+        .as_deref()
+        .and_then(normalize_capability);
+    entry.stale_reason = entry
+        .stale_reason
+        .as_deref()
+        .and_then(|s| normalize_provenance_field(s, MAX_PROVENANCE_CHARS));
+    if entry.stale_reason.is_none() {
+        entry.stale_since = None;
+    }
+    entry
+        .cleared_provenance
+        .retain(|tag| KNOWN_CLEARED_PROVENANCE_TAGS.contains(&tag.as_str()));
+    if entry.source_run.is_some() {
+        entry.cleared_provenance.remove("source_run");
+    }
+    if entry.verified_at.is_some() || entry.verified_host.is_some() {
+        entry.cleared_provenance.remove("verified");
+    }
+    if entry.applies_to_capability.is_some() {
+        entry.cleared_provenance.remove("applies_to_capability");
+    }
+    if entry.stale_reason.is_some() {
+        entry.cleared_provenance.remove("stale");
+    }
+}
+
+/// When a newer revision arrives from an older release (which omits provenance fields and
+/// unknown `extra` fields rather than recording explicit clears in `cleared_provenance`),
+/// preserve the omitted metadata from `local`.
+fn preserve_omitted_fields_from_local(newer: &mut MemoryEntry, local: &MemoryEntry) {
+    if newer.deleted || local.deleted {
+        return;
+    }
+    if newer.source_run.is_none() && !newer.cleared_provenance.contains("source_run") {
+        newer.source_run = local.source_run.clone();
+    }
+    if !newer.cleared_provenance.contains("verified") {
+        if newer.verified_at.is_none() {
+            newer.verified_at = local.verified_at;
+        }
+        if newer.verified_host.is_none() {
+            newer.verified_host = local.verified_host.clone();
+        }
+    }
+    if newer.applies_to_capability.is_none()
+        && !newer.cleared_provenance.contains("applies_to_capability")
+    {
+        newer.applies_to_capability = local.applies_to_capability.clone();
+    }
+    if newer.stale_reason.is_none() && !newer.cleared_provenance.contains("stale") {
+        newer.stale_reason = local.stale_reason.clone();
+        newer.stale_since = local.stale_since;
+    }
+    for tag in &local.cleared_provenance {
+        let superseded = match tag.as_str() {
+            "source_run" => newer.source_run.is_some(),
+            "verified" => newer.verified_at.is_some() || newer.verified_host.is_some(),
+            "applies_to_capability" => newer.applies_to_capability.is_some(),
+            "stale" => newer.stale_reason.is_some(),
+            _ => true,
+        };
+        if !superseded {
+            newer.cleared_provenance.insert(tag.clone());
+        }
+    }
+    for (k, v) in &local.extra {
+        newer.extra.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+}
+
+/// Converge provenance and `extra` fields when two peers exchange the exact same LWW revision
+/// `(updated_at_ms, source_host, deleted)` after one of them merged a legacy peer edit.
+fn enrich_equal_revision_from_remote(local: &mut MemoryEntry, remote: &MemoryEntry) -> bool {
+    if local.deleted || remote.deleted {
+        return false;
+    }
+    let mut changed = false;
+    if local.source_run.is_none()
+        && !local.cleared_provenance.contains("source_run")
+        && remote.source_run.is_some()
+    {
+        local.source_run = remote.source_run.clone();
+        changed = true;
+    }
+    if !local.cleared_provenance.contains("verified") {
+        if local.verified_at.is_none() && remote.verified_at.is_some() {
+            local.verified_at = remote.verified_at;
+            changed = true;
+        }
+        if local.verified_host.is_none() && remote.verified_host.is_some() {
+            local.verified_host = remote.verified_host.clone();
+            changed = true;
+        }
+    }
+    if local.applies_to_capability.is_none()
+        && !local.cleared_provenance.contains("applies_to_capability")
+        && remote.applies_to_capability.is_some()
+    {
+        local.applies_to_capability = remote.applies_to_capability.clone();
+        changed = true;
+    }
+    if local.stale_reason.is_none()
+        && !local.cleared_provenance.contains("stale")
+        && remote.stale_reason.is_some()
+    {
+        local.stale_reason = remote.stale_reason.clone();
+        local.stale_since = remote.stale_since;
+        changed = true;
+    }
+    for (k, v) in &remote.extra {
+        if let std::collections::btree_map::Entry::Vacant(e) = local.extra.entry(k.clone()) {
+            e.insert(v.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn enrich_equal_or_older_extra(
+    local: &mut MemoryEntry,
+    incoming: &MemoryEntry,
+    same_revision: bool,
+) -> bool {
+    if local.deleted || incoming.deleted {
+        return false;
+    }
+    let mut changed = if same_revision {
+        enrich_equal_revision_from_remote(local, incoming)
+    } else {
+        false
+    };
+    for (k, v) in &incoming.extra {
+        if let std::collections::btree_map::Entry::Vacant(e) = local.extra.entry(k.clone()) {
+            e.insert(v.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Result of upserting a memory entry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UpsertOutcome {
@@ -182,6 +337,21 @@ impl MemoryStore {
                 let prev_capability = provenance
                     .applies_to_capability
                     .or_else(|| file.entries[idx].applies_to_capability.clone());
+                let mut prev_cleared = file.entries[idx].cleared_provenance.clone();
+                if prev_source_run.is_some() {
+                    prev_cleared.remove("source_run");
+                }
+                if prev_verified_at.is_some() || prev_verified_host.is_some() {
+                    prev_cleared.remove("verified");
+                }
+                if prev_capability.is_some() {
+                    prev_cleared.remove("applies_to_capability");
+                }
+                if file.entries[idx].stale_reason.is_some()
+                    || file.entries[idx].stale_since.is_some()
+                {
+                    prev_cleared.insert("stale".into());
+                }
                 let prev_extra = file.entries[idx].extra.clone();
                 let tomb_seq = file.alloc_seq();
                 let old = &mut file.entries[idx];
@@ -214,6 +384,7 @@ impl MemoryStore {
                     applies_to_capability: prev_capability,
                     stale_reason: None,
                     stale_since: None,
+                    cleared_provenance: prev_cleared,
                     extra: prev_extra,
                 };
                 file.entries.push(promoted.clone());
@@ -230,15 +401,22 @@ impl MemoryStore {
             entry.pin = input.pin;
             if let Some(run) = provenance.source_run {
                 entry.source_run = Some(run);
+                entry.cleared_provenance.remove("source_run");
             }
             if let Some(at) = provenance.verified_at {
                 entry.verified_at = Some(at);
+                entry.cleared_provenance.remove("verified");
             }
             if let Some(host) = provenance.verified_host {
                 entry.verified_host = Some(host);
+                entry.cleared_provenance.remove("verified");
             }
             if provenance.applies_to_capability.is_some() {
                 entry.applies_to_capability = provenance.applies_to_capability;
+                entry.cleared_provenance.remove("applies_to_capability");
+            }
+            if entry.stale_reason.is_some() || entry.stale_since.is_some() {
+                entry.cleared_provenance.insert("stale".into());
             }
             entry.stale_reason = None;
             entry.stale_since = None;
@@ -335,6 +513,7 @@ impl MemoryStore {
             applies_to_capability: provenance.applies_to_capability,
             stale_reason: None,
             stale_since: None,
+            cleared_provenance: BTreeSet::new(),
             extra: BTreeMap::new(),
         };
         file.entries.push(entry.clone());
@@ -509,6 +688,7 @@ impl MemoryStore {
             })?;
         entry.stale_reason = Some(reason);
         entry.stale_since = Some(entry.stale_since.unwrap_or(stale_at_secs.max(1)));
+        entry.cleared_provenance.remove("stale");
         entry.updated_at_ms = now.max(entry.updated_at_ms.saturating_add(1));
         entry.source_host = source_host.to_string();
         entry.seq = seq;
@@ -581,6 +761,7 @@ impl MemoryStore {
             let entry = &mut file.entries[idx];
             entry.stale_reason = Some(reason.clone());
             entry.stale_since = Some(entry.stale_since.unwrap_or(at));
+            entry.cleared_provenance.remove("stale");
             entry.updated_at_ms = now.max(entry.updated_at_ms.saturating_add(1));
             entry.source_host = host.to_owned();
             entry.seq = seq;
@@ -595,8 +776,10 @@ impl MemoryStore {
         let entry = &mut file.entries[idx];
         entry.verified_at = Some(at);
         entry.verified_host = normalize_provenance_field(host, MAX_PROVENANCE_CHARS);
+        entry.cleared_provenance.remove("verified");
         entry.stale_reason = None;
         entry.stale_since = None;
+        entry.cleared_provenance.insert("stale".into());
         entry.updated_at_ms = now.max(entry.updated_at_ms.saturating_add(1));
         entry.source_host = host.to_owned();
         entry.seq = seq;
@@ -642,8 +825,10 @@ impl MemoryStore {
             })?;
         entry.stale_reason = None;
         entry.stale_since = None;
+        entry.cleared_provenance.insert("stale".into());
         if entry.verified_at.is_some() {
             entry.verified_at = Some(now_secs());
+            entry.cleared_provenance.remove("verified");
         }
         entry.updated_at_ms = now.max(entry.updated_at_ms.saturating_add(1));
         entry.source_host = host.to_owned();
@@ -678,11 +863,15 @@ impl MemoryStore {
         let now = now_ms();
         let entry = &mut file.entries[index];
         entry.text = text;
+        if entry.stale_reason.is_some() || entry.stale_since.is_some() {
+            entry.cleared_provenance.insert("stale".into());
+        }
         entry.stale_reason = None;
         entry.stale_since = None;
         if entry.verified_at.is_some() {
             entry.verified_at = Some((now / 1000) as i64);
             entry.verified_host = normalize_provenance_field(source_host, MAX_PROVENANCE_CHARS);
+            entry.cleared_provenance.remove("verified");
         }
         entry.seq = seq;
         entry.updated_at_ms = now.max(entry.updated_at_ms.saturating_add(1));
@@ -850,26 +1039,7 @@ impl MemoryStore {
             if sanitized.deleted {
                 sanitized.scrub_for_tombstone();
             } else {
-                sanitized.source_run = sanitized
-                    .source_run
-                    .as_deref()
-                    .and_then(|s| normalize_provenance_field(s, MAX_PROVENANCE_CHARS));
-                sanitized.verified_at = sanitized.verified_at.filter(|ts| *ts > 0);
-                sanitized.verified_host = sanitized
-                    .verified_host
-                    .as_deref()
-                    .and_then(|s| normalize_provenance_field(s, MAX_PROVENANCE_CHARS));
-                sanitized.applies_to_capability = sanitized
-                    .applies_to_capability
-                    .as_deref()
-                    .and_then(normalize_capability);
-                sanitized.stale_reason = sanitized
-                    .stale_reason
-                    .as_deref()
-                    .and_then(|s| normalize_provenance_field(s, MAX_PROVENANCE_CHARS));
-                if sanitized.stale_reason.is_none() {
-                    sanitized.stale_since = None;
-                }
+                normalize_entry_provenance(&mut sanitized);
             }
             if let Some(&idx) = by_id.get(&sanitized.id) {
                 if file.entries[idx].sensitivity == Sensitivity::LocalOnly {
@@ -877,25 +1047,42 @@ impl MemoryStore {
                     continue;
                 }
                 let merged_sensitivity = file.entries[idx].sensitivity.max(sanitized.sensitivity);
-                let remote_key = (sanitized.updated_at_ms, sanitized.source_host.as_str());
-                let local_key = (
-                    file.entries[idx].updated_at_ms,
-                    file.entries[idx].source_host.as_str(),
-                );
-                if remote_key > local_key {
+                let cmp = (
+                    sanitized.updated_at_ms,
+                    sanitized.source_host.as_str(),
+                    sanitized.deleted,
+                )
+                    .cmp(&(
+                        file.entries[idx].updated_at_ms,
+                        file.entries[idx].source_host.as_str(),
+                        file.entries[idx].deleted,
+                    ));
+                if cmp == std::cmp::Ordering::Greater {
+                    preserve_omitted_fields_from_local(&mut sanitized, &file.entries[idx]);
                     sanitized.sensitivity = merged_sensitivity;
                     sanitized.seq = file.alloc_seq();
                     file.entries[idx] = sanitized;
                     stats.updated += 1;
                     dirty = true;
-                } else if merged_sensitivity > file.entries[idx].sensitivity {
-                    let seq = file.alloc_seq();
-                    file.entries[idx].sensitivity = merged_sensitivity;
-                    file.entries[idx].seq = seq;
-                    stats.updated += 1;
-                    dirty = true;
                 } else {
-                    stats.ignored += 1;
+                    let mut changed = false;
+                    if merged_sensitivity > file.entries[idx].sensitivity {
+                        file.entries[idx].sensitivity = merged_sensitivity;
+                        changed = true;
+                    }
+                    if cmp == std::cmp::Ordering::Equal
+                        && enrich_equal_revision_from_remote(&mut file.entries[idx], &sanitized)
+                    {
+                        changed = true;
+                    }
+                    if changed {
+                        let seq = file.alloc_seq();
+                        file.entries[idx].seq = seq;
+                        stats.updated += 1;
+                        dirty = true;
+                    } else {
+                        stats.ignored += 1;
+                    }
                 }
             } else {
                 sanitized.seq = file.alloc_seq();
@@ -908,6 +1095,112 @@ impl MemoryStore {
         }
 
         if dirty {
+            self.write_unlocked(&file)?;
+        }
+        Ok(stats)
+    }
+
+    /// Same-host rolling-generation absorption (`other` -> `self`).
+    ///
+    /// Unlike `export_peer_since` + `merge_remote`, this runs within one host's local state
+    /// boundary: it preserves `Sensitivity::LocalOnly` memories, tombstones, provenance fields,
+    /// and unknown `extra` fields (both per-entry and store-level), and propagates any read,
+    /// validation, or persistence failure to the caller.
+    pub fn absorb_generation_store(&self, other: &MemoryStore) -> Result<MergeStats, MemoryError> {
+        let other_file = {
+            let _other_lock = other.lock_shared()?;
+            other.read_unlocked()?
+        };
+        let _lock = self.lock_exclusive()?;
+        let mut file = self.read_unlocked()?;
+        let mut stats = MergeStats::default();
+        let mut dirty = false;
+
+        for (k, v) in other_file.extra {
+            if let std::collections::btree_map::Entry::Vacant(e) = file.extra.entry(k) {
+                e.insert(v);
+                dirty = true;
+            }
+        }
+
+        let mut by_id: std::collections::HashMap<String, usize> = file
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| (e.id.clone(), idx))
+            .collect();
+
+        for incoming in other_file.entries {
+            if incoming.id.trim().is_empty() || incoming.id.len() > 64 {
+                return Err(MemoryError::InvalidInput(format!(
+                    "Invalid memory ID '{}' in absorbed generation store.",
+                    incoming.id
+                )));
+            }
+            if !incoming.deleted && incoming.text.chars().count() > crate::MAX_TEXT_CHARS {
+                return Err(MemoryError::InvalidInput(format!(
+                    "Memory '{}' in absorbed generation store exceeds maximum text length.",
+                    incoming.id
+                )));
+            }
+            let mut sanitized = incoming;
+            if sanitized.deleted {
+                sanitized.scrub_for_tombstone();
+            } else {
+                normalize_entry_provenance(&mut sanitized);
+            }
+            if let Some(&idx) = by_id.get(&sanitized.id) {
+                let merged_sensitivity = file.entries[idx].sensitivity.max(sanitized.sensitivity);
+                let cmp = (
+                    sanitized.updated_at_ms,
+                    sanitized.source_host.as_str(),
+                    sanitized.deleted,
+                )
+                    .cmp(&(
+                        file.entries[idx].updated_at_ms,
+                        file.entries[idx].source_host.as_str(),
+                        file.entries[idx].deleted,
+                    ));
+                if cmp == std::cmp::Ordering::Greater {
+                    preserve_omitted_fields_from_local(&mut sanitized, &file.entries[idx]);
+                    sanitized.sensitivity = merged_sensitivity;
+                    sanitized.seq = file.alloc_seq();
+                    file.entries[idx] = sanitized;
+                    stats.updated += 1;
+                    dirty = true;
+                } else {
+                    let mut changed = false;
+                    if merged_sensitivity > file.entries[idx].sensitivity {
+                        file.entries[idx].sensitivity = merged_sensitivity;
+                        changed = true;
+                    }
+                    if enrich_equal_or_older_extra(
+                        &mut file.entries[idx],
+                        &sanitized,
+                        cmp == std::cmp::Ordering::Equal,
+                    ) {
+                        changed = true;
+                    }
+                    if changed {
+                        let seq = file.alloc_seq();
+                        file.entries[idx].seq = seq;
+                        stats.updated += 1;
+                        dirty = true;
+                    } else {
+                        stats.ignored += 1;
+                    }
+                }
+            } else {
+                sanitized.seq = file.alloc_seq();
+                let idx = file.entries.len();
+                by_id.insert(sanitized.id.clone(), idx);
+                file.entries.push(sanitized);
+                stats.inserted += 1;
+                dirty = true;
+            }
+        }
+
+        if dirty || !self.path.exists() {
             self.write_unlocked(&file)?;
         }
         Ok(stats)

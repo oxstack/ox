@@ -108,8 +108,65 @@ pub(super) fn snapshot(
     {
         transcript.detail["error"] = json!(turn_error(&page, &turn.native_message));
     }
+    let mut session = session_view(id, &record, idle, !asks.is_empty());
+    let waiting_kind = asks.first().map(|ask| {
+        if !ask.questions.is_empty() && ask.secret.is_none() {
+            ox_desk_core::mission_control::SessionWaitingKind::Question
+        } else {
+            ox_desk_core::mission_control::SessionWaitingKind::Approval
+        }
+    });
+    let mut diff_files = HashSet::new();
+    let (mut additions, mut deletions) = (0usize, 0usize);
+    let mut has_screenshots = false;
+    for item in &transcript.items {
+        let parsed = serde_json::from_value::<Item>(item.detail["item"].clone())
+            .or_else(|_| serde_json::from_value::<Item>(item.detail.clone()));
+        let Ok(parsed) = parsed else {
+            continue;
+        };
+        match parsed {
+            Item::FileChange { changes, .. } => {
+                for change in changes {
+                    if !change.path.trim().is_empty() {
+                        diff_files.insert(change.path.clone());
+                    }
+                    let (a, r) = change.diff_stats();
+                    additions += a;
+                    deletions += r;
+                }
+            }
+            Item::UserMessage { content } => {
+                has_screenshots |= content.iter().any(|c| {
+                    c.path.as_deref().is_some_and(|p| {
+                        let lower = p.trim().to_ascii_lowercase();
+                        lower.ends_with(".png")
+                            || lower.ends_with(".webp")
+                            || lower.ends_with(".jpg")
+                            || lower.ends_with(".jpeg")
+                    })
+                });
+            }
+            Item::McpToolCall { status, tool, .. } | Item::ToolCall { status, tool } => {
+                has_screenshots |=
+                    status != "failed" && tool.to_ascii_lowercase().contains("screenshot");
+            }
+            _ => {}
+        }
+    }
+    let diff_candidate = ox_desk_core::mission_control::MissionDiffSummary {
+        files: diff_files.len(),
+        additions,
+        deletions,
+    };
+    ox_desk_core::mission_control::SessionMissionProjection {
+        waiting_kind,
+        diff_summary: diff_candidate.is_non_empty().then_some(diff_candidate),
+        has_screenshots,
+    }
+    .stamp_into_detail(&mut session.detail);
     Snapshot {
-        session: session_view(id, &record, idle, !asks.is_empty()),
+        session,
         transcript,
         asks,
         before: page.before,

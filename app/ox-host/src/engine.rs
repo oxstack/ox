@@ -90,6 +90,11 @@ pub(crate) enum Message {
     /// The stock clients' subscription limits, read off the engine thread.
     SubscriptionUsage(Vec<ox_desk_core::usage::probe::Outcome>),
     PrWatch(Box<pr_watch::PrWatchAsync>),
+    MemoryLifecycleDone {
+        scope: Scope,
+        req_id: String,
+        frame: Box<Server>,
+    },
     Stop,
     Replace(PathBuf, Option<std::os::unix::net::UnixStream>),
     /// Upgrade handover: refuse new turns, let running turns finish until the
@@ -658,6 +663,7 @@ pub(crate) struct Engine {
     next_move_check: Instant,
     routine_clock: routines::RoutineClock,
     pr_watches: pr_watch::PrWatchStore,
+    memory_mutations: planner::MemoryMutationTracker,
     quota_resumes: quota_resume::QuotaResumeStore,
     subprocs: crate::subproc::SubprocRegistry,
     worktree_ops: std::sync::Arc<crate::repo_config::WorktreeOpCoordinator>,
@@ -883,6 +889,7 @@ impl Engine {
             next_move_check: Instant::now(),
             routine_clock: routines::RoutineClock::default(),
             pr_watches,
+            memory_mutations: Default::default(),
             quota_resumes,
             subprocs: crate::subproc::SubprocRegistry::new(),
             worktree_ops: std::sync::Arc::new(crate::repo_config::WorktreeOpCoordinator::default()),
@@ -928,6 +935,7 @@ impl Engine {
                         && self.reviews.is_empty()
                         && !self.running.values().any(Live::has_pending_promotion)
                         && self.subprocs.active_count() == 0
+                        && self.memory_mutations.in_flight_count() == 0
                 };
                 if settled || Instant::now() >= at {
                     self.retire_all_secrets_for_handover()?;
@@ -1060,6 +1068,11 @@ impl Engine {
                     self.tick_quota_resumes()?;
                 }
                 Some(Message::PrWatch(async_msg)) => self.finish_pr_watch_async(*async_msg)?,
+                Some(Message::MemoryLifecycleDone {
+                    scope,
+                    req_id,
+                    frame,
+                }) => self.finish_memory_lifecycle(scope, req_id, *frame)?,
                 Some(Message::Replace(binary, reservation)) => {
                     if reservation.is_none() || !self.settled_for_replacement() {
                         // A forced or overdue update gives outstanding operations
@@ -2066,8 +2079,8 @@ impl Engine {
                     Action::PreflightPortableTask(request) if approval.is_none() => {
                         return self.handle_preflight_portable_task(id, key, scope, *request);
                     }
-                    Action::ManageMemoryLifecycle(_, op) if approval.is_none() => {
-                        return self.handle_memory_lifecycle(id, key, scope, op);
+                    Action::ManageMemoryLifecycle(thread, op) if approval.is_none() => {
+                        return self.handle_memory_lifecycle(id, key, scope, thread, op);
                     }
                     Action::CompactThread(thread) if approval.is_none() => {
                         if self.draining.is_some() || self.update_reserved() {
@@ -6189,6 +6202,7 @@ impl Engine {
         self.running_turns() == 0
             && self.pending_sends() == 0
             && self.pr_watches.in_flight_registrations() == 0
+            && self.memory_mutations.in_flight_count() == 0
             && self.subprocs.active_count() == 0
             && self.terminals.active_count() == 0
             && self.secret_asks.is_empty()
@@ -6246,6 +6260,7 @@ impl Engine {
         if !self.reviews.is_empty()
             || self.running_turns() > 0
             || self.pending_turns() > 0
+            || self.memory_mutations.in_flight_count() > 0
             || self.subprocs.active_count() > 0
         {
             crate::control::DEFAULT_BOUND
@@ -6285,6 +6300,14 @@ impl Engine {
                 pr_registrations,
                 "pending PR watch",
                 "pending PR watches",
+            ));
+        }
+        let memory_updates = self.memory_mutations.in_flight_count();
+        if memory_updates > 0 {
+            parts.push(count_label(
+                memory_updates,
+                "pending memory update",
+                "pending memory updates",
             ));
         }
         let project_actions = self.subprocs.active_count();
@@ -7906,6 +7929,10 @@ fn catalog_row(view: &wire::SessionView) -> wire::SessionView {
         "last_result",
         "logical_session_id",
         "move",
+        "terminal",
+        "mission",
+        "waiting_kind",
+        "marks",
     ]
     .into_iter()
     .filter_map(|k| Some((k.to_owned(), view.detail.get(k)?.clone())))
@@ -15397,6 +15424,421 @@ mod tests {
             );
             server.kill().unwrap();
             server.wait().unwrap();
+        }
+
+        #[test]
+        fn move_protocol_transfers_and_ingests_portable_sidecar_and_falls_back_cleanly_for_legacy_peers()
+         {
+            use crate::{
+                move_bundle::{Bundle, MoveSidecarExtras, Presentation, plan_digest},
+                move_ledger::{ArchivePin, Ledger as MoveLedger, Status},
+                move_target::{Files, VerifiedTarget},
+            };
+            use ox_desk_core::{portable_task::PortableWorkerSummary, store::opencode::Event};
+            use ox_memory::{Kind, MemoryStore, NewMemory, Scope as MemScope, Sensitivity};
+            use std::os::unix::process::CommandExt;
+
+            // 1. Capable peer (`portable_task_v1` negotiated): transfers & ingests portable sidecar!
+            let root = tempfile::tempdir().unwrap();
+            let project = move_checkout(root.path());
+            let studio = tempfile::tempdir().unwrap();
+            let scope = Scope {
+                project: project.clone(),
+                route: Runtime::OpenCode.route(Some("fixture/model".into())),
+            };
+            let lead = "lead-portable".to_owned();
+            let mut server = std::process::Command::new("sleep")
+                .arg("600")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let (mut engine, commands, _mailbox) = opencode_route(root.path(), &scope);
+            let history = [
+                ("user", "Ship portable task sidecar across session moves"),
+                ("assistant", "Prepared checkout and portable metadata."),
+            ];
+            opencode_answer(
+                &mut engine,
+                &scope,
+                vec![
+                    Event::Writer(server.id()),
+                    opencode_snapshot(&lead, &history),
+                ],
+            );
+            engine
+                .act(0, "open", &scope, Action::SelectThread(lead.clone()), None)
+                .unwrap();
+            let (key, _) = commands.try_recv().unwrap();
+            opencode_answer(
+                &mut engine,
+                &scope,
+                vec![Event::Finished {
+                    key,
+                    result: Ok(None),
+                }],
+            );
+
+            // Seed source host with one shareable project memory and one LocalOnly memory.
+            let src_mem_store = MemoryStore::open(ox_memory::store_path_for(root.path()));
+            let src_proj_id = ox_memory::canonical_project_id(&project);
+            let shared_mem = src_mem_store
+                .upsert(NewMemory {
+                    id: None,
+                    scope: MemScope::Project(src_proj_id.clone()),
+                    kind: Kind::Preference,
+                    sensitivity: Sensitivity::Private,
+                    text: "Run cargo clippy with -D warnings before committing.".into(),
+                    tags: vec![],
+                    pin: true,
+                    source_host: engine.host_id.to_string(),
+                })
+                .unwrap()
+                .entry()
+                .clone();
+            src_mem_store
+                .upsert(NewMemory {
+                    id: None,
+                    scope: MemScope::Project(src_proj_id),
+                    kind: Kind::Fact,
+                    sensitivity: Sensitivity::LocalOnly,
+                    text: "LOCAL_ONLY_NEVER_CROSS_MOVE_WIRE".into(),
+                    tags: vec![],
+                    pin: true,
+                    source_host: engine.host_id.to_string(),
+                })
+                .unwrap();
+
+            let row = engine.running[&scope]
+                .state
+                .sessions
+                .iter()
+                .find(|r| r.id == lead)
+                .unwrap()
+                .clone();
+            let mut plan = move_plan(&engine, &scope, &lead);
+            plan.target_host = crate::identity::load(studio.path()).unwrap();
+            plan.target_scope.project = studio
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join(plan.id.to_string())
+                .join("checkout/project");
+            assert_eq!(
+                engine.prepare_source_move(&plan, false).unwrap(),
+                Status::Preparing
+            );
+            engine
+                .source_moves
+                .ledger
+                .set_portable_transfer(plan.id, true)
+                .unwrap();
+
+            let extras = MoveSidecarExtras {
+                host_dir: root.path().to_path_buf(),
+                context_chips: vec!["src/move_bundle.rs:1-60".into()],
+                workers: vec![PortableWorkerSummary {
+                    job_id: 7,
+                    runtime: "Codex".into(),
+                    status: "completed".into(),
+                    host: Some("studio".into()),
+                    result_ref: Some("refs/ox/worker-7".into()),
+                }],
+                pr_watch_summary: Some("PR #757: 12/12 checks green".into()),
+            };
+            let bundle = Bundle::capture_with_extras(
+                root.path(),
+                &plan,
+                Presentation::from(&row),
+                engine.move_source_timeline(&plan).unwrap(),
+                extras,
+            )
+            .unwrap();
+            let wire_manifest = bundle.manifest_for_peer(true);
+            assert!(wire_manifest.portable_task.is_some());
+            let archive = ArchivePin {
+                manifest: wire_manifest.sha256().unwrap(),
+                transcript: wire_manifest.transcript.sha256,
+            };
+            engine.bind_move_manifest(&plan, archive).unwrap();
+
+            let dst_ledger = MoveLedger::open(studio.path(), plan.target_host).unwrap();
+            let target = VerifiedTarget::install(
+                studio.path(),
+                &dst_ledger,
+                plan.source.host,
+                Files {
+                    directory: bundle.directory(),
+                    manifest: &wire_manifest,
+                    manifest_sha256: archive.manifest,
+                    expected_plan: Some(plan_digest(&plan).unwrap()),
+                },
+            )
+            .unwrap();
+            assert!(target.portable_task().unwrap().is_some());
+            drop(dst_ledger);
+
+            let (mut receiver, studio_commands, _studio_mailbox) =
+                opencode_route(studio.path(), &plan.target_scope);
+            let (reply, prepared) = std::sync::mpsc::channel();
+            receiver
+                .prepare_move_target(plan.source.host, target, reply)
+                .unwrap();
+            let (key, _) = studio_commands.try_recv().unwrap();
+            let native = "dest-native-1".to_owned();
+            opencode_answer(
+                &mut receiver,
+                &plan.target_scope,
+                vec![
+                    opencode_snapshot(&native, &[]),
+                    Event::Finished {
+                        key,
+                        result: Ok(Some(native.clone())),
+                    },
+                ],
+            );
+            let prepared = prepared.try_recv().unwrap().unwrap();
+            assert_eq!(
+                engine
+                    .stage_source_move(plan.target_host, &prepared)
+                    .unwrap(),
+                Status::Fenced
+            );
+            let (end_key, _) = commands.try_recv().unwrap();
+            opencode_answer(
+                &mut engine,
+                &scope,
+                vec![Event::Finished {
+                    key: end_key,
+                    result: Ok(None),
+                }],
+            );
+            let commit = engine.committed_move(&plan).unwrap();
+            let activated = receiver
+                .activate_move_target(plan.source.host, &commit)
+                .unwrap();
+            engine.confirm_move(plan.target_host, &activated).unwrap();
+
+            // Verify destination ingested the non-LocalOnly memory (and NEVER received LocalOnly)
+            // and surfaced portable task metadata on the activated session row!
+            let dst_mem_store = MemoryStore::open(ox_memory::store_path_for(studio.path()));
+            let dst_memories = dst_mem_store
+                .list(None, None, Sensitivity::LocalOnly)
+                .unwrap();
+            assert_eq!(dst_memories.len(), 1);
+            assert_eq!(dst_memories[0].id, shared_mem.id);
+            assert!(
+                dst_memories
+                    .iter()
+                    .all(|m| !m.text.contains("LOCAL_ONLY_NEVER_CROSS_MOVE_WIRE"))
+            );
+            let dst_row = receiver.running[&plan.target_scope]
+                .state
+                .sessions
+                .iter()
+                .find(|r| r.id == native)
+                .expect("activated destination session row");
+            assert_eq!(dst_row.detail["portable_task_status"], json!("ingested"));
+            assert_eq!(
+                dst_row.detail["portable_task"]["objective"],
+                json!("Ship portable task sidecar across session moves")
+            );
+            assert_eq!(
+                dst_row.detail["portable_task"]["context_chips"],
+                json!(["src/move_bundle.rs:1-60"])
+            );
+            assert_eq!(
+                dst_row.detail["portable_task"]["workers"][0]["job_id"],
+                json!(7)
+            );
+            assert_eq!(
+                dst_row.detail["portable_task"]["verification_summary"],
+                json!("PR #757: 12/12 checks green")
+            );
+            assert!(
+                dst_row.detail["portable_task"]["head_commit"]
+                    .as_str()
+                    .is_some_and(|oid| oid.len() == 40)
+            );
+
+            // 2. Legacy peer fallback (`portable_transfer == false`): sends 3-file legacy manifest
+            //    without `portable_task`, destination marks `legacy_move`, and source reports
+            //    clear fallback status about what survived!
+            let legacy_root = tempfile::tempdir().unwrap();
+            let legacy_project = move_checkout(legacy_root.path());
+            let legacy_dest = tempfile::tempdir().unwrap();
+            let legacy_scope = Scope {
+                project: legacy_project,
+                route: Runtime::OpenCode.route(Some("fixture/model".into())),
+            };
+            let legacy_lead = "lead-legacy".to_owned();
+            let mut server2 = std::process::Command::new("sleep")
+                .arg("600")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let (mut src2, cmds2, _mb2) = opencode_route(legacy_root.path(), &legacy_scope);
+            opencode_answer(
+                &mut src2,
+                &legacy_scope,
+                vec![
+                    Event::Writer(server2.id()),
+                    opencode_snapshot(&legacy_lead, &[("user", "Move to older OX release")]),
+                ],
+            );
+            src2.act(
+                0,
+                "open-2",
+                &legacy_scope,
+                Action::SelectThread(legacy_lead.clone()),
+                None,
+            )
+            .unwrap();
+            let (k2, _) = cmds2.try_recv().unwrap();
+            opencode_answer(
+                &mut src2,
+                &legacy_scope,
+                vec![Event::Finished {
+                    key: k2,
+                    result: Ok(None),
+                }],
+            );
+            let row2 = src2.running[&legacy_scope]
+                .state
+                .sessions
+                .iter()
+                .find(|r| r.id == legacy_lead)
+                .unwrap()
+                .clone();
+            let mut plan2 = move_plan(&src2, &legacy_scope, &legacy_lead);
+            plan2.target_host = crate::identity::load(legacy_dest.path()).unwrap();
+            plan2.target_scope.project = legacy_dest
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join(plan2.id.to_string())
+                .join("checkout/project");
+            src2.prepare_source_move(&plan2, false).unwrap();
+            src2.source_moves
+                .ledger
+                .set_portable_transfer(plan2.id, false)
+                .unwrap();
+            let bundle2 = Bundle::capture(
+                legacy_root.path(),
+                &plan2,
+                Presentation::from(&row2),
+                src2.move_source_timeline(&plan2).unwrap(),
+            )
+            .unwrap();
+            let legacy_wire_manifest = bundle2.manifest_for_peer(false);
+            assert!(legacy_wire_manifest.portable_task.is_none());
+            let archive2 = ArchivePin {
+                manifest: legacy_wire_manifest.sha256().unwrap(),
+                transcript: legacy_wire_manifest.transcript.sha256,
+            };
+            src2.bind_move_manifest(&plan2, archive2).unwrap();
+
+            // Stage ONLY the 3 legacy files into a clean folder (proving legacy destination never reads portable-task-v1.json).
+            let legacy_stage_only = tempfile::tempdir().unwrap();
+            for name in ["plan.json", "transcript.archive", "checkout.bundle"] {
+                std::fs::copy(
+                    bundle2.directory().join(name),
+                    legacy_stage_only.path().join(name),
+                )
+                .unwrap();
+            }
+            let dst2_ledger = MoveLedger::open(legacy_dest.path(), plan2.target_host).unwrap();
+            let target2 = VerifiedTarget::install(
+                legacy_dest.path(),
+                &dst2_ledger,
+                plan2.source.host,
+                Files {
+                    directory: legacy_stage_only.path(),
+                    manifest: &legacy_wire_manifest,
+                    manifest_sha256: archive2.manifest,
+                    expected_plan: Some(plan_digest(&plan2).unwrap()),
+                },
+            )
+            .unwrap();
+            assert!(target2.portable_task().unwrap().is_none());
+            drop(dst2_ledger);
+
+            let (mut recv2, dst2_cmds, _dst2_mb) =
+                opencode_route(legacy_dest.path(), &plan2.target_scope);
+            let (rep2, prep2) = std::sync::mpsc::channel();
+            recv2
+                .prepare_move_target(plan2.source.host, target2, rep2)
+                .unwrap();
+            let (dk2, _) = dst2_cmds.try_recv().unwrap();
+            let native2 = "legacy-dest-1".to_owned();
+            opencode_answer(
+                &mut recv2,
+                &plan2.target_scope,
+                vec![
+                    opencode_snapshot(&native2, &[]),
+                    Event::Finished {
+                        key: dk2,
+                        result: Ok(Some(native2.clone())),
+                    },
+                ],
+            );
+            let prep2 = prep2.try_recv().unwrap().unwrap();
+            src2.stage_source_move(plan2.target_host, &prep2).unwrap();
+            let (ek2, _) = cmds2.try_recv().unwrap();
+            opencode_answer(
+                &mut src2,
+                &legacy_scope,
+                vec![Event::Finished {
+                    key: ek2,
+                    result: Ok(None),
+                }],
+            );
+            let commit2 = src2.committed_move(&plan2).unwrap();
+            let act2 = recv2
+                .activate_move_target(plan2.source.host, &commit2)
+                .unwrap();
+            src2.confirm_move(plan2.target_host, &act2).unwrap();
+            src2.act(
+                0,
+                "status-check",
+                &legacy_scope,
+                Action::SelectThread(legacy_lead.clone()),
+                None,
+            )
+            .unwrap();
+
+            let dst2_row = recv2.running[&plan2.target_scope]
+                .state
+                .sessions
+                .iter()
+                .find(|r| r.id == native2)
+                .unwrap();
+            assert_eq!(
+                dst2_row.detail["portable_task_status"],
+                json!("legacy_move")
+            );
+            let src2_row = src2.running[&legacy_scope]
+                .state
+                .sessions
+                .iter()
+                .find(|r| r.id == legacy_lead)
+                .unwrap();
+            assert_eq!(
+                src2_row.detail["move"]["receipt"]["portable_task_transferred"],
+                json!(false)
+            );
+            assert!(
+                src2_row.detail["move"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("legacy host release"),
+                "expected clear legacy fallback status on source move row: {:?}",
+                src2_row.detail["move"]
+            );
+
+            server.kill().unwrap();
+            server.wait().unwrap();
+            server2.kill().unwrap();
+            server2.wait().unwrap();
         }
 
         /// Start one session worker from `lead` on the lead's own warm route and drive the
@@ -26029,5 +26471,270 @@ for line in sys.stdin:
 
         mailbox.send(Message::Stop).unwrap();
         host.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn memory_lifecycle_mutations_block_replacement_reject_during_drain_and_preserve_operation_identity()
+     {
+        use ox_desk_core::portable_task::MemoryLifecycleAction;
+        use ox_memory::{Kind, MemoryStore, NewMemory, Scope as MemScope, Sensitivity};
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let project = root.join("project");
+        let state = root.join("state");
+        let codex_home = root.join("codex");
+        let desktop = root.join("desktop");
+        for dir in [&project, &state, &codex_home, &desktop] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let scope = Scope {
+            project: project.clone(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let store = MemoryStore::open(ox_memory::store_path_for(&state));
+        let proj_id = ox_memory::canonical_project_id(&project);
+        let created = store
+            .upsert(NewMemory {
+                id: None,
+                scope: MemScope::Project(proj_id),
+                kind: Kind::Fact,
+                sensitivity: Sensitivity::Private,
+                text: "Initial build note.".into(),
+                tags: vec![],
+                pin: true,
+                source_host: "host-a".into(),
+            })
+            .unwrap()
+            .entry()
+            .clone();
+
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin:/usr/bin".into(),
+            desktop,
+            home: None,
+            codex_home: Some(codex_home),
+            stock_clients: None,
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(32);
+        let mut engine = Engine::open(config, &state, tx).unwrap();
+        let (peer1, frames1) = crate::transport::test_peer();
+        let (peer2, frames2) = crate::transport::test_peer();
+        for (cid, peer) in [(1, peer1), (2, peer2)] {
+            engine.clients.insert(
+                cid,
+                ClientState {
+                    update_lease: None,
+                    peer,
+                    version: Some(wire::VERSION),
+                    prepared: None,
+                    subscription: Some(Some(scope.clone())),
+                    catalog: false,
+                    watch_resources: false,
+                    terminal: false,
+                    surface: None,
+                },
+            );
+        }
+        let recv_from = |frames: &std::sync::mpsc::Receiver<crate::transport::Packet>| -> Server {
+            serde_json::from_slice(&frames.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap()
+        };
+
+        assert!(engine.work_blockers().is_none());
+        assert!(engine.settled_for_replacement());
+        assert_eq!(engine.forced_grace(), Duration::from_secs(30));
+
+        // 1. Dispatching ManageMemoryLifecycle registers in-flight synchronously before completion:
+        //    blocks replacement, extends forced_grace, and refuses ReserveIdleUpdate.
+        let update_op = MemoryLifecycleAction::Update {
+            id: created.id.clone(),
+            expected_seq: created.seq,
+            text: "Updated verified build note.".into(),
+        };
+        engine
+            .request(
+                1,
+                Client::Act {
+                    id: "mem-op-1".into(),
+                    scope: scope.clone(),
+                    action: Action::ManageMemoryLifecycle(None, update_op.clone()),
+                    approval: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            engine.work_blockers().as_deref(),
+            Some("1 pending memory update")
+        );
+        assert!(!engine.settled_for_replacement());
+        assert!(engine.forced_grace() >= crate::control::DEFAULT_BOUND);
+
+        engine.request(1, Client::ReserveIdleUpdate).unwrap();
+        match recv_from(&frames1) {
+            Server::IdleUpdate {
+                ready: false,
+                busy: Some(reason),
+            } => assert!(
+                reason.contains("pending memory update"),
+                "expected pending memory update blocker, got: {reason}"
+            ),
+            other => panic!("expected busy IdleUpdate, got {other:?}"),
+        }
+
+        // 2. While in-flight (and even if drain begins!), retrying the same operation ID from
+        //    reconnected client 2 rebinds delivery without spawning a second mutation, while
+        //    reusing the ID for a different mutation is rejected.
+        engine.draining = Some(Instant::now() + Duration::from_secs(60));
+        engine
+            .request(
+                2,
+                Client::Act {
+                    id: "mem-op-1".into(),
+                    scope: scope.clone(),
+                    action: Action::ManageMemoryLifecycle(
+                        None,
+                        MemoryLifecycleAction::Forget {
+                            id: created.id.clone(),
+                        },
+                    ),
+                    approval: None,
+                },
+            )
+            .unwrap();
+        match recv_from(&frames2) {
+            Server::Error {
+                id: Some(id),
+                message,
+            } => {
+                assert_eq!(id, "mem-op-1");
+                assert!(message.contains("reused"), "{message}");
+            }
+            other => panic!("expected ID reuse error, got {other:?}"),
+        }
+
+        engine
+            .request(
+                2,
+                Client::Act {
+                    id: "mem-op-1".into(),
+                    scope: scope.clone(),
+                    action: Action::ManageMemoryLifecycle(None, update_op.clone()),
+                    approval: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(engine.memory_mutations.in_flight_count(), 1);
+
+        // 3. A NEW mutation during drain is rejected with `handover::REFUSAL`!
+        engine
+            .request(
+                2,
+                Client::Act {
+                    id: "mem-op-draining".into(),
+                    scope: scope.clone(),
+                    action: Action::ManageMemoryLifecycle(
+                        None,
+                        MemoryLifecycleAction::Keep {
+                            id: created.id.clone(),
+                        },
+                    ),
+                    approval: None,
+                },
+            )
+            .unwrap();
+        match recv_from(&frames2) {
+            Server::Error {
+                id: Some(id),
+                message,
+            } => {
+                assert_eq!(id, "mem-op-draining");
+                assert_eq!(message, crate::handover::REFUSAL);
+            }
+            other => panic!("expected handover::REFUSAL during drain, got {other:?}"),
+        }
+
+        // 4. Process completion: reply arrives on client 2, blockers clear, and replaying
+        //    the completed operation ID replays the exact receipt idempotently even though
+        //    `created.seq` already advanced on disk!
+        let msg = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("memory lifecycle completion");
+        let Message::MemoryLifecycleDone {
+            scope: done_scope,
+            req_id,
+            frame,
+        } = msg
+        else {
+            panic!("expected Message::MemoryLifecycleDone");
+        };
+        engine
+            .finish_memory_lifecycle(done_scope, req_id, *frame)
+            .unwrap();
+        engine.draining = None;
+        assert!(engine.work_blockers().is_none());
+        assert!(engine.settled_for_replacement());
+
+        let first_done = recv_from(&frames2);
+        assert!(
+            matches!(
+                &first_done,
+                Server::MemoryLifecycle {
+                    id,
+                    status,
+                    ..
+                } if id == "mem-op-1" && status == "updated"
+            ),
+            "unexpected reply: {first_done:?}"
+        );
+
+        engine
+            .request(
+                2,
+                Client::Act {
+                    id: "mem-op-1".into(),
+                    scope: scope.clone(),
+                    action: Action::ManageMemoryLifecycle(None, update_op),
+                    approval: None,
+                },
+            )
+            .unwrap();
+        let replayed = recv_from(&frames2);
+        assert_eq!(
+            serde_json::to_value(&replayed).unwrap(),
+            serde_json::to_value(&first_done).unwrap()
+        );
+
+        // 5. While an idle-update reservation lease is active, new memory mutations are also refused.
+        engine.request(1, Client::ReserveIdleUpdate).unwrap();
+        assert!(matches!(
+            recv_from(&frames1),
+            Server::IdleUpdate { ready: true, .. }
+        ));
+        assert!(engine.update_reserved());
+        engine
+            .request(
+                2,
+                Client::Act {
+                    id: "mem-op-reserved".into(),
+                    scope,
+                    action: Action::ManageMemoryLifecycle(
+                        None,
+                        MemoryLifecycleAction::Keep { id: created.id },
+                    ),
+                    approval: None,
+                },
+            )
+            .unwrap();
+        match recv_from(&frames2) {
+            Server::Error {
+                id: Some(id),
+                message,
+            } => {
+                assert_eq!(id, "mem-op-reserved");
+                assert_eq!(message, crate::handover::REFUSAL);
+            }
+            other => panic!("expected handover::REFUSAL during update reservation, got {other:?}"),
+        }
     }
 }

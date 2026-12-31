@@ -5,14 +5,14 @@ use crate::{
 };
 use ox_desk_core::{
     handoff::portable_objective_and_excerpt,
-    host_protocol::{GitDiffScope, SessionResult, SessionView, Timeline},
+    host_protocol::{SessionResult, SessionView, Timeline},
     portable_task::{
         PORTABLE_BUNDLE_FILENAME, PORTABLE_TASK_SCHEMA_VERSION, PortableTaskBundle,
-        PortableWorkspaceSnapshot, select_portable_memories,
+        PortableWorkerSummary, PortableWorkspaceSnapshot, select_portable_memories,
     },
 };
 use ox_host_service::checkout::Snapshot;
-use ox_host_web::move_manifest::{CHECKOUT, FileSpec, Manifest, PLAN, TRANSCRIPT};
+use ox_host_web::move_manifest::{CHECKOUT, FileSpec, Manifest, PLAN, PORTABLE_TASK, TRANSCRIPT};
 use ox_memory::{FreshnessContext, MemoryStore, Sensitivity, canonical_project_id, now_secs};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -62,17 +62,53 @@ impl From<&SessionView> for Presentation {
     }
 }
 
+/// Extra live session context captured on the host actor before staging a move bundle.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MoveSidecarExtras {
+    pub(crate) host_dir: PathBuf,
+    pub(crate) context_chips: Vec<String>,
+    pub(crate) workers: Vec<PortableWorkerSummary>,
+    pub(crate) pr_watch_summary: Option<String>,
+}
+
+impl MoveSidecarExtras {
+    #[cfg(test)]
+    pub(crate) fn for_state(staging: &Path) -> Self {
+        Self {
+            host_dir: staging.to_path_buf(),
+            ..Self::default()
+        }
+    }
+}
+
 pub(crate) struct Bundle {
     directory: PathBuf,
     pub(crate) manifest: Manifest,
 }
 
 impl Bundle {
+    #[cfg(test)]
     pub(crate) fn capture(
         staging: &Path,
         plan: &Plan,
         presentation: Presentation,
         timeline: &Timeline,
+    ) -> io::Result<Self> {
+        Self::capture_with_extras(
+            staging,
+            plan,
+            presentation,
+            timeline,
+            MoveSidecarExtras::for_state(staging),
+        )
+    }
+
+    pub(crate) fn capture_with_extras(
+        staging: &Path,
+        plan: &Plan,
+        presentation: Presentation,
+        timeline: &Timeline,
+        extras: MoveSidecarExtras,
     ) -> io::Result<Self> {
         let spool = staging.join(OUTGOING);
         match DirBuilder::new().mode(0o700).create(&spool) {
@@ -125,17 +161,19 @@ impl Bundle {
             bytes: archive.metadata()?.len(),
         };
         // Write the additive versioned PortableTaskBundle sidecar (`portable-task-v1.json`)
-        // alongside the legacy `manifest.json` files so newer hosts/tools can inspect
-        // objective, handoff excerpt, dirty workspace summary, and sensitivity-filtered memories
-        // while keeping `Manifest` 100% compatible with older releases.
+        // alongside the legacy `manifest.json` files so newer peers receive and verify
+        // objective, composer chips, queued prompts, worker links, verification summary,
+        // and sensitivity-filtered non-LocalOnly memories, while `manifest_for_peer(false)`
+        // strips `portable_task` cleanly for older releases.
         let portable = build_move_portable_bundle(
             staging,
             plan,
             &presentation,
             timeline,
             Some(snapshot.commit.clone()),
+            &extras,
         );
-        write_portable_sidecar(stage.path(), &portable)?;
+        let portable_spec = write_portable_sidecar(stage.path(), &portable)?;
 
         let plan = serde_json::to_vec(&BundlePlan {
             plan: plan.clone(),
@@ -154,6 +192,7 @@ impl Bundle {
             plan,
             transcript,
             checkout,
+            portable_task: Some(portable_spec),
         };
         let manifest_file = File::create_new(stage.path().join(MANIFEST))?;
         serde_json::to_writer(&manifest_file, &manifest)?;
@@ -178,6 +217,9 @@ impl Bundle {
         }
         verified_file(&directory.join(TRANSCRIPT), &manifest.transcript)?;
         verified_file(&directory.join(CHECKOUT), &manifest.checkout)?;
+        if let Some(portable_spec) = &manifest.portable_task {
+            verified_file(&directory.join(PORTABLE_TASK), portable_spec)?;
+        }
         Ok(Self {
             directory,
             manifest,
@@ -186,6 +228,14 @@ impl Bundle {
 
     pub(crate) fn directory(&self) -> &Path {
         &self.directory
+    }
+
+    pub(crate) fn manifest_for_peer(&self, portable_supported: bool) -> Manifest {
+        if portable_supported {
+            self.manifest.clone()
+        } else {
+            self.manifest.without_portable_task()
+        }
     }
 
     pub(crate) fn recover(staging: &Path, plan: &Plan) -> io::Result<Self> {
@@ -200,7 +250,7 @@ impl Bundle {
     }
 }
 
-fn write_portable_sidecar(stage_dir: &Path, bundle: &PortableTaskBundle) -> io::Result<()> {
+fn write_portable_sidecar(stage_dir: &Path, bundle: &PortableTaskBundle) -> io::Result<FileSpec> {
     let target = stage_dir.join(PORTABLE_BUNDLE_FILENAME);
     let mut file = OpenOptions::new()
         .write(true)
@@ -210,7 +260,11 @@ fn write_portable_sidecar(stage_dir: &Path, bundle: &PortableTaskBundle) -> io::
         .open(target)?;
     let bytes = serde_json::to_vec_pretty(bundle)?;
     file.write_all(&bytes)?;
-    file.sync_all()
+    file.sync_all()?;
+    Ok(FileSpec {
+        bytes: bytes.len() as u64,
+        sha256: Sha256::digest(&bytes).into(),
+    })
 }
 
 /// Safely read `portable-task-v1.json` with `O_NOFOLLOW` and a bounded 8 MiB cap.
@@ -256,54 +310,50 @@ pub(crate) fn capture_portable_workspace_snapshot(
         let slug = canonical_project_id(&scope.project);
         (!slug.starts_with('/')).then_some(slug)
     };
-    if scope.project.join(".git").exists() {
-        let view = crate::worktrees::read_git_diff(
-            &scope.project,
-            &GitDiffScope::Uncommitted,
-            Vec::new(),
-            &policy,
-        );
-        if view.error.is_none() {
-            let mut patch = String::new();
-            let mut truncated = view.truncated;
-            let mut additions = 0usize;
-            let mut deletions = 0usize;
-            for f in &view.files {
-                additions = additions.saturating_add(f.additions);
-                deletions = deletions.saturating_add(f.deletions);
-                if !f.diff.is_empty() && patch.len() < MAX_PORTABLE_PATCH_BYTES {
-                    let remaining = MAX_PORTABLE_PATCH_BYTES - patch.len();
-                    if f.diff.len() <= remaining {
+    let inspection = crate::worktrees::inspect_uncommitted_workspace(&scope.project, &policy);
+    if inspection.is_git_repo && inspection.view.error.is_none() {
+        let view = inspection.view;
+        let mut patch = String::new();
+        let mut truncated = view.truncated;
+        let mut additions = 0usize;
+        let mut deletions = 0usize;
+        for f in &view.files {
+            additions = additions.saturating_add(f.additions);
+            deletions = deletions.saturating_add(f.deletions);
+            if !f.diff.is_empty() && patch.len() < MAX_PORTABLE_PATCH_BYTES {
+                let remaining = MAX_PORTABLE_PATCH_BYTES - patch.len();
+                if f.diff.len() <= remaining {
+                    if !patch.is_empty() && !patch.ends_with('\n') {
+                        patch.push('\n');
+                    }
+                    patch.push_str(&f.diff);
+                } else {
+                    let boundary = f.diff.floor_char_boundary(remaining);
+                    if boundary > 0 {
                         if !patch.is_empty() && !patch.ends_with('\n') {
                             patch.push('\n');
                         }
-                        patch.push_str(&f.diff);
-                    } else {
-                        let boundary = f.diff.floor_char_boundary(remaining);
-                        if boundary > 0 {
-                            if !patch.is_empty() && !patch.ends_with('\n') {
-                                patch.push('\n');
-                            }
-                            patch.push_str(&f.diff[..boundary]);
-                        }
-                        truncated = true;
+                        patch.push_str(&f.diff[..boundary]);
                     }
-                } else if !f.diff.is_empty() {
                     truncated = true;
                 }
+            } else if !f.diff.is_empty() {
+                truncated = true;
             }
-            return PortableWorkspaceSnapshot {
-                repository,
-                head_commit: view.snapshot_refs.first().cloned().or(fallback_commit),
-                branch: view.head_label,
-                checkpoint_ref,
-                dirty_files: view.files.len() + view.omitted_files,
-                additions,
-                deletions,
-                patch_excerpt: (!patch.is_empty()).then_some(patch),
-                patch_truncated: truncated,
-            };
         }
+        // Use the authoritative `git rev-parse --verify HEAD` OID directly (`None` on an
+        // unborn branch), NEVER `view.snapshot_refs.first()` (which is the diff patch SHA-256).
+        return PortableWorkspaceSnapshot {
+            repository,
+            head_commit: inspection.head_commit,
+            branch: view.head_label,
+            checkpoint_ref,
+            dirty_files: view.files.len() + view.omitted_files,
+            additions,
+            deletions,
+            patch_excerpt: (!patch.is_empty()).then_some(patch),
+            patch_truncated: truncated,
+        };
     }
 
     // Non-Git / scratch workspace fallback: bounded `O_NOFOLLOW` scan inside `scope.project`
@@ -429,21 +479,28 @@ fn build_move_portable_bundle(
     presentation: &Presentation,
     timeline: &Timeline,
     commit: Option<String>,
+    extras: &MoveSidecarExtras,
 ) -> PortableTaskBundle {
     let source_host_id = plan.source.host.to_string();
     let target_host_id = plan.target_host.to_string();
+    let native_thread = plan.source.native.as_str();
     let (objective, handoff_excerpt, total_items, omitted_items) =
         portable_objective_and_excerpt(timeline, &presentation.title);
     let workspace = capture_portable_workspace_snapshot(
         state_dir,
         None,
         &plan.source.scope,
-        Some(&plan.session.to_string()),
+        Some(native_thread),
         commit,
     );
     let project_id = canonical_project_id(&plan.source.scope.project);
     let freshness = FreshnessContext::for_local_host(&source_host_id, std::iter::empty());
-    let raw_memories = MemoryStore::open(ox_memory::store_path_for(state_dir))
+    let mem_root = if extras.host_dir.as_os_str().is_empty() {
+        state_dir
+    } else {
+        extras.host_dir.as_path()
+    };
+    let raw_memories = MemoryStore::open(ox_memory::store_path_for(mem_root))
         .list_for_project_id(&project_id, &source_host_id, Sensitivity::LocalOnly)
         .unwrap_or_default();
     let (memories, withheld_sensitive_memories, _, _) = select_portable_memories(
@@ -454,38 +511,55 @@ fn build_move_portable_bundle(
         &plan.target_scope.route,
         &freshness,
     );
-    let queued_prompts = crate::durable::Ledger::open(state_dir)
-        .ok()
+    let ledger = crate::durable::Ledger::open(state_dir).ok();
+    let queued_prompts = ledger
+        .as_ref()
         .and_then(|db| {
             db.restore_queues(&plan.source.scope)
                 .0
-                .remove(&plan.session.to_string())
+                .remove(native_thread)
         })
         .unwrap_or_default()
         .into_iter()
         .map(|q| q.text)
         .collect();
-    let verification_summary = presentation
-        .last_result
-        .as_ref()
-        .map(|res| format!("Last turn {}: {:?}", res.turn, res.outcome));
+    let mut workers = extras.workers.clone();
+    if let Some(db) = &ledger {
+        for job in db.data.forwarded.values() {
+            if let Some(worker) = job.portable_worker_summary(&plan.source.scope, native_thread)
+                && !workers.iter().any(|w| w.job_id == worker.job_id)
+            {
+                workers.push(worker);
+            }
+        }
+        workers.sort_by_key(|w| w.job_id);
+    }
+    let mut verification_parts = Vec::new();
+    if let Some(res) = presentation.last_result.as_ref() {
+        verification_parts.push(format!("Last turn {}: {:?}", res.turn, res.outcome));
+    }
+    if let Some(pr_summary) = extras.pr_watch_summary.as_ref().filter(|s| !s.is_empty()) {
+        verification_parts.push(pr_summary.clone());
+    }
+    let verification_summary =
+        (!verification_parts.is_empty()).then(|| verification_parts.join(" · "));
 
     PortableTaskBundle {
         schema_version: PORTABLE_TASK_SCHEMA_VERSION,
         created_at: now_secs(),
         source_host_id: source_host_id.clone(),
         source_host_name: source_host_id,
-        source_session: plan.session.to_string(),
+        source_session: native_thread.to_owned(),
         source_route: plan.source.scope.route.clone(),
         title: presentation.title.clone(),
         objective,
         handoff_excerpt,
         total_items,
         omitted_items,
-        context_chips: Vec::new(),
+        context_chips: extras.context_chips.clone(),
         queued_prompts,
         workspace,
-        workers: Vec::new(),
+        workers,
         verification_summary,
         memories,
         withheld_sensitive_memories,
@@ -666,11 +740,152 @@ mod tests {
         );
         assert!(portable.workspace.dirty_files >= 1);
 
-        // Removing portable-task-v1.json simulates a legacy move_bundle directory:
-        // Bundle::recover MUST still open it cleanly with `portable_task() == None`.
+        // Simulating a legacy move_bundle directory (3-file manifest without `portable_task`
+        // and no `portable-task-v1.json`): Bundle::recover MUST open cleanly with `None`.
+        let legacy_manifest = bundle.manifest_for_peer(false);
+        assert!(legacy_manifest.portable_task.is_none());
+        fs::write(
+            bundle.directory().join(MANIFEST),
+            serde_json::to_vec(&legacy_manifest).unwrap(),
+        )
+        .unwrap();
         fs::remove_file(bundle.directory().join(PORTABLE_BUNDLE_FILENAME)).unwrap();
         let legacy = Bundle::recover(&state, &plan).unwrap();
         assert_eq!(legacy.portable_task().unwrap(), None);
+    }
+
+    #[test]
+    fn snapshot_reports_exact_git_head_commit_across_clean_dirty_untracked_and_unborn_repos_and_uses_native_thread_id()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let state = root.join("state");
+        fs::create_dir_all(&state).unwrap();
+
+        // 1. Unborn Git repository (`git init` with zero commits): `head_commit` MUST be `None`!
+        let unborn = root.join("unborn-repo");
+        fs::create_dir_all(&unborn).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&unborn)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(unborn.join("draft.rs"), "pub fn draft() {}\n").unwrap();
+        let unborn_scope = Scope {
+            project: unborn,
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let unborn_snap =
+            capture_portable_workspace_snapshot(&state, None, &unborn_scope, None, None);
+        assert_eq!(
+            unborn_snap.head_commit, None,
+            "unborn Git repository must report head_commit: None"
+        );
+        assert_eq!(unborn_snap.dirty_files, 1);
+
+        // 2. Clean committed Git repository: `head_commit` MUST equal `git rev-parse --verify HEAD`
+        //    (40-char Git OID, NEVER the 64-char SHA-256 of the empty diff patch!).
+        let repo = root.join("committed-repo");
+        init_git_repo(&repo);
+        let head_out = Command::new("git")
+            .args(["rev-parse", "--verify", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(head_out.status.success());
+        let expected_oid = String::from_utf8(head_out.stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+        assert_eq!(expected_oid.len(), 40);
+
+        let scope = Scope {
+            project: repo.clone(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let clean_snap = capture_portable_workspace_snapshot(&state, None, &scope, None, None);
+        assert_eq!(
+            clean_snap.head_commit.as_deref(),
+            Some(expected_oid.as_str())
+        );
+        assert_eq!(clean_snap.dirty_files, 0);
+
+        // 3. Untracked-only Git repository: `head_commit` still equals `expected_oid`, `dirty_files == 1`.
+        fs::write(repo.join("untracked.txt"), "new untracked content\n").unwrap();
+        let untracked_snap = capture_portable_workspace_snapshot(&state, None, &scope, None, None);
+        assert_eq!(
+            untracked_snap.head_commit.as_deref(),
+            Some(expected_oid.as_str())
+        );
+        assert_eq!(untracked_snap.dirty_files, 1);
+        assert!(
+            untracked_snap
+                .patch_excerpt
+                .as_deref()
+                .unwrap_or_default()
+                .contains("new untracked content")
+        );
+
+        // 4. Dirty tracked + untracked Git repository: `head_commit` still equals `expected_oid`.
+        fs::write(repo.join("README.md"), "# OX\ndirty tracked edit\n").unwrap();
+        let dirty_snap = capture_portable_workspace_snapshot(&state, None, &scope, None, None);
+        assert_eq!(
+            dirty_snap.head_commit.as_deref(),
+            Some(expected_oid.as_str())
+        );
+        assert_eq!(dirty_snap.dirty_files, 2);
+        assert!(dirty_snap.additions >= 1);
+
+        // 5. `build_move_portable_bundle` looks up prompt queues & checkpoints by `plan.source.native`
+        //    (NOT `plan.session` UUID)!
+        let mut ledger = crate::durable::Ledger::open(&state).unwrap();
+        ledger
+            .save_queue(
+                &scope,
+                "native-thread-42",
+                &[ox_desk_core::mentions::QueuedPrompt {
+                    id: "q1".into(),
+                    text: "Verify clippy after move".into(),
+                    ..Default::default()
+                }],
+                None,
+            )
+            .unwrap();
+        let plan = Plan {
+            id: Uuid::new_v4(),
+            session: Uuid::new_v4(),
+            source: Owner {
+                host: Uuid::new_v4(),
+                generation: 1,
+                scope: scope.clone(),
+                native: "native-thread-42".into(),
+            },
+            target_host: Uuid::new_v4(),
+            target_scope: scope,
+        };
+        let presentation = Presentation {
+            title: "Move native lookup".into(),
+            updated_at: 1_800_000_000,
+            last_result: None,
+            model_provider: "openai".into(),
+        };
+        let built = build_move_portable_bundle(
+            &state,
+            &plan,
+            &presentation,
+            &Timeline::default(),
+            None,
+            &MoveSidecarExtras::for_state(&state),
+        );
+        assert_eq!(built.source_session, "native-thread-42");
+        assert_eq!(built.queued_prompts, vec!["Verify clippy after move"]);
+        assert_eq!(
+            built.workspace.head_commit.as_deref(),
+            Some(expected_oid.as_str())
+        );
     }
 
     #[test]

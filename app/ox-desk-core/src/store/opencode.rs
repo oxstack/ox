@@ -1190,6 +1190,8 @@ impl Store {
         session.detail["route"] = json!(self.profile.route);
         session.detail["options"] = json!(self.options(Some(id)));
         session.detail["sending"] = json!(self.opencode_sending(Some(id)));
+        self.session_mission_projection(id, self.transcript(id))
+            .stamp_into_detail(&mut session.detail);
         self.apply_host_annotation(&mut session);
         session
     }

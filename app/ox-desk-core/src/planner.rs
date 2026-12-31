@@ -17,7 +17,7 @@ use crate::{
 };
 use ox_memory::{Kind, MemoryEntry, Sensitivity};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const CAPABILITY: &str = "execution_planner";
 pub const MAX_DRAFT_HINT_BYTES: usize = 2048;
@@ -232,19 +232,171 @@ pub fn route_ceiling(
     cap.map_or(base, |c| base.min(c))
 }
 
-/// True when an API alias clearly targets a local inference server (or was verified loopback).
-pub fn is_local_inference_alias(alias: &str, verified_local_aliases: &BTreeSet<String>) -> bool {
-    if verified_local_aliases.contains(alias) {
-        return true;
+/// Authoritatively classify whether a configured provider `base_url` genuinely targets
+/// a local/loopback endpoint (`127.0.0.1`, `127.0.0.0/8`, `localhost`, `*.localhost`,
+/// `[::1]`, or a Unix domain socket) with zero cloud network egress.
+pub fn is_local_inference_endpoint(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty()
+        || trimmed == "<existing private value>"
+        || trimmed.chars().any(char::is_control)
+    {
+        return false;
     }
-    let lower = alias.trim().to_ascii_lowercase();
-    lower.starts_with("ollama/")
-        || lower.starts_with("local/")
-        || lower.starts_with("lmstudio/")
-        || lower.starts_with("llama/")
-        || lower.starts_with("llamacpp/")
-        || lower.starts_with("mlx/")
-        || lower.starts_with("vllm-local/")
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("unix:")
+        .or_else(|| lower.strip_prefix("http+unix://"))
+        .or_else(|| lower.strip_prefix("https+unix://"))
+    {
+        let path_part = rest.trim_start_matches('/');
+        return !path_part.is_empty() && !rest.contains('@');
+    }
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        return !trimmed.contains(['?', '#', '@', ' ']);
+    }
+    let after_scheme = if let Some(rest) = trimmed.get(7..)
+        && lower.starts_with("http://")
+    {
+        rest
+    } else if let Some(rest) = trimmed.get(8..)
+        && lower.starts_with("https://")
+    {
+        rest
+    } else {
+        return false;
+    };
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if let Some(inside_start) = authority.strip_prefix('[') {
+        let Some(close_idx) = inside_start.find(']') else {
+            return false;
+        };
+        let ipv6_str = &inside_start[..close_idx];
+        let after_bracket = &inside_start[close_idx + 1..];
+        if !after_bracket.is_empty() {
+            let Some(port_str) = after_bracket.strip_prefix(':') else {
+                return false;
+            };
+            if !port_str.parse::<u16>().is_ok_and(|p| p > 0) {
+                return false;
+            }
+        }
+        let Ok(ipv6) = ipv6_str.parse::<std::net::Ipv6Addr>() else {
+            return false;
+        };
+        return ipv6.is_loopback() || ipv6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback());
+    }
+    let host = if let Some((h, port_str)) = authority.split_once(':') {
+        if port_str.contains(':') || !port_str.parse::<u16>().is_ok_and(|p| p > 0) {
+            return false;
+        }
+        h
+    } else {
+        authority
+    };
+    if host.is_empty() {
+        return false;
+    }
+    if let Ok(ipv4) = host.parse::<std::net::Ipv4Addr>() {
+        return ipv4.is_loopback();
+    }
+    let normalized = host.strip_suffix('.').unwrap_or(host);
+    normalized.eq_ignore_ascii_case("localhost")
+        || (normalized.len() > ".localhost".len()
+            && normalized[normalized.len() - ".localhost".len()..]
+                .eq_ignore_ascii_case(".localhost"))
+}
+
+/// Resolved provider endpoint lookup built from OX's authoritative settings snapshot
+/// (matching `ProviderRegistry::resolve`: exact alias -> `<provider>/<id>` -> unambiguous bare ID).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProviderEndpointClassifier {
+    providers: BTreeMap<String, bool>,
+    explicit_aliases: BTreeMap<String, bool>,
+    upstream_ids: BTreeMap<String, Vec<bool>>,
+    legacy_is_local: Option<bool>,
+}
+
+impl ProviderEndpointClassifier {
+    pub fn record_provider(&mut self, id: impl Into<String>, base_url: &str) {
+        let id = id.into();
+        if !id.is_empty() {
+            self.providers
+                .insert(id, is_local_inference_endpoint(base_url));
+        }
+    }
+
+    pub fn record_model(&mut self, provider_id: &str, model_id: Option<&str>, alias: Option<&str>) {
+        let is_local = self.providers.get(provider_id).copied().unwrap_or(false);
+        let resolved_alias = match alias.filter(|a| !a.is_empty()) {
+            Some(a) => Some(a.to_owned()),
+            None => model_id
+                .filter(|id| !id.is_empty())
+                .map(|id| format!("{provider_id}/{id}")),
+        };
+        if let Some(exact_alias) = resolved_alias {
+            self.explicit_aliases.insert(exact_alias, is_local);
+        }
+        if let Some(id) = model_id.filter(|id| !id.is_empty()) {
+            self.upstream_ids
+                .entry(id.to_owned())
+                .or_default()
+                .push(is_local);
+        }
+    }
+
+    pub fn set_legacy_base_url(&mut self, base_url: &str) {
+        self.legacy_is_local = Some(is_local_inference_endpoint(base_url));
+    }
+
+    pub fn is_local_alias(&self, alias: &str) -> bool {
+        if let Some(&is_local) = self.explicit_aliases.get(alias) {
+            return is_local;
+        }
+        if let Some((prefix, rest)) = alias.split_once('/')
+            && !rest.is_empty()
+            && let Some(&is_local) = self.providers.get(prefix)
+        {
+            return is_local;
+        }
+        if let Some(matches) = self.upstream_ids.get(alias)
+            && matches.len() == 1
+        {
+            return matches[0];
+        }
+        if self.providers.is_empty()
+            && let Some(is_local) = self.legacy_is_local
+        {
+            return is_local;
+        }
+        false
+    }
+
+    pub fn verified_local_aliases(&self, routes: &[Route]) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for route in routes {
+            if route.is_api()
+                && let Billing::Api(alias) = &route.billing
+                && self.is_local_alias(alias)
+            {
+                out.insert(alias.clone());
+            }
+        }
+        out
+    }
+}
+
+/// True only when an API alias resolves to a verified local/loopback provider endpoint.
+/// Provider-name prefixes alone (such as `"ollama/foo"`) are never accepted without a
+/// verified local `base_url`.
+pub fn is_local_inference_alias(alias: &str, verified_local_aliases: &BTreeSet<String>) -> bool {
+    verified_local_aliases.contains(alias)
 }
 
 /// Human-readable hardware & load pill for a host resource sample.
@@ -349,6 +501,9 @@ fn subscription_quota(
 }
 
 fn billing_label_for(route: &Route, usage: Option<&SubscriptionUsage>) -> String {
+    if route.is_acp_profile() {
+        return route.label();
+    }
     match &route.billing {
         Billing::Subscription => {
             let harness = route.runtime.executable();
@@ -373,6 +528,11 @@ fn model_for_route(
     current_route: &Route,
     current_model: Option<&str>,
 ) -> Option<String> {
+    if route.is_acp_profile() {
+        return (route == current_route)
+            .then(|| current_model.map(str::to_owned))
+            .flatten();
+    }
     match &route.billing {
         Billing::Api(alias) => Some(alias.clone()),
         Billing::Subscription if route == current_route => current_model.map(str::to_owned),
@@ -422,12 +582,12 @@ fn is_economical_alias(alias: &str) -> bool {
 fn matched_policies(
     entries: &[MemoryEntry],
     route: &Route,
+    is_local_route: bool,
     preset: PlanPreset,
     ceiling: Sensitivity,
     draft_hint: &str,
 ) -> Vec<String> {
     let hint_lower = draft_hint.to_ascii_lowercase();
-    let route_lower = route.label().to_ascii_lowercase();
     let runtime_lower = route.runtime.name().to_ascii_lowercase();
     let mut matches = Vec::new();
     for entry in entries {
@@ -480,7 +640,7 @@ fn matched_policies(
                 .any(|tok| text_lower.contains(tok) || entry.tags.iter().any(|t| t.contains(tok)));
         if (mentions_route && (mentions_preset || mentions_hint || entry.pin))
             || (mentions_preset && mentions_hint)
-            || (route_lower.contains("ollama") && text_lower.contains("local"))
+            || (is_local_route && text_lower.contains("local"))
         {
             matches.push(entry.text.clone());
             if matches.len() >= 3 {
@@ -504,10 +664,9 @@ fn make_option(
     mut extra_badges: Vec<String>,
     mut extra_warnings: Vec<String>,
 ) -> PlanOption {
-    let is_local_alias = match &route.billing {
-        Billing::Api(alias) => is_local_inference_alias(alias, inputs.local_api_aliases),
-        Billing::Subscription => false,
-    };
+    let is_local_alias = route.is_api()
+        && matches!(&route.billing, Billing::Api(alias)
+            if is_local_inference_alias(alias, inputs.local_api_aliases));
     let ceiling = route_ceiling(
         &route,
         allow_local_only && !remote_host,
@@ -536,6 +695,7 @@ fn make_option(
     let policy_matches = matched_policies(
         inputs.routing_policies,
         &route,
+        is_local_alias,
         preset,
         ceiling,
         inputs.draft_hint,
@@ -568,26 +728,27 @@ pub fn build_execution_plan(inputs: &PlannerInputs<'_>) -> ExecutionPlan {
     let mut options = Vec::new();
     let mut unavailable = Vec::new();
 
-    // Collect local routes (always including current_route if valid).
-    let mut local_routes: Vec<Route> = inputs.local_routes.to_vec();
-    if !local_routes.contains(&inputs.current_route) {
-        local_routes.insert(0, inputs.current_route.clone());
-    }
+    // Keep `inputs.current_route` distinct as the session's historical/active baseline;
+    // recommendation candidates come strictly from currently available `inputs.local_routes`.
+    let local_routes: &[Route] = inputs.local_routes;
+    let current_available = local_routes.contains(&inputs.current_route);
 
-    // 1. CurrentSubscription: prefer current route if subscription, else best subscription route with headroom.
-    let subscription_route = if !inputs.current_route.is_api() {
-        Some(inputs.current_route.clone())
-    } else {
-        local_routes
-            .iter()
-            .filter(|r| !r.is_api())
-            .max_by_key(|r| {
-                subscription_quota(r, inputs.subscription_usage, inputs.now_secs)
-                    .0
-                    .unwrap_or(50)
-            })
-            .cloned()
-    };
+    // 1. CurrentSubscription: prefer current route if it is an available subscription,
+    // else best currently available subscription route with headroom.
+    let subscription_route =
+        if current_available && matches!(inputs.current_route.billing, Billing::Subscription) {
+            Some(inputs.current_route.clone())
+        } else {
+            local_routes
+                .iter()
+                .filter(|r| matches!(r.billing, Billing::Subscription))
+                .max_by_key(|r| {
+                    subscription_quota(r, inputs.subscription_usage, inputs.now_secs)
+                        .0
+                        .unwrap_or(50)
+                })
+                .cloned()
+        };
     if let Some(sub_route) = subscription_route {
         let mut badges = vec!["Included quota".to_owned()];
         if sub_route == inputs.current_route {
@@ -606,9 +767,19 @@ pub fn build_execution_plan(inputs: &PlannerInputs<'_>) -> ExecutionPlan {
             Vec::new(),
         ));
     } else {
+        let reason = if !current_available
+            && matches!(inputs.current_route.billing, Billing::Subscription)
+        {
+            format!(
+                "{} is no longer signed in or available on this host.",
+                inputs.current_route.label()
+            )
+        } else {
+            "No subscription-backed harness is signed in on this host.".into()
+        };
         unavailable.push(UnavailablePreset {
             preset: PlanPreset::CurrentSubscription,
-            reason: "No subscription-backed harness is signed in on this host.".into(),
+            reason,
         });
     }
 
@@ -657,14 +828,16 @@ pub fn build_execution_plan(inputs: &PlannerInputs<'_>) -> ExecutionPlan {
         .cloned();
     let best_sub_headroom = local_routes
         .iter()
-        .filter(|r| !r.is_api())
+        .filter(|r| matches!(r.billing, Billing::Subscription))
         .map(|r| {
             let (rem, _, _) = subscription_quota(r, inputs.subscription_usage, inputs.now_secs);
             (r, rem.unwrap_or(50))
         })
         .max_by_key(|(_, rem)| *rem);
     let economical_choice = match (econ_api, best_sub_headroom) {
-        (Some(api_r), Some((sub_r, rem))) if rem >= 70 && !inputs.current_route.is_api() => {
+        (Some(api_r), Some((sub_r, rem)))
+            if rem >= 70 && matches!(inputs.current_route.billing, Billing::Subscription) =>
+        {
             if *sub_r != inputs.current_route {
                 Some((sub_r.clone(), vec!["Spare quota headroom".to_owned()]))
             } else {
@@ -696,7 +869,7 @@ pub fn build_execution_plan(inputs: &PlannerInputs<'_>) -> ExecutionPlan {
         ));
     }
 
-    // 4. ParallelFleet: pick least-loaded eligible paired peer host (or local host if multi-worker ready).
+    // 4. ParallelFleet: pick least-loaded eligible paired peer host (or an available local worker-capable route).
     let best_peer = inputs
         .peer_hosts
         .iter()
@@ -708,6 +881,15 @@ pub fn build_execution_plan(inputs: &PlannerInputs<'_>) -> ExecutionPlan {
                 .total_cmp(&host_headroom_score(b.resources.as_ref()))
                 .then_with(|| a.has_project.cmp(&b.has_project))
         });
+    let local_worker_route = if current_available && inputs.current_route.runtime.supports_workers()
+    {
+        Some(inputs.current_route.clone())
+    } else {
+        local_routes
+            .iter()
+            .find(|r| r.runtime.supports_workers())
+            .cloned()
+    };
     if let Some(peer) = best_peer {
         let peer_route = peer
             .routes
@@ -739,10 +921,10 @@ pub fn build_execution_plan(inputs: &PlannerInputs<'_>) -> ExecutionPlan {
             badges,
             warnings,
         ));
-    } else if inputs.current_route.runtime.supports_workers() {
+    } else if let Some(worker_route) = local_worker_route {
         options.push(make_option(
             PlanPreset::ParallelFleet,
-            inputs.current_route.clone(),
+            worker_route,
             inputs.local_host_name,
             Some(inputs.local_host_id.to_owned()),
             false,
@@ -759,12 +941,14 @@ pub fn build_execution_plan(inputs: &PlannerInputs<'_>) -> ExecutionPlan {
         });
     }
 
-    // 5. LocalPrivate: STRICTLY only routes meeting `Sensitivity::LocalOnly`!
+    // 5. LocalPrivate: STRICTLY only routes whose resolved provider endpoint is verified local
+    // and whose route ceiling meets `Sensitivity::LocalOnly`!
     // Never recommends Antigravity or any cloud subscription / non-local API route.
     let local_private_route = local_routes
         .iter()
         .find(|r| {
             r.runtime != Runtime::Antigravity
+                && r.is_api()
                 && matches!(&r.billing, Billing::Api(alias)
                     if is_local_inference_alias(alias, inputs.local_api_aliases))
                 && route_ceiling(r, inputs.allow_local_only, true, inputs.sensitivity_cap)
@@ -790,13 +974,14 @@ pub fn build_execution_plan(inputs: &PlannerInputs<'_>) -> ExecutionPlan {
     } else {
         let has_local_alias = local_routes.iter().any(|r| {
             r.runtime != Runtime::Antigravity
+                && r.is_api()
                 && matches!(&r.billing, Billing::Api(alias)
                     if is_local_inference_alias(alias, inputs.local_api_aliases))
         });
         let reason = if has_local_alias && !inputs.allow_local_only {
             "Local model alias detected, but OX_MEMORY_ALLOW_LOCAL_ONLY=1 is not enabled on this host.".into()
         } else {
-            "Configure a local inference provider (e.g. ollama/*) with OX_MEMORY_ALLOW_LOCAL_ONLY=1.".into()
+            "Configure a local inference provider (loopback or Unix socket base_url) with OX_MEMORY_ALLOW_LOCAL_ONLY=1.".into()
         };
         unavailable.push(UnavailablePreset {
             preset: PlanPreset::LocalPrivate,
@@ -1061,5 +1246,144 @@ mod tests {
         assert_eq!(fleet.host_id.as_deref(), Some("peer-gpu"));
         assert!(fleet.remote_host);
         assert!(fleet.tradeoff_badges.iter().any(|b| b == "GPU host"));
+    }
+
+    #[test]
+    fn ollama_prefix_pointed_at_cloud_url_is_not_local_private_while_loopback_endpoint_is() {
+        assert!(is_local_inference_endpoint("http://127.0.0.1:11434"));
+        assert!(is_local_inference_endpoint("http://127.0.0.1:11434/v1"));
+        assert!(is_local_inference_endpoint("http://localhost:11434/v1"));
+        assert!(is_local_inference_endpoint("http://[::1]:11434/v1"));
+        assert!(is_local_inference_endpoint("unix:///tmp/ollama.sock"));
+        assert!(is_local_inference_endpoint("unix:/var/run/llama.sock"));
+
+        assert!(!is_local_inference_endpoint("https://api.example.com"));
+        assert!(!is_local_inference_endpoint("https://api.example.com/v1"));
+        assert!(!is_local_inference_endpoint(
+            "http://127.0.0.1.evil.example.com:11434/v1"
+        ));
+        assert!(!is_local_inference_endpoint(
+            "http://localhost.evil.example.com/v1"
+        ));
+        assert!(!is_local_inference_endpoint(
+            "http://localhost@api.example.com/v1"
+        ));
+
+        let mut cloud_classifier = ProviderEndpointClassifier::default();
+        cloud_classifier.record_provider("ollama", "https://api.example.com");
+        let spoofed_ollama = Route::codex_api("ollama/foo".into());
+        let routes = vec![Route::CODEX_SUBSCRIPTION, spoofed_ollama.clone()];
+        let verified_cloud = cloud_classifier.verified_local_aliases(&routes);
+        assert!(verified_cloud.is_empty());
+
+        let cloud_plan = build_execution_plan(&PlannerInputs {
+            current_route: Route::CODEX_SUBSCRIPTION,
+            current_model: None,
+            draft_hint: "private audit",
+            local_host_id: "host-a",
+            local_host_name: "workstation",
+            local_routes: &routes,
+            local_resources: None,
+            subscription_usage: None,
+            peer_hosts: &[],
+            routing_policies: &[],
+            allow_local_only: true,
+            sensitivity_cap: None,
+            local_api_aliases: &verified_cloud,
+            now_secs: 1_800_000_000,
+        });
+        assert!(
+            cloud_plan
+                .options
+                .iter()
+                .all(|o| o.preset != PlanPreset::LocalPrivate),
+            "ollama/foo backed by https://api.example.com must NEVER be classified as LocalPrivate"
+        );
+        let fast_opt = cloud_plan
+            .options
+            .iter()
+            .find(|o| o.preset == PlanPreset::FastApi)
+            .unwrap();
+        assert_eq!(fast_opt.route, spoofed_ollama);
+        assert_eq!(fast_opt.privacy_badge, PrivacyBadge::Private);
+        assert!(
+            !fast_opt
+                .tradeoff_badges
+                .iter()
+                .any(|b| b == "Zero cloud egress")
+        );
+
+        let mut loopback_classifier = ProviderEndpointClassifier::default();
+        loopback_classifier.record_provider("custom-vllm", "http://127.0.0.1:11434");
+        let loopback_route = Route::codex_api("custom-vllm/qwen2.5-coder".into());
+        let loopback_routes = vec![Route::CODEX_SUBSCRIPTION, loopback_route.clone()];
+        let verified_loopback = loopback_classifier.verified_local_aliases(&loopback_routes);
+        assert!(verified_loopback.contains("custom-vllm/qwen2.5-coder"));
+
+        let loopback_plan = build_execution_plan(&PlannerInputs {
+            current_route: Route::CODEX_SUBSCRIPTION,
+            current_model: None,
+            draft_hint: "private audit",
+            local_host_id: "host-a",
+            local_host_name: "workstation",
+            local_routes: &loopback_routes,
+            local_resources: None,
+            subscription_usage: None,
+            peer_hosts: &[],
+            routing_policies: &[],
+            allow_local_only: true,
+            sensitivity_cap: None,
+            local_api_aliases: &verified_loopback,
+            now_secs: 1_800_000_000,
+        });
+        let local_opt = loopback_plan
+            .options
+            .iter()
+            .find(|o| o.preset == PlanPreset::LocalPrivate)
+            .expect("route pointed at http://127.0.0.1:11434 must be classified as LocalPrivate");
+        assert_eq!(local_opt.route, loopback_route);
+        assert_eq!(local_opt.privacy_badge, PrivacyBadge::LocalOnly);
+        assert!(
+            local_opt
+                .tradeoff_badges
+                .iter()
+                .any(|b| b == "Zero cloud egress")
+        );
+    }
+
+    #[test]
+    fn historical_unavailable_session_route_is_preserved_as_baseline_without_being_recommended() {
+        let historical_codex = Route::CODEX_SUBSCRIPTION;
+        let available_claude = Runtime::Claude.route(None);
+        let available_api = Runtime::Claude.route(Some("anthropic/claude-haiku-4-5".into()));
+        let plan = build_execution_plan(&PlannerInputs {
+            current_route: historical_codex.clone(),
+            current_model: Some("gpt-5".into()),
+            draft_hint: "",
+            local_host_id: "host-a",
+            local_host_name: "workstation",
+            local_routes: &[available_claude.clone(), available_api],
+            local_resources: None,
+            subscription_usage: None,
+            peer_hosts: &[],
+            routing_policies: &[],
+            allow_local_only: false,
+            sensitivity_cap: None,
+            local_api_aliases: &BTreeSet::new(),
+            now_secs: 1_800_000_000,
+        });
+        assert_eq!(plan.current_route, historical_codex);
+        assert!(
+            plan.options.iter().all(|o| o.route != historical_codex),
+            "unavailable historical route must never be silently reinserted as a recommendation: {:?}",
+            plan.options
+        );
+        let sub = plan
+            .options
+            .iter()
+            .find(|o| o.preset == PlanPreset::CurrentSubscription)
+            .unwrap();
+        assert_eq!(sub.route, available_claude);
+        assert!(sub.billing_changes_from_current);
     }
 }

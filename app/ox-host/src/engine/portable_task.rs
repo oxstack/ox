@@ -138,7 +138,7 @@ impl Engine {
         Ok(())
     }
 
-    fn collect_portable_workers(
+    pub(super) fn collect_portable_workers(
         &self,
         scope: &Scope,
         lead_thread: &str,
@@ -247,6 +247,9 @@ fn compute_portable_preflight(
         );
     }
     for d in &destinations {
+        if !d.capabilities_verified {
+            continue;
+        }
         let set = d
             .capabilities
             .iter()
@@ -382,6 +385,13 @@ fn list_portable_destinations(
     let Some(rows) = inv["hosts"].as_array() else {
         return Vec::new();
     };
+    parse_portable_destinations_from_inventory_rows(rows, target_route)
+}
+
+fn parse_portable_destinations_from_inventory_rows(
+    rows: &[Value],
+    target_route: &Route,
+) -> Vec<PortableTaskDestination> {
     let mut out = Vec::new();
     for row in rows {
         if row["parent_host"] == true {
@@ -398,18 +408,24 @@ fn list_portable_destinations(
             .filter(|n| !n.trim().is_empty())
             .unwrap_or(&id)
             .to_owned();
-        let online = row["status"] == "online";
+        let status = row["status"].as_str().unwrap_or("unavailable");
+        let paused = !row["pause"].is_null();
+        let online = status == "online" && !paused;
         let has_project = row["has_project"] == true;
+        let peer_supports_moves = row["supports_session_moves"].as_bool().unwrap_or(false);
         let may_accept_moves = row["grant"]["may_accept_moves"].as_bool().unwrap_or(false);
-        let supports_move = may_accept_moves && target_route.runtime.supports_session_moves();
+        let routes_known = row["routes_known"].as_bool().unwrap_or(false);
         let routes: Vec<Route> = serde_json::from_value(row["routes"].clone()).unwrap_or_default();
+        let supports_move = online
+            && peer_supports_moves
+            && may_accept_moves
+            && target_route.runtime.supports_session_moves();
         let os = h["resources"]["os"].as_str().map(str::to_owned);
         let mut capabilities = Vec::new();
+        // Record reported OS, GPUs, runtimes, labels, and probed `capabilities` without
+        // ever assuming macOS implies `ios-simulator`.
         if let Some(os_str) = &os {
             capabilities.push(os_str.to_ascii_lowercase());
-            if os_str.eq_ignore_ascii_case("macos") {
-                capabilities.push("ios-simulator".into());
-            }
         }
         if h["resources"]["gpus"]
             .as_array()
@@ -431,10 +447,42 @@ fn list_portable_destinations(
                 }
             }
         }
-        let unavailable_reason = if !online {
-            Some("Offline".into())
-        } else if !supports_move && !has_project {
-            Some("Enable session moves or open this repo on destination".into())
+        let capabilities_verified =
+            if let Some(probed) = row.get("capabilities").and_then(Value::as_array) {
+                for cap in probed {
+                    if let Some(s) = cap.as_str() {
+                        let lower = s.to_ascii_lowercase();
+                        if !capabilities.contains(&lower) {
+                            capabilities.push(lower);
+                        }
+                    }
+                }
+                true
+            } else {
+                false
+            };
+        let unavailable_reason = if paused {
+            Some("Destination host is paused or draining".into())
+        } else if !online {
+            Some(match status {
+                "needs_update" => "Update OX on destination host".into(),
+                "access_denied" => "Host link access denied".into(),
+                _ => "Offline".into(),
+            })
+        } else if !target_route.runtime.supports_session_moves() {
+            Some(format!(
+                "{} does not support live session moves",
+                target_route.runtime.name()
+            ))
+        } else if !peer_supports_moves {
+            Some("Destination host does not advertise supports_session_moves".into())
+        } else if !may_accept_moves {
+            Some("Enable move acceptance grant on destination host".into())
+        } else if !routes_known || !routes.contains(target_route) {
+            Some(format!(
+                "{} is unavailable on destination host",
+                target_route.label()
+            ))
         } else {
             None
         };
@@ -446,7 +494,9 @@ fn list_portable_destinations(
             has_project,
             os,
             routes,
+            routes_known,
             capabilities,
+            capabilities_verified,
             unavailable_reason,
         });
     }
@@ -562,5 +612,88 @@ mod tests {
                 .unwrap()
                 .contains("LOCAL_SECRET_DO_NOT_EXPORT")
         );
+    }
+
+    #[test]
+    fn inventory_destination_parser_requires_supports_session_moves_exact_route_and_never_assumes_macos_simulator()
+     {
+        let rows = vec![
+            json!({
+                "parent_host": false,
+                "status": "online",
+                "host": {"id": "mac-no-moves", "name": "Mac No Moves", "resources": {"os": "macos"}},
+                "grant": {"may_accept_moves": true},
+                "supports_session_moves": false,
+                "routes_known": true,
+                "routes": [Route::CODEX_SUBSCRIPTION],
+                "has_project": true,
+            }),
+            json!({
+                "parent_host": false,
+                "status": "online",
+                "host": {"id": "mac-wrong-route", "name": "Mac Wrong Route", "resources": {"os": "macos"}},
+                "grant": {"may_accept_moves": true},
+                "supports_session_moves": true,
+                "routes_known": true,
+                "routes": [Route::codex_api("openai/gpt-5-mini".into())],
+                "has_project": true,
+            }),
+            json!({
+                "parent_host": false,
+                "status": "online",
+                "host": {"id": "mac-ready", "name": "Mac Ready", "resources": {"os": "macos"}},
+                "grant": {"may_accept_moves": true},
+                "supports_session_moves": true,
+                "routes_known": true,
+                "routes": [Route::CODEX_SUBSCRIPTION],
+                "has_project": true,
+            }),
+        ];
+        let dests =
+            parse_portable_destinations_from_inventory_rows(&rows, &Route::CODEX_SUBSCRIPTION);
+        assert_eq!(dests.len(), 3);
+
+        // 1. Missing `supports_session_moves` blocks `supports_move` and `evaluate_portable_preflight`!
+        assert!(!dests[0].supports_move);
+        assert!(
+            !dests[0].capabilities.iter().any(|c| c == "ios-simulator"),
+            "macOS must never implicitly add ios-simulator capability"
+        );
+        assert!(!dests[0].capabilities_verified);
+        let (_, ready_0) = evaluate_portable_preflight(
+            Some(&dests[0]),
+            &Route::CODEX_SUBSCRIPTION,
+            0,
+            true,
+            0,
+            &std::collections::BTreeSet::new(),
+        );
+        assert!(!ready_0);
+
+        // 2. Mismatched billing route blocks readiness cleanly!
+        assert!(dests[1].unavailable_reason.is_some());
+        let (_, ready_1) = evaluate_portable_preflight(
+            Some(&dests[1]),
+            &Route::CODEX_SUBSCRIPTION,
+            0,
+            true,
+            0,
+            &std::collections::BTreeSet::new(),
+        );
+        assert!(!ready_1);
+
+        // 3. Full move eligibility (`supports_session_moves == true`, `may_accept_moves == true`,
+        //    and exact `Route::CODEX_SUBSCRIPTION`) reports ready!
+        assert!(dests[2].supports_move);
+        assert!(dests[2].unavailable_reason.is_none());
+        let (_, ready_2) = evaluate_portable_preflight(
+            Some(&dests[2]),
+            &Route::CODEX_SUBSCRIPTION,
+            0,
+            true,
+            0,
+            &std::collections::BTreeSet::new(),
+        );
+        assert!(ready_2);
     }
 }

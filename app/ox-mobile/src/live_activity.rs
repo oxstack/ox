@@ -98,6 +98,7 @@ pub(crate) struct Preview<K> {
     scope: K,
     thread: String,
     presentation: Option<(Phase, Option<f64>)>,
+    fleet: Option<FleetSummary>,
     run: Option<String>,
     run_started_at: Option<f64>,
     last_sent_at: Option<Instant>,
@@ -110,6 +111,7 @@ impl<K: PartialEq> Preview<K> {
             scope,
             thread,
             presentation: None,
+            fleet: None,
             run: None,
             run_started_at: None,
             last_sent_at: None,
@@ -131,7 +133,7 @@ impl<K: PartialEq> Preview<K> {
         self.presentation.is_some()
     }
 
-    #[cfg(all(target_os = "ios", feature = "live-activity"))]
+    #[cfg(any(all(target_os = "ios", feature = "live-activity"), test))]
     pub(crate) fn turn(&self) -> Option<&str> {
         self.run.as_deref()
     }
@@ -184,10 +186,50 @@ impl<K: PartialEq> Preview<K> {
         }
     }
 
+    /// Observe both the tracked conversation's authoritative turn state and the
+    /// optional aggregate fleet summary across active/paired sessions.
+    ///
+    /// Emits an update whenever aggregate fleet counts change while the tracked
+    /// conversation is active (`Running` or `NeedsApproval`), even when the
+    /// conversation's own `(phase, started_at)` did not change, while keeping
+    /// single-session payloads (`fleet == None`) backward-compatible and never
+    /// starting an activity for an `Idle` or `Unknown` conversation.
+    #[cfg_attr(
+        not(any(all(target_os = "ios", feature = "live-activity"), test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn observe_with_fleet(
+        &mut self,
+        observation: Observation,
+        fleet: Option<FleetSummary>,
+        now: ObservationTime,
+    ) -> Option<(Command, Option<FleetSummary>)> {
+        let normalized = fleet.and_then(FleetSummary::normalized);
+        match observation {
+            Observation::Unknown => None,
+            Observation::Idle => self.end().map(|cmd| (cmd, None)),
+            active @ (Observation::Running { .. } | Observation::NeedsApproval { .. }) => {
+                let monotonic = now.monotonic;
+                if let Some(cmd) = self.observe(active, now) {
+                    self.fleet = normalized;
+                    return Some((cmd, normalized));
+                }
+                let (phase, started_at) = self.presentation?;
+                if self.fleet != normalized {
+                    self.fleet = normalized;
+                    self.last_sent_at = Some(monotonic);
+                    return Some((Command::Update { phase, started_at }, normalized));
+                }
+                None
+            }
+        }
+    }
+
     /// End the activity once. Ending an activity that is not shown does
     /// nothing, so leaving and switching away can call this freely.
     pub(crate) fn end(&mut self) -> Option<Command> {
         self.presentation.take()?;
+        self.fleet = None;
         self.run = None;
         self.run_started_at = None;
         self.last_sent_at = None;
@@ -229,7 +271,7 @@ pub(crate) struct FleetSummary {
 }
 
 #[cfg_attr(
-    not(all(target_os = "ios", feature = "live-activity")),
+    not(any(all(target_os = "ios", feature = "live-activity"), test)),
     allow(dead_code)
 )]
 impl FleetSummary {
@@ -239,6 +281,21 @@ impl FleetSummary {
             .saturating_add(self.needs_you_count)
             .saturating_add(self.ready_count);
         total > 1 || self.ready_count > 0
+    }
+
+    pub(crate) fn normalized(self) -> Option<Self> {
+        self.should_show().then_some(self)
+    }
+
+    pub(crate) fn headline(self) -> Option<String> {
+        self.should_show().then(|| {
+            ox_desk_core::mission_control::MissionCounts {
+                working: self.working_count as usize,
+                needs_you: self.needs_you_count as usize,
+                ready_for_review: self.ready_count as usize,
+            }
+            .live_activity_headline()
+        })
     }
 }
 
@@ -310,7 +367,7 @@ pub(crate) fn issue_with_fleet(command: Command, fleet: Option<FleetSummary>) {
 
 #[cfg(all(target_os = "ios", feature = "live-activity"))]
 pub(crate) mod remote {
-    use super::{Command, Phase};
+    use super::{Command, FleetSummary, Phase};
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use gpui::{BackgroundExecutor, Task};
     use ox_desk_core::host_protocol::Scope;
@@ -328,6 +385,15 @@ pub(crate) mod remote {
 
     unsafe extern "C" {
         fn ox_live_activity_remote_show(generation: u64, phase: *const c_char, epoch_seconds: f64);
+        fn ox_live_activity_remote_show_fleet(
+            generation: u64,
+            phase: *const c_char,
+            epoch_seconds: f64,
+            working_count: i32,
+            needs_you_count: i32,
+            ready_count: i32,
+            headline: *const c_char,
+        );
         fn ox_live_activity_copy_push_token(
             generation: u64,
             buffer: *mut c_char,
@@ -377,7 +443,7 @@ pub(crate) mod remote {
             })
         }
 
-        pub(crate) fn show(&self, command: Command) {
+        pub(crate) fn show(&self, command: Command, fleet: Option<FleetSummary>) {
             let (phase, started_at) = match command {
                 Command::Start { started_at } => (Phase::Running, Some(started_at)),
                 Command::Update { phase, started_at } => (phase, started_at),
@@ -387,12 +453,28 @@ pub(crate) mod remote {
                 self.anchor.store(started_at as i64, Ordering::Relaxed);
             }
             let phase = CString::new(phase.name()).expect("phase names contain no NUL");
-            unsafe {
-                ox_live_activity_remote_show(
-                    self.generation,
-                    phase.as_ptr(),
-                    started_at.unwrap_or(0.0),
-                );
+            if let Some(summary) = fleet.and_then(FleetSummary::normalized) {
+                let headline = summary.headline().and_then(|s| CString::new(s).ok());
+                let headline_ptr = headline.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+                unsafe {
+                    ox_live_activity_remote_show_fleet(
+                        self.generation,
+                        phase.as_ptr(),
+                        started_at.unwrap_or(0.0),
+                        summary.working_count.min(i32::MAX as u32) as i32,
+                        summary.needs_you_count.min(i32::MAX as u32) as i32,
+                        summary.ready_count.min(i32::MAX as u32) as i32,
+                        headline_ptr,
+                    );
+                }
+            } else {
+                unsafe {
+                    ox_live_activity_remote_show(
+                        self.generation,
+                        phase.as_ptr(),
+                        started_at.unwrap_or(0.0),
+                    );
+                }
             }
         }
     }
@@ -771,5 +853,114 @@ mod tests {
     fn phase_names_match_the_swift_model() {
         assert_eq!(Phase::Running.name(), "running");
         assert_eq!(Phase::NeedsApproval.name(), "needs_approval");
+    }
+
+    #[test]
+    fn fleet_count_changes_emit_updates_without_changing_turn_registration_or_single_session_payload()
+     {
+        let mut preview = preview();
+        let single_running = FleetSummary {
+            working_count: 1,
+            needs_you_count: 0,
+            ready_count: 0,
+        };
+        assert!(!single_running.should_show());
+        assert_eq!(single_running.normalized(), None);
+        assert_eq!(single_running.headline(), None);
+
+        // Idle conversation never starts a Live Activity even if other fleet sessions are active.
+        let fleet_two = FleetSummary {
+            working_count: 2,
+            needs_you_count: 1,
+            ready_count: 0,
+        };
+        assert_eq!(
+            preview.observe_with_fleet(Observation::Idle, Some(fleet_two), time(990.0)),
+            None
+        );
+
+        // Single-session start preserves backward-compatible `None` fleet payload.
+        assert_eq!(
+            preview.observe_with_fleet(running("turn-1"), Some(single_running), time(1_000.0)),
+            Some((
+                Command::Start {
+                    started_at: 1_000.0
+                },
+                None
+            ))
+        );
+        assert_eq!(preview.turn(), Some("turn-1"));
+        assert_eq!(
+            preview.observe_with_fleet(running("turn-1"), Some(single_running), time(1_001.0)),
+            None
+        );
+
+        // Aggregate fleet counts change while tracked conversation stays on turn-1:
+        // must emit an immediate Update carrying FleetSummary + headline without changing turn!
+        assert_eq!(
+            fleet_two.headline().as_deref(),
+            Some("2 working · 1 needs you")
+        );
+        assert_eq!(
+            preview.observe_with_fleet(running("turn-1"), Some(fleet_two), time(1_002.0)),
+            Some((
+                Command::Update {
+                    phase: Phase::Running,
+                    started_at: Some(1_000.0),
+                },
+                Some(fleet_two),
+            ))
+        );
+        assert_eq!(
+            preview.turn(),
+            Some("turn-1"),
+            "turn identity must remain stable so paired-host Registration is reused"
+        );
+        // Duplicate fleet counts within refresh window are deduplicated.
+        assert_eq!(
+            preview.observe_with_fleet(running("turn-1"), Some(fleet_two), time(1_003.0)),
+            None
+        );
+
+        // Ready count increase triggers another update on the same turn.
+        let fleet_with_ready = FleetSummary {
+            working_count: 1,
+            needs_you_count: 0,
+            ready_count: 2,
+        };
+        assert_eq!(
+            fleet_with_ready.headline().as_deref(),
+            Some("1 working · 2 ready")
+        );
+        assert_eq!(
+            preview.observe_with_fleet(running("turn-1"), Some(fleet_with_ready), time(1_004.0)),
+            Some((
+                Command::Update {
+                    phase: Phase::Running,
+                    started_at: Some(1_000.0),
+                },
+                Some(fleet_with_ready),
+            ))
+        );
+
+        // Returning to single-session drops fleet back to `None` immediately.
+        assert_eq!(
+            preview.observe_with_fleet(running("turn-1"), Some(single_running), time(1_005.0)),
+            Some((
+                Command::Update {
+                    phase: Phase::Running,
+                    started_at: Some(1_000.0),
+                },
+                None,
+            ))
+        );
+        assert_eq!(preview.turn(), Some("turn-1"));
+
+        // Ending clears turn and fleet cleanly.
+        assert_eq!(
+            preview.observe_with_fleet(Observation::Idle, Some(fleet_two), time(1_006.0)),
+            Some((Command::End, None))
+        );
+        assert_eq!(preview.turn(), None);
     }
 }

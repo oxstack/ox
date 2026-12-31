@@ -42,6 +42,9 @@ pub(crate) struct Inventory {
     routine_gates: bool,
     #[serde(default)]
     supports_session_moves: bool,
+    /// Probed host capabilities (`docker`, `ios-simulator`, `gpu`, installed runtimes, etc.).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    capabilities: Vec<String>,
     has_project: Option<bool>,
 }
 // A newer host may also run an agent or billing route this client cannot launch.
@@ -163,6 +166,19 @@ async fn sample(app: &App) -> io::Result<(Inventory, HashSet<String>)> {
             .collect()
     })
     .await?;
+    let mut extra_caps: Vec<String> = runtimes
+        .iter()
+        .map(|rt| rt.executable().to_owned())
+        .collect();
+    if host.resources.as_ref().is_some_and(|r| !r.gpus.is_empty()) {
+        extra_caps.push("gpu".into());
+    }
+    for label in &host.labels {
+        extra_caps.push(label.clone());
+    }
+    let detected_capabilities: Vec<String> = ox_memory::detect_local_capabilities(extra_caps)
+        .into_iter()
+        .collect();
     Ok((
         Inventory {
             host,
@@ -176,6 +192,7 @@ async fn sample(app: &App) -> io::Result<(Inventory, HashSet<String>)> {
             memory_brief: supports("worker_memory_brief"),
             routine_gates: supports(ox_desk_core::routines::ROUTINE_GATES_CAPABILITY),
             supports_session_moves: app.moves.is_some(),
+            capabilities: detected_capabilities,
         },
         projects,
     ))

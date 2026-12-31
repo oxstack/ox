@@ -62,12 +62,142 @@ impl MissionCounts {
 }
 
 /// Why a card sits in Mission Control's top **NEEDS YOU** band.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NeedsYouKind {
     Approval,
     Question,
     QuotaReset,
     BlockedTerminal,
+}
+
+/// Typed diff summary projected onto [`crate::host_protocol::SessionView`] by `Store`
+/// and consumed by Mobile Mission Control (`mission_control_model.rs`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MissionDiffSummary {
+    pub files: usize,
+    pub additions: usize,
+    pub deletions: usize,
+}
+
+impl MissionDiffSummary {
+    pub fn is_non_empty(self) -> bool {
+        self.files > 0 || self.additions > 0 || self.deletions > 0
+    }
+
+    pub fn format_label(self) -> Option<String> {
+        if !self.is_non_empty() {
+            return None;
+        }
+        if self.files > 0 && (self.additions > 0 || self.deletions > 0) {
+            let noun = if self.files == 1 { "file" } else { "files" };
+            Some(format!(
+                "{} {noun} (+{} -{})",
+                self.files, self.additions, self.deletions
+            ))
+        } else if self.additions > 0 || self.deletions > 0 {
+            Some(format!("+{} -{}", self.additions, self.deletions))
+        } else {
+            let noun = if self.files == 1 { "file" } else { "files" };
+            Some(format!("{} {noun}", self.files))
+        }
+    }
+}
+
+/// Typed waiting classification projected from pending `Ask` records on `Store`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionWaitingKind {
+    Approval,
+    Question,
+}
+
+/// Typed producer-to-consumer Mission Control projection embedded in `SessionView.detail`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SessionMissionProjection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_kind: Option<SessionWaitingKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_summary: Option<MissionDiffSummary>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_screenshots: bool,
+}
+
+impl SessionMissionProjection {
+    pub fn is_empty(&self) -> bool {
+        self.waiting_kind.is_none()
+            && !self
+                .diff_summary
+                .is_some_and(MissionDiffSummary::is_non_empty)
+            && !self.has_screenshots
+    }
+
+    /// Stamp typed `detail["mission"]` plus backward-compatible `detail["waiting_kind"]`
+    /// and `detail["marks"]` fields so mixed-release clients and tests decode cleanly.
+    pub fn stamp_into_detail(&self, detail: &mut serde_json::Value) {
+        let diff_summary = self.diff_summary.filter(|d| d.is_non_empty());
+        if self.waiting_kind.is_none() && diff_summary.is_none() && !self.has_screenshots {
+            return;
+        }
+        let normalized = Self {
+            waiting_kind: self.waiting_kind,
+            diff_summary,
+            has_screenshots: self.has_screenshots,
+        };
+        detail["mission"] = serde_json::json!(normalized);
+        if let Some(kind) = self.waiting_kind {
+            detail["waiting_kind"] = serde_json::json!(kind);
+        }
+        if let Some(diff) = diff_summary {
+            detail["marks"]["diff_summary"] = serde_json::json!(diff);
+        }
+        if self.has_screenshots {
+            detail["marks"]["has_screenshots"] = serde_json::Value::Bool(true);
+        }
+    }
+
+    /// Read the typed Mission Control projection from `SessionView.detail`, falling back
+    /// to legacy `waiting_kind` / `marks` fields for older hosts or synthetic fixtures.
+    pub fn from_detail(detail: &serde_json::Value) -> Self {
+        if let Some(mission) = detail.get("mission")
+            && let Ok(mut parsed) = serde_json::from_value::<Self>(mission.clone())
+        {
+            parsed.diff_summary = parsed.diff_summary.filter(|d| d.is_non_empty());
+            if !parsed.has_screenshots {
+                parsed.has_screenshots = detail["image_result"].is_object()
+                    || detail["marks"]["has_screenshots"] == true;
+            }
+            return parsed;
+        }
+
+        let waiting_kind = match detail["waiting_kind"].as_str() {
+            Some("question") => Some(SessionWaitingKind::Question),
+            Some("approval") => Some(SessionWaitingKind::Approval),
+            _ => None,
+        };
+        let diff_obj = &detail["marks"]["diff_summary"];
+        let files = diff_obj["files"]
+            .as_u64()
+            .or_else(|| detail["changed_files"].as_u64())
+            .unwrap_or(0) as usize;
+        let additions = diff_obj["additions"].as_u64().unwrap_or(0) as usize;
+        let deletions = diff_obj["deletions"].as_u64().unwrap_or(0) as usize;
+        let candidate = MissionDiffSummary {
+            files,
+            additions,
+            deletions,
+        };
+        let diff_summary = candidate.is_non_empty().then_some(candidate);
+        let has_screenshots = detail["marks"]["has_screenshots"] == true
+            || diff_obj["screenshots"].as_u64().is_some_and(|n| n > 0)
+            || detail["image_result"].is_object();
+
+        Self {
+            waiting_kind,
+            diff_summary,
+            has_screenshots,
+        }
+    }
 }
 
 impl NeedsYouKind {

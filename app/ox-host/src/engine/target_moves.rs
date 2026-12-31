@@ -24,6 +24,8 @@ pub(super) struct TargetMoves {
 struct MoveDisplay {
     logical: serde_json::Value,
     title: String,
+    portable_task_status: serde_json::Value,
+    portable_task: serde_json::Value,
 }
 
 struct Warming {
@@ -76,11 +78,15 @@ impl Engine {
             .displayed
             .entry(scope.clone())
             .or_default()
-            .entry(row.id.clone())
-            .or_insert_with(|| MoveDisplay {
-                logical: row.detail["logical_session_id"].clone(),
-                title: row.title.clone(),
-            });
+            .insert(
+                row.id.clone(),
+                MoveDisplay {
+                    logical: row.detail["logical_session_id"].clone(),
+                    title: row.title.clone(),
+                    portable_task_status: row.detail["portable_task_status"].clone(),
+                    portable_task: row.detail["portable_task"].clone(),
+                },
+            );
     }
 
     /// Load the destination's saved page into the same timeline as new turns.
@@ -188,6 +194,13 @@ impl Engine {
                 .find(|previous| previous.id == row.id)
             {
                 previous.detail["logical_session_id"] = row.detail["logical_session_id"].clone();
+                if !row.detail["portable_task_status"].is_null() {
+                    previous.detail["portable_task_status"] =
+                        row.detail["portable_task_status"].clone();
+                }
+                if !row.detail["portable_task"].is_null() {
+                    previous.detail["portable_task"] = row.detail["portable_task"].clone();
+                }
                 row.title.clone_from(&previous.title);
             } else {
                 state.sessions.push(row.clone());
@@ -392,6 +405,7 @@ impl Engine {
         let target = VerifiedTarget::load(&self.state_dir, plan)?;
         target.check_activation(&commit.prepared)?;
         let activated = ledger.activate_receiver(source, commit)?;
+        self.ingest_move_portable_sidecar(&target, native)?;
         let row = target.catalog_row_for(&self.source_moves.ledger, &plan.target_scope, native)?;
         self.remember_moved_row(&plan.target_scope, &row);
         let logical = &row.detail["logical_session_id"];
@@ -494,6 +508,92 @@ impl Engine {
         let text = target.claude_request(&self.source_moves.ledger, scope, thread, text)?;
         Ok(Some((plan.id, thread.clone(), text)))
     }
+
+    /// Ingest validated portable-task sidecar memories and queued prompts onto the
+    /// destination host upon move activation.
+    fn ingest_move_portable_sidecar(
+        &mut self,
+        target: &VerifiedTarget,
+        native: &str,
+    ) -> io::Result<()> {
+        let Some(portable) = target.portable_task()? else {
+            return Ok(());
+        };
+        let plan = target.plan();
+        let project_id = ox_memory::canonical_project_id(&plan.target_scope.project);
+        let ts_ms = (portable.created_at.max(1) as u64).saturating_mul(1000);
+        let mut incoming = Vec::with_capacity(portable.memories.len());
+        for item in &portable.memories {
+            let Ok(sensitivity) = ox_memory::Sensitivity::parse(&item.sensitivity) else {
+                continue;
+            };
+            if sensitivity == ox_memory::Sensitivity::LocalOnly {
+                continue;
+            }
+            let Ok(kind) = ox_memory::Kind::parse(&item.kind) else {
+                continue;
+            };
+            let mem_scope = if item.scope == "global" {
+                ox_memory::Scope::Global
+            } else if item.scope == "project" || item.scope.starts_with("project:") {
+                ox_memory::Scope::Project(project_id.clone())
+            } else if let Some(host_key) = item.scope.strip_prefix("host:") {
+                if host_key == self.host_id.to_string() {
+                    ox_memory::Scope::Host(host_key.to_owned())
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+            incoming.push(ox_memory::MemoryEntry {
+                id: item.id.clone(),
+                scope: mem_scope,
+                kind,
+                sensitivity,
+                text: item.text.clone(),
+                tags: Vec::new(),
+                pin: item.pinned,
+                created_at_ms: ts_ms,
+                updated_at_ms: ts_ms,
+                source_host: portable.source_host_id.clone(),
+                seq: 0,
+                deleted: false,
+                source_run: None,
+                verified_at: item.verified_at,
+                verified_host: item.verified_host.clone(),
+                applies_to_capability: item.applies_to_capability.clone(),
+                stale_reason: None,
+                stale_since: None,
+                cleared_provenance: Default::default(),
+                extra: Default::default(),
+            });
+        }
+        if !incoming.is_empty() {
+            let store = ox_memory::MemoryStore::open(ox_memory::store_path_for(&self.host_dir));
+            store.merge_remote(&incoming).map_err(|e| {
+                io::Error::other(format!("Could not ingest portable memories: {e}"))
+            })?;
+        }
+        if !portable.queued_prompts.is_empty()
+            && self.ledger.queue(&plan.target_scope, native).is_none()
+        {
+            let prompts: Vec<ox_desk_core::mentions::QueuedPrompt> = portable
+                .queued_prompts
+                .iter()
+                .enumerate()
+                .map(|(idx, text)| ox_desk_core::mentions::QueuedPrompt {
+                    id: format!("portable-q-{}-{idx}", plan.id),
+                    text: text.clone(),
+                    created_at: portable.created_at.max(0) as u64,
+                    ..Default::default()
+                })
+                .collect();
+            self.ledger
+                .save_queue(&plan.target_scope, native, &prompts, None)?;
+        }
+        Ok(())
+    }
 }
 
 impl TargetMoves {
@@ -503,6 +603,12 @@ impl TargetMoves {
         };
         row.detail["logical_session_id"] = display.logical.clone();
         row.detail["owned"] = serde_json::Value::Bool(true);
+        if !display.portable_task_status.is_null() {
+            row.detail["portable_task_status"] = display.portable_task_status.clone();
+        }
+        if !display.portable_task.is_null() {
+            row.detail["portable_task"] = display.portable_task.clone();
+        }
         if row.detail["row"]["name"].is_null() {
             row.title.clone_from(&display.title);
             if let Some(runtime_row) = row.detail["row"].as_object_mut() {

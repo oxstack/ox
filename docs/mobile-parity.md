@@ -142,48 +142,75 @@ or **Dismiss** to remove the saved follow-up.
 
 Before sending a prompt on Desktop or Mobile, choose **Plan run…** to open the
 optional **Execution Planner** (`execution_planner` capability on protocol 13,
-minimum 12). The host builds a read-only `ExecutionPlan` uniting configured
-routes, remaining subscription quota windows, paired host hardware and load,
-and `ox-memory` `RoutingPolicy` rules into selectable presets (**Current
-subscription**, **Fast API**, **Economical**, **Parallel fleet**, and **Local
-private**). Direct **Send** never waits on or requires the planner. Any preset
-that changes billing or provider from the active route displays a **Billing
-change** badge, is never pre-selected silently, and updates the composer target
-route only after an explicit selection and **Apply plan** (never auto-sending).
-**Local private** recommends only routes that satisfy the `LocalOnly`
-sensitivity ceiling (never cloud subscription accounts or Google Antigravity).
+minimum 12). The host builds a read-only `ExecutionPlan` uniting currently
+available routes (keeping any unavailable historical session route solely as
+the billing-comparison baseline), remaining subscription quota windows, paired
+host hardware and load, and `ox-memory` `RoutingPolicy` rules into selectable
+presets (**Current subscription**, **Fast API**, **Economical**, **Parallel
+fleet**, and **Local private**). Direct **Send** never waits on or requires the
+planner. Any preset that changes billing or provider from the active route
+displays a **Billing change** badge, is never pre-selected silently, and
+updates the composer target route only after an explicit selection and **Apply
+plan** (never auto-sending). Selecting a remote **Parallel fleet** preset on an
+active thread opens **Continue elsewhere…** preflight; selecting it on an
+unstarted draft keeps the draft saved and surfaces an actionable status banner
+with a 1-tap **Switch to \<host\>** (or **Open Hosts**) action. **Local
+private** recommends only routes whose resolved provider endpoint is verified
+as a local loopback or Unix-socket endpoint and that satisfy the `LocalOnly`
+sensitivity ceiling (never cloud subscription accounts, remote HTTPS endpoints,
+or Google Antigravity).
 
 On OX Mobile Home, toggle **Mission Control** (or **Settings → WORKSPACE →
 Mission Control on Home**, saved locally on the device) for a decision-first
-overview header (`N working · M need you · K ready for review`) and actionable
-**Needs you** (approvals, questions, quota-reset auto-resume, active host
-terminals), **Ready for review** (completed turns and workers with diff stats
-and screenshot pills), and **Working** cards. When multiple sessions or workers
-are active across hosts, the opt-in iPhone Live Activity payload carries
-additive optional fleet counts (`working_count`, `needs_you_count`,
-`ready_count`, `headline`) so Lock Screen and Dynamic Island can display a
-fleet summary such as `3 working · 1 needs you · 2 ready` while remaining
-backward compatible with single-session snapshots.
+overview header (`N working · M need you · K ready for review`) built on OX's
+shared lead-and-worker session-family tree across live and saved sessions. Lead
+cards preserve lead identity and offer expandable worker disclosures for nested
+OX workers, native subagents, and automated reviews, while unresolved or
+linked-host workers group separately under **Other workers**. Actionable
+**Needs you** cards cover approvals, typed pending questions, quota-reset
+auto-resume, and active host terminals (with waiting workers directly reachable
+when their lead is collapsed and nested when their waiting lead is expanded);
+**Ready for review** cards display projected turn diff stats, screenshot pills,
+and 1-tap **Open session** and **Turn review** actions that preserve the
+requested Turn Review destination across conversation loading and paired-host
+navigation; and **Working** cards keep leads live whenever any subordinate
+worker is running. When multiple sessions or workers are active across hosts,
+the opt-in iPhone Live Activity delivers additive optional fleet counts
+(`working_count`, `needs_you_count`, `ready_count`, `headline`) through both
+the registered paired-host activity path and local updates whenever aggregate
+fleet counts change, while remaining backward compatible with single-session
+snapshots.
 
 Saved `ox-memory` entries support optional evidence provenance (`source_run`,
 `verified_at`, `verified_host`, `applies_to_capability`, `stale_reason`,
-`stale_since`), replicated across `memory_sync` while preserving unknown fields
-on older peers. Entries are flagged **Stale** when their required host
-capability is missing on the host or when optional `OX_MEMORY_STALE_DAYS` is
-set to a positive day limit (`0` by default, leaving age-based expiry off
-unless configured). Stale cards on Desktop and Mobile (`memory_freshness`)
-offer **Reverify**, **Update**, **Keep**, and **Forget**.
+`stale_since`), replicated across `memory_sync` and preserved across same-host
+rolling upgrades (`LocalOnly` entries, tombstones, provenance, and unknown
+fields included) as well as same-ID edits from older peers (using explicit
+`cleared_provenance` tombstones rather than field omission). Entries are
+flagged **Stale** when their required host capability is missing on the host or
+when optional `OX_MEMORY_STALE_DAYS` is set to a positive day limit (`0` by
+default, leaving age-based expiry off unless configured). Stale cards on
+Desktop and Mobile (`memory_freshness`) offer **Reverify**, **Update**,
+**Keep**, and **Forget**, with inline capability validation on Mobile memory
+forms and automatic Portable Task preflight invalidation after lifecycle
+mutations.
 
 From a Desktop thread header/menu or Mobile conversation **Tools**, choose
 **Continue elsewhere…** (`portable_task`) to inspect a versioned
-`PortableTaskBundle` (`portable-task-v1.json` sidecar alongside legacy move
-archives): objective and handoff excerpt, composer context chips and queued
-prompts, bounded `O_NOFOLLOW` working-tree snapshot and checkpoint reference,
-linked worker and verification summaries, and sensitivity-filtered `ox-memory`
-notes (`LocalOnly` entries are withheld from cross-host and exported bundles).
-Selecting a destination host runs live capability preflight checks (repository,
-runtime, required host capabilities, worktree readiness, and sensitivity
-policy) before **Continue on \<host\>** or **Export bundle**.
+`PortableTaskBundle` (`portable-task-v1.json` sidecar): objective and handoff
+excerpt, composer context chips and native-thread queued prompts, bounded
+`O_NOFOLLOW` working-tree snapshot with explicit Git `head_commit` OID and
+checkpoint reference, linked worker and verification summaries, and
+sensitivity-filtered `ox-memory` notes (`LocalOnly` entries are withheld from
+cross-host and exported bundles). Preflight readiness is bound strictly to
+`(thread, destination_host, route)` and verifies established session-move
+eligibility (`supports_session_moves`, project grant, and exact compatible
+route) plus probed host capabilities (reporting missing capability evidence as
+unverified rather than inferred from OS) before enabling **Continue on
+\<host\>** or destination export. Capable peers negotiate `portable_task_v1` on
+`move-reserve`, stream and verify the portable sidecar alongside the move
+archive, and ingest its metadata and shared memories on activation, while older
+peers fall back cleanly to the 3-file legacy session move with explicit status.
 
 ## The table
 

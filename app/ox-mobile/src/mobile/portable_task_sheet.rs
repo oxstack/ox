@@ -11,6 +11,7 @@ use super::{Mobile, Screen, button, column, keyboard};
 use crate::{
     arcade::{self, Palette, Tone},
     keyboard_on_tap,
+    mission_control_model::evaluate_mobile_portable_readiness,
 };
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, Focusable as _, FontWeight,
@@ -429,6 +430,7 @@ impl Mobile {
         let palette = Palette::get(cx);
         let thread = sheet.thread.clone();
         let selected_host = sheet.selected_host.clone();
+        let expected_route = self.scope.as_ref().map(|s| s.route.clone());
         let copied_feedback = sheet.copied_feedback;
         let loading = state.as_ref().is_some_and(|s| s.loading);
         let running = self
@@ -481,11 +483,59 @@ impl Mobile {
                     ),
             );
 
-        let mut active_destination: Option<PortableTaskDestination> = None;
-        let mut can_continue_on_host = false;
-        let mut export_json: Option<String> = None;
+        let (ready_pf, active_destination, can_continue_on_host, export_json) =
+            evaluate_mobile_portable_readiness(
+                state.as_ref(),
+                &thread,
+                selected_host.as_deref(),
+                expected_route.as_ref(),
+            );
 
-        match state {
+        let render_dest_row =
+            |destinations: &[PortableTaskDestination], cx: &mut Context<Self>| -> gpui::Div {
+                let mut dest_row = div().flex().flex_wrap().gap(px(8.));
+                for (idx, dest) in destinations.iter().enumerate() {
+                    let dest_id = dest.id.clone();
+                    let is_selected = selected_host.as_deref() == Some(dest.id.as_str());
+                    let label = if dest.online {
+                        dest.name.clone()
+                    } else {
+                        format!("{} (offline)", dest.name)
+                    };
+                    dest_row = dest_row.child(
+                        button(("mob-portable-dest", idx), label)
+                            .min_h(px(arcade::TOUCH_TARGET))
+                            .selected(is_selected)
+                            .toggled(is_selected)
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                if let Some(sh) = app.portable_task_sheet.as_mut() {
+                                    sh.selected_host = Some(dest_id.clone());
+                                    sh.copied_feedback = false;
+                                }
+                                app.refresh_mobile_portable_task(cx);
+                            })),
+                    );
+                }
+                let export_selected = selected_host.is_none();
+                dest_row = dest_row.child(
+                    button("mob-portable-export", "Export bundle")
+                        .min_h(px(arcade::TOUCH_TARGET))
+                        .selected(export_selected)
+                        .toggled(export_selected)
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            if let Some(sh) = app.portable_task_sheet.as_mut() {
+                                sh.selected_host = None;
+                                sh.copied_feedback = false;
+                            }
+                            app.refresh_mobile_portable_task(cx);
+                        })),
+                );
+                dest_row
+            };
+
+        match state.as_ref() {
             None => {
                 sheet_col = sheet_col.child(arcade::banner(
                     palette,
@@ -495,16 +545,12 @@ impl Mobile {
                     cx,
                 ));
             }
-            Some(ref st) if st.loading && st.preflight.is_none() => {
-                sheet_col = sheet_col.child(arcade::banner(
-                    palette,
-                    Tone::Accent,
-                    "PREFLIGHT",
-                    "Checking workspace snapshot, destination readiness, and memory freshness…",
-                    cx,
-                ));
-            }
-            Some(ref st) if st.error.is_some() => {
+            Some(st) if st.error.is_some() => {
+                if !st.known_destinations.is_empty() {
+                    sheet_col = sheet_col
+                        .child(arcade::eyebrow(palette, Tone::Muted, "DESTINATION", cx))
+                        .child(render_dest_row(&st.known_destinations, cx));
+                }
                 sheet_col = sheet_col.child(arcade::banner(
                     palette,
                     Tone::Error,
@@ -513,11 +559,8 @@ impl Mobile {
                     cx,
                 ));
             }
-            Some(ref st) => {
-                if let Some(pf) = &st.preflight {
-                    can_continue_on_host = pf.can_continue;
-                    export_json = pf.bundle.as_ref().map(|b| b.to_pretty_json());
-
+            Some(st) => {
+                if let Some(pf) = ready_pf {
                     if !pf.summary.objective.trim().is_empty() {
                         sheet_col = sheet_col.child(
                             div()
@@ -529,51 +572,9 @@ impl Mobile {
                     sheet_col = sheet_col.child(render_summary_pills(palette, &pf.summary, cx));
 
                     // Destination host picker
-                    let mut dest_row = div().flex().flex_wrap().gap(px(8.));
-                    for (idx, dest) in pf.destinations.iter().enumerate() {
-                        let dest_id = dest.id.clone();
-                        let is_selected = selected_host.as_deref() == Some(dest.id.as_str());
-                        if is_selected {
-                            active_destination = Some(dest.clone());
-                        }
-                        let label = if dest.online {
-                            dest.name.clone()
-                        } else {
-                            format!("{} (offline)", dest.name)
-                        };
-                        dest_row = dest_row.child(
-                            button(("mob-portable-dest", idx), label)
-                                .min_h(px(arcade::TOUCH_TARGET))
-                                .selected(is_selected)
-                                .toggled(is_selected)
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                    if let Some(sh) = app.portable_task_sheet.as_mut() {
-                                        sh.selected_host = Some(dest_id.clone());
-                                        sh.copied_feedback = false;
-                                    }
-                                    app.refresh_mobile_portable_task(cx);
-                                })),
-                        );
-                    }
-                    let export_selected = selected_host.is_none();
-                    dest_row = dest_row.child(
-                        button("mob-portable-export", "Export bundle")
-                            .min_h(px(arcade::TOUCH_TARGET))
-                            .selected(export_selected)
-                            .toggled(export_selected)
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                if let Some(sh) = app.portable_task_sheet.as_mut() {
-                                    sh.selected_host = None;
-                                    sh.copied_feedback = false;
-                                }
-                                app.refresh_mobile_portable_task(cx);
-                            })),
-                    );
                     sheet_col = sheet_col
                         .child(arcade::eyebrow(palette, Tone::Muted, "DESTINATION", cx))
-                        .child(dest_row);
+                        .child(render_dest_row(&pf.destinations, cx));
 
                     // Capability preflight checks (ASCII-safe `[OK]` / `[!]` on Android & iOS)
                     if !pf.checks.is_empty() {
@@ -647,6 +648,19 @@ impl Mobile {
                                 .child(self.render_mobile_stale_memory(idx, mem, palette, cx));
                         }
                     }
+                } else {
+                    if !st.known_destinations.is_empty() {
+                        sheet_col = sheet_col
+                            .child(arcade::eyebrow(palette, Tone::Muted, "DESTINATION", cx))
+                            .child(render_dest_row(&st.known_destinations, cx));
+                    }
+                    sheet_col = sheet_col.child(arcade::banner(
+                        palette,
+                        Tone::Accent,
+                        "PREFLIGHT",
+                        "Checking workspace snapshot, destination readiness, and memory freshness…",
+                        cx,
+                    ));
                 }
                 if let Some(msg) = st.last_memory_status.as_deref() {
                     sheet_col = sheet_col.child(
@@ -669,20 +683,17 @@ impl Mobile {
             ));
         }
 
-        let (cta_label, cta_enabled) = match &active_destination {
-            Some(dest) => {
+        let (cta_label, cta_enabled) = match (&selected_host, &active_destination) {
+            (Some(_), Some(dest)) => {
                 let label = if running {
                     format!("Continue on {} after turn", dest.name)
                 } else {
                     format!("Continue on {}", dest.name)
                 };
-                let ok = can_continue_on_host
-                    && dest.online
-                    && dest.supports_move
-                    && dest.unavailable_reason.is_none();
-                (label, ok)
+                (label, can_continue_on_host)
             }
-            None => (
+            (Some(_), None) => ("Checking destination…".to_owned(), false),
+            (None, _) => (
                 if copied_feedback {
                     "Copied bundle".to_owned()
                 } else {

@@ -1,7 +1,7 @@
 //! Stages one authenticated move's files without interpreting or activating them.
 use super::{State, move_admission::Binding, private_dir, read_registry, write_registry};
 use crate::{
-    move_manifest::{CHECKOUT, FileSpec, Manifest, PLAN, TRANSCRIPT},
+    move_manifest::{CHECKOUT, FileSpec, Manifest, PLAN, PORTABLE_TASK, TRANSCRIPT},
     server::Proof,
     worker_checkout::{
         ArchiveChunks, CHUNK,
@@ -26,12 +26,16 @@ const DIRECTORY: &str = "move-staging";
 const RECEIPT: &str = "receipt.json";
 
 impl Manifest {
-    fn files(&self) -> [(&str, &FileSpec); 3] {
-        [
+    fn files(&self) -> Vec<(&'static str, &FileSpec)> {
+        let mut files = vec![
             (PLAN, &self.plan),
             (TRANSCRIPT, &self.transcript),
             (CHECKOUT, &self.checkout),
-        ]
+        ];
+        if let Some(portable) = &self.portable_task {
+            files.push((PORTABLE_TASK, portable));
+        }
+        files
     }
 
     fn total_bytes(&self) -> io::Result<u64> {
@@ -611,6 +615,7 @@ mod tests {
                     plan: spec(P),
                     transcript: spec(T),
                     checkout: spec(C),
+                    portable_task: None,
                 },
             };
             let plan = Binding::for_plan(SOURCE, TARGET, TRANSFER, P);
@@ -926,5 +931,112 @@ mod tests {
         assert!(upload.existing().await.is_err());
         assert!(receive(&upload, chunks()).await.is_err());
         assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn websocket_stage_streams_and_verifies_optional_portable_task_sidecar_and_preserves_legacy_digest()
+     {
+        use axum::{Router, extract::WebSocketUpgrade, routing::get};
+        use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
+
+        const PORTABLE_BYTES: &[u8] = br#"{"schema_version":1,"objective":"Carry sidecar"}"#;
+        let (dir, mut raw_state, _) = fixture();
+        let (device, key) = pair(&mut raw_state, SOURCE);
+        accept_moves(&mut raw_state, &device, true);
+        let spec = |bytes: &[u8]| FileSpec {
+            bytes: bytes.len() as u64,
+            sha256: Sha256::digest(bytes).into(),
+        };
+        let manifest_with_sidecar = Manifest {
+            plan: spec(P),
+            transcript: spec(T),
+            checkout: spec(C),
+            portable_task: Some(spec(PORTABLE_BYTES)),
+        };
+        let legacy_manifest = manifest_with_sidecar.without_portable_task();
+        let legacy_json = serde_json::to_string(&legacy_manifest).unwrap();
+        assert!(
+            !legacy_json.contains("portable_task"),
+            "legacy 3-file manifest must omit portable_task completely for older peers: {legacy_json}"
+        );
+
+        let offer = Offer {
+            source: SOURCE.into(),
+            target: TARGET.into(),
+            transfer: TRANSFER.into(),
+            manifest: manifest_with_sidecar,
+        };
+        let plan = Binding::for_plan(SOURCE, TARGET, TRANSFER, P);
+        raw_state.reserve_move_plan(&device, &plan).unwrap();
+        raw_state
+            .admit_reserved_move(&device, &plan, &offer.binding().unwrap())
+            .unwrap();
+        let state = Arc::new(Mutex::new(raw_state));
+        let f = Fixture {
+            dir,
+            state: state.clone(),
+            device: device.clone(),
+            key,
+            offer: offer.clone(),
+        };
+
+        let app = Router::new().route(
+            "/",
+            get(move |ws: WebSocketUpgrade| async move {
+                ws.max_message_size(CHUNK).max_frame_size(CHUNK).on_upgrade(
+                    move |socket| async move {
+                        let mut connection = Connection::open(socket);
+                        stage_socket(state, &device, &mut connection, |staged| {
+                            let dir = staged.plan.parent().unwrap();
+                            assert_eq!(fs::read(dir.join(PORTABLE_TASK))?, PORTABLE_BYTES);
+                            Ok(serde_json::json!({
+                                "transfer": staged.receipt.transfer,
+                                "portable_verified": true,
+                            }))
+                        })
+                        .await
+                        .unwrap();
+                        connection.finish().await;
+                    },
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let running = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let sender_files = tempfile::tempdir().unwrap();
+        for (name, bytes) in [
+            (PLAN, P),
+            (TRANSCRIPT, T),
+            (CHECKOUT, C),
+            (PORTABLE_TASK, PORTABLE_BYTES),
+        ] {
+            fs::write(sender_files.path().join(name), bytes).unwrap();
+        }
+        let (socket, _) = connect_async(format!("ws://{address}")).await.unwrap();
+        let mut socket = Connection::open(socket);
+        let request = serde_json::to_string(&f.offer).unwrap();
+        let proof = f.proof(&request);
+        socket
+            .send(ClientMessage::text(
+                serde_json::json!({
+                    "request": request,
+                    "proof": {"nonce": proof.nonce, "signature": proof.signature},
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        let reply: serde_json::Value =
+            send_files_for_prepare(&mut socket, &f.offer, sender_files.path())
+                .await
+                .unwrap();
+        assert_eq!(
+            reply,
+            serde_json::json!({"transfer": TRANSFER, "portable_verified": true})
+        );
+        running.abort();
     }
 }

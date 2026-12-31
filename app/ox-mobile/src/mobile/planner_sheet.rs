@@ -12,7 +12,10 @@
 use super::{Mobile, Screen, button, column};
 use crate::{
     arcade::{self, Palette, Tone},
-    mission_control_model::{default_safe_mobile_preset, truncate_mobile_draft_hint},
+    mission_control_model::{
+        MobilePlanApplication, default_safe_mobile_preset, plan_mobile_execution_application,
+        truncate_mobile_draft_hint,
+    },
 };
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -98,25 +101,41 @@ impl Mobile {
         cx: &mut Context<Self>,
     ) {
         let owner = self.owner().map(str::to_owned);
-        if option.remote_host {
-            self.close_mobile_planner(cx);
-            if owner.is_some() && !self.creating {
-                self.open_mobile_portable_task(option.host_id, window, cx);
-            } else {
-                self.error = None;
-            }
-            cx.notify();
-            return;
-        }
-
-        self.close_mobile_planner(cx);
         let current_route = self.scope.as_ref().map(|s| &s.route);
-        if current_route != Some(&option.route) {
-            self.open_new_thread_on(option.route, window, cx);
-        } else if let Some(model) = option.model.filter(|m| !m.trim().is_empty())
-            && let Some(store) = self.store_mut()
-        {
-            let _ = store.dispatch(Action::ModelOptions(owner, Choice::Model(model)));
+        let matched_pairing = self.resolve_paired_host_for_plan(&option);
+        let decision = plan_mobile_execution_application(
+            &option,
+            owner.as_deref(),
+            self.creating,
+            current_route,
+            matched_pairing,
+        );
+        self.close_mobile_planner(cx);
+
+        match decision {
+            MobilePlanApplication::OpenPortableTask { host_id } => {
+                self.remote_plan_action = None;
+                self.open_mobile_portable_task(host_id, window, cx);
+            }
+            MobilePlanApplication::RemoteDraft(action) => {
+                self.error = None;
+                self.notice = Some(action.notice.clone());
+                self.remote_plan_action = Some(action);
+            }
+            MobilePlanApplication::SwitchLocalRoute(route) => {
+                self.remote_plan_action = None;
+                self.open_new_thread_on(route, window, cx);
+            }
+            MobilePlanApplication::SelectModel(model) => {
+                self.remote_plan_action = None;
+                if let Some(store) = self.store_mut() {
+                    let _ = store.dispatch(Action::ModelOptions(owner, Choice::Model(model)));
+                }
+            }
+            MobilePlanApplication::KeepCurrentRoute { notice } => {
+                self.remote_plan_action = None;
+                self.notice = Some(notice);
+            }
         }
         cx.notify();
     }

@@ -490,6 +490,11 @@ impl HostSessions {
         self.live.as_ref()
     }
 
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+    pub(crate) fn saved_history(&self) -> &[(Scope, SessionView)] {
+        self.saved.as_ref().map_or(&[], |(_, rows)| rows.as_slice())
+    }
+
     /// The rows to list and, when they are a saved copy, when it was saved.
     /// A saved row the live list has archived is left out.
     pub(crate) fn rows(&self, connection: Connection) -> (Vec<Recent>, Option<i64>) {

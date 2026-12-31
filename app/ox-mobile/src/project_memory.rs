@@ -94,15 +94,28 @@ pub(crate) fn parse_tags(raw: &str) -> Vec<String> {
     tags
 }
 
-pub(crate) fn normalize_capability(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    if trimmed.is_empty() || trimmed.len() > 64 {
-        return None;
+pub(crate) fn validate_capability(raw: &str) -> Result<Option<String>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
     }
-    trimmed
+    if trimmed.len() > 64 {
+        return Err("Capability names must be 64 characters or fewer.");
+    }
+    if !trimmed
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
-        .then_some(trimmed)
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/'))
+    {
+        return Err(
+            "Capability names may only use letters, numbers, '-', '_', '.', ':', or '/' (for example, ios-simulator).",
+        );
+    }
+    Ok(Some(trimmed.to_ascii_lowercase()))
+}
+
+#[cfg(test)]
+pub(crate) fn normalize_capability(raw: &str) -> Option<String> {
+    validate_capability(raw).ok().flatten()
 }
 
 /// A settings request this screen may send.

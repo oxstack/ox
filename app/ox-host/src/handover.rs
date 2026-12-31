@@ -55,6 +55,7 @@ pub(crate) fn starts_work(action: &Action) -> bool {
             | Action::WatchPr(..)
             | Action::InvestigatePr(_)
             | Action::CompactThread(_)
+            | Action::ManageMemoryLifecycle(..)
     )
 }
 
@@ -152,7 +153,7 @@ mod tests {
                 ..Default::default()
             }
         ))));
-        assert!(!starts_work(&Action::ManageMemoryLifecycle(
+        assert!(starts_work(&Action::ManageMemoryLifecycle(
             None,
             ox_desk_core::portable_task::MemoryLifecycleAction::Keep { id: "mem-1".into() }
         )));

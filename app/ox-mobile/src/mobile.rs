@@ -885,6 +885,9 @@ pub(crate) struct Mobile {
     conversation_tools_open: bool,
     planner_sheet: Option<planner_sheet::MobilePlannerSheet>,
     portable_task_sheet: Option<portable_task_sheet::MobilePortableTaskSheet>,
+    mission_folds: crate::mission_control_model::MissionFoldState,
+    pending_turn_review: Option<crate::mission_control_model::PendingTurnReview>,
+    remote_plan_action: Option<crate::mission_control_model::MobileRemoteDraftAction>,
     conversation_worker_count: Cell<Option<(u64, WorkerCounts)>>,
     worker_history: bool,
     /// How far into its changes the person has paged, for one approval.
@@ -1455,6 +1458,9 @@ impl Mobile {
             conversation_tools_open: false,
             planner_sheet: None,
             portable_task_sheet: None,
+            mission_folds: crate::mission_control_model::MissionFoldState::default(),
+            pending_turn_review: None,
+            remote_plan_action: None,
             conversation_worker_count: Cell::new(None),
             worker_history: false,
             ask_page: None,
@@ -2098,7 +2104,7 @@ impl Mobile {
     /// Leaving the conversation, changing host or scope, and confirmed idle
     /// each end the activity. A quiet link is checked by a separate signed read.
     #[cfg(all(target_os = "ios", feature = "live-activity"))]
-    fn sync_live_activity(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_live_activity(&mut self, cx: &mut Context<Self>) {
         let Some(preview) = self.preview.as_ref() else {
             return;
         };
@@ -2126,10 +2132,13 @@ impl Mobile {
     ) {
         use crate::live_activity::{Command, ObservationTime, remote::Registration};
 
+        let fleet = self.live_activity_fleet_summary().normalized();
         let Some(preview) = self.preview.as_mut() else {
             return;
         };
-        let Some(command) = preview.observe(observation, ObservationTime::now()) else {
+        let Some((command, fleet)) =
+            preview.observe_with_fleet(observation, fleet, ObservationTime::now())
+        else {
             return;
         };
         if let Some(turn) = preview.turn().filter(|_| command != Command::End) {
@@ -2152,10 +2161,9 @@ impl Mobile {
             self.remote_activity = None;
         }
         if let Some(active) = &self.remote_activity {
-            active.show(command);
+            active.show(command, fleet);
         } else {
-            let fleet = self.live_activity_fleet_summary();
-            crate::live_activity::issue_with_fleet(command, Some(fleet));
+            crate::live_activity::issue_with_fleet(command, fleet);
         }
     }
 
@@ -2255,6 +2263,7 @@ impl Mobile {
     fn toggle_live_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.preview.is_some() {
             self.stop_live_activity();
+            self.sync_overview(window, cx);
         } else {
             let (Some(scope), Some(thread)) = (self.scope.clone(), self.owner().map(str::to_owned))
             else {
@@ -2267,6 +2276,7 @@ impl Mobile {
                 },
                 thread,
             ));
+            self.sync_overview(window, cx);
             self.sync_live_activity(cx);
             self.start_live_activity_refresh(window, cx, false);
         }
@@ -5406,6 +5416,7 @@ impl Mobile {
             #[cfg(target_os = "android")]
             self.sync_android_draft(window, cx);
             self.refresh_questions(window, cx);
+            self.try_fulfill_pending_turn_review(window, cx);
         }
     }
 
@@ -8652,19 +8663,61 @@ impl Render for Mobile {
                         },
                     )
                     .when_some(self.notice.as_ref(), |root, notice| {
+                        let remote_action = self.remote_plan_action.clone();
                         root.child(
                             arcade::banner(palette, Tone::Success, "STATUS", notice.clone(), cx)
-                                .child(div().flex().items_center().pr(px(8.)).child(
-                                    button("dismiss-global-notice", "Dismiss").ghost().on_click(
-                                        cx.listener(|app, _, _, cx| {
-                                            arcade::haptics::trigger(
-                                                arcade::haptics::Haptic::Light,
-                                            );
-                                            app.notice = None;
-                                            cx.notify();
-                                        }),
-                                    ),
-                                )),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .pr(px(8.))
+                                        .when_some(remote_action, |btns, action| {
+                                            btns.child(
+                                                button(
+                                                    "act-remote-plan-notice",
+                                                    action.button_label.clone(),
+                                                )
+                                                .min_h(px(arcade::TOUCH_TARGET))
+                                                .on_click(cx.listener(
+                                                    move |app, _, window, cx| {
+                                                        arcade::haptics::trigger(
+                                                            arcade::haptics::Haptic::Light,
+                                                        );
+                                                        app.remote_plan_action = None;
+                                                        app.notice = None;
+                                                        if let Some(pairing) =
+                                                            action.target_pairing.clone()
+                                                        {
+                                                            app.open_paired_host(
+                                                                pairing,
+                                                                fleet::Destination::HostHome,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        } else {
+                                                            app.hosts_back = app.screen;
+                                                            app.navigate(Screen::Hosts, window, cx);
+                                                        }
+                                                    },
+                                                )),
+                                            )
+                                        })
+                                        .child(
+                                            button("dismiss-global-notice", "Dismiss")
+                                                .ghost()
+                                                .min_h(px(arcade::TOUCH_TARGET))
+                                                .on_click(cx.listener(|app, _, _, cx| {
+                                                    arcade::haptics::trigger(
+                                                        arcade::haptics::Haptic::Light,
+                                                    );
+                                                    app.remote_plan_action = None;
+                                                    app.notice = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
                         )
                     })
                     .when_some(alert_offer, |root, offer| root.child(offer))

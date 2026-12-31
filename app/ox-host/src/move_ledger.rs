@@ -179,6 +179,8 @@ impl Phase {
 struct Record {
     plan: Plan,
     phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    portable_transfer: Option<bool>,
 }
 
 impl Record {
@@ -256,6 +258,38 @@ impl Ledger {
     pub(crate) fn status(&self, id: Uuid) -> io::Result<Option<Status>> {
         self.healthy()?;
         Ok(self.data.moves.get(&id).map(|r| r.phase.status()))
+    }
+
+    pub(crate) fn portable_transfer(&self, id: Uuid) -> Option<bool> {
+        self.data.moves.get(&id).and_then(|r| r.portable_transfer)
+    }
+
+    pub(crate) fn set_portable_transfer(&mut self, id: Uuid, enabled: bool) -> io::Result<()> {
+        self.healthy()?;
+        let Some(existing) = self.data.moves.get(&id) else {
+            return Ok(());
+        };
+        if existing.portable_transfer == Some(enabled) {
+            return Ok(());
+        }
+        let mut next = self.data.clone();
+        if let Some(rec) = next.moves.get_mut(&id) {
+            rec.portable_transfer = Some(enabled);
+        }
+        let save = || -> io::Result<()> {
+            let dir = self.path.parent().expect("ledger directory");
+            let mut file = tempfile::NamedTempFile::new_in(dir)?;
+            serde_json::to_writer(&mut file, &next)?;
+            file.as_file().sync_all()?;
+            file.persist(&self.path)?;
+            File::open(dir)?.sync_all()
+        };
+        if let Err(error) = save() {
+            self.failed = true;
+            return Err(error);
+        }
+        self.data = next;
+        Ok(())
     }
 
     /// Resume or reconcile these source operations after a host restart.
@@ -970,11 +1004,13 @@ impl Ledger {
 
     fn set(&mut self, plan: &Plan, phase: Phase) -> io::Result<()> {
         let mut next = self.data.clone();
+        let prev_portable = next.moves.get(&plan.id).and_then(|r| r.portable_transfer);
         next.moves.insert(
             plan.id,
             Record {
                 plan: plan.clone(),
                 phase,
+                portable_transfer: prev_portable,
             },
         );
         let save = || -> io::Result<()> {

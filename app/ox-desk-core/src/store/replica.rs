@@ -130,10 +130,57 @@ pub struct PortablePreflightState {
     pub request_id: Option<String>,
     pub loading: bool,
     pub thread: String,
+    /// Exact `destination_host` sent in the request that produced (or is loading) this state.
+    pub requested_destination: Option<String>,
     pub destination_host: Option<String>,
+    pub target_route: Option<Route>,
+    pub known_destinations: Vec<crate::portable_task::PortableTaskDestination>,
+    pub last_request: Option<crate::portable_task::PortablePreflightRequest>,
     pub preflight: Option<crate::portable_task::PortableTaskPreflight>,
     pub error: Option<String>,
     pub last_memory_status: Option<String>,
+}
+
+impl PortablePreflightState {
+    /// Return the completed preflight ONLY when it is not loading, has no error, and
+    /// matches the complete request identity `(thread, selected_destination, target_route)`.
+    pub fn ready_preflight(
+        &self,
+        thread: &str,
+        selected_destination: Option<&str>,
+        target_route: Option<&Route>,
+    ) -> Option<&crate::portable_task::PortableTaskPreflight> {
+        if self.loading
+            || self.error.is_some()
+            || self.thread != thread
+            || self.target_route.as_ref() != target_route
+        {
+            return None;
+        }
+        let pf = self.preflight.as_ref()?;
+        if pf.thread != thread {
+            return None;
+        }
+        let destination_matches = match selected_destination {
+            Some(dest) => {
+                self.requested_destination.as_deref() == Some(dest)
+                    && pf.destination_host.as_deref() == Some(dest)
+            }
+            None => self.requested_destination.is_none(),
+        };
+        destination_matches.then_some(pf)
+    }
+
+    /// Whether this cached preflight completed for the exact `(thread, destination, route)` tuple.
+    pub fn matches_ready(
+        &self,
+        thread: &str,
+        destination_host: Option<&str>,
+        target_route: Option<&Route>,
+    ) -> bool {
+        self.ready_preflight(thread, destination_host, target_route)
+            .is_some()
+    }
 }
 
 /// Cached host-generated Git diff state for the open review workspace on Desktop and Mobile.
@@ -647,23 +694,38 @@ impl Store {
         }
         let thread = request.thread.clone();
         let destination_host = request.destination_host.clone();
+        let target_route = request.target_route.clone();
+        let saved_request = request.clone();
         let id = self.forward_id(Action::PreflightPortableTask(Box::new(request)))?;
         let remote = self.remote_mut();
-        let prev = remote
-            .portable_preflight
-            .as_ref()
-            .filter(|s| s.thread == thread)
-            .and_then(|s| s.preflight.clone());
         let prev_status = remote
             .portable_preflight
             .as_ref()
+            .filter(|s| s.thread == thread)
             .and_then(|s| s.last_memory_status.clone());
+        let known_destinations = remote
+            .portable_preflight
+            .as_ref()
+            .filter(|s| s.thread == thread)
+            .map(|s| {
+                s.preflight
+                    .as_ref()
+                    .map(|pf| pf.destinations.clone())
+                    .unwrap_or_else(|| s.known_destinations.clone())
+            })
+            .unwrap_or_default();
+        // Never retain a previous destination/route's preflight result while a replacement
+        // request is loading so stale `can_continue` or export bundles can never be acted on.
         remote.portable_preflight = Some(PortablePreflightState {
             request_id: Some(id.clone()),
             loading: true,
             thread,
+            requested_destination: destination_host.clone(),
             destination_host,
-            preflight: prev,
+            target_route,
+            known_destinations,
+            last_request: Some(saved_request),
+            preflight: None,
             error: None,
             last_memory_status: prev_status,
         });
@@ -2129,15 +2191,28 @@ impl Store {
                     .and_then(|s| s.request_id.as_deref())
                     == Some(id.as_str());
                 if matches_pending {
-                    let prev_status = self
-                        .remote()
-                        .and_then(|r| r.portable_preflight.as_ref())
-                        .and_then(|s| s.last_memory_status.clone());
+                    let (prev_status, prev_requested_dest, prev_target_route, prev_last_request) =
+                        self.remote()
+                            .and_then(|r| r.portable_preflight.as_ref())
+                            .map(|s| {
+                                (
+                                    s.last_memory_status.clone(),
+                                    s.requested_destination.clone(),
+                                    s.target_route.clone(),
+                                    s.last_request.clone(),
+                                )
+                            })
+                            .unwrap_or((None, None, None, None));
+                    let known_destinations = preflight.destinations.clone();
                     self.remote_mut().portable_preflight = Some(PortablePreflightState {
                         request_id: None,
                         loading: false,
                         thread: preflight.thread.clone(),
+                        requested_destination: prev_requested_dest,
                         destination_host: preflight.destination_host.clone(),
+                        target_route: prev_target_route,
+                        known_destinations,
+                        last_request: prev_last_request,
                         preflight: Some(*preflight),
                         error: None,
                         last_memory_status: prev_status,
@@ -2152,31 +2227,36 @@ impl Store {
                 stale_reason,
                 ..
             } if scope.project == self.profile.project && scope.route == self.profile.route => {
+                let mut refresh_req = None;
                 if let Some(state) = self.remote_mut().portable_preflight.as_mut() {
-                    if let Some(pf) = state.preflight.as_mut() {
-                        match status.as_str() {
-                            "verified" | "kept" | "updated" | "deleted" => {
-                                pf.stale_memories.retain(|m| m.id != entry_id);
-                            }
-                            "still_stale" => {
-                                if let Some(reason) = &stale_reason
-                                    && let Some(m) =
-                                        pf.stale_memories.iter_mut().find(|m| m.id == entry_id)
-                                {
-                                    m.stale_reason = reason.clone();
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    state.last_memory_status = Some(match (status.as_str(), stale_reason) {
-                        ("still_stale", Some(r)) => r,
+                    let status_msg = match (status.as_str(), stale_reason.as_ref()) {
+                        ("still_stale", Some(r)) => r.clone(),
                         ("verified", _) => "Memory reverified on this host.".into(),
                         ("kept", _) => "Memory kept and marked fresh.".into(),
                         ("updated", _) => "Memory updated and marked fresh.".into(),
                         ("deleted", _) => "Memory forgotten.".into(),
                         _ => format!("Memory status: {status}"),
-                    });
+                    };
+                    state.last_memory_status = Some(status_msg);
+                    if matches!(status.as_str(), "verified" | "kept" | "updated" | "deleted") {
+                        // Invalidate cached preflight & export bundle immediately and re-request
+                        // an authoritative snapshot so `included_memories`, `checks`, `can_continue`,
+                        // and `bundle` reflect the mutated memory store.
+                        state.preflight = None;
+                        refresh_req = state.last_request.clone();
+                    } else if status == "still_stale"
+                        && let Some(reason) = &stale_reason
+                        && let Some(pf) = state.preflight.as_mut()
+                    {
+                        if let Some(m) = pf.stale_memories.iter_mut().find(|m| m.id == entry_id) {
+                            m.stale_reason = reason.clone();
+                        }
+                        pf.bundle = None;
+                        refresh_req = state.last_request.clone();
+                    }
+                }
+                if let Some(req) = refresh_req {
+                    let _ = self.request_portable_preflight(req);
                 }
                 self.changed.mark(Changed::PORTABLE_TASK);
             }
@@ -5956,5 +6036,197 @@ mod linked_shell_grant_tests {
             .unwrap();
         assert_eq!(fresh.draft(Some("lead")), "");
         assert!(fresh.notice().is_none());
+    }
+
+    #[test]
+    fn portable_preflight_binds_to_thread_destination_route_and_refreshes_after_memory_mutations() {
+        use crate::portable_task::{
+            PORTABLE_TASK_SCHEMA_VERSION, PortablePreflightRequest, PortableStaleMemory,
+            PortableTaskBundle, PortableTaskPreflight, PortableTaskSummary,
+            PortableWorkspaceSnapshot,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let scope = Scope {
+            project: PathBuf::from("/repo"),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let profile = Profile {
+            project: scope.project.clone(),
+            route: scope.route.clone(),
+            provider: "openai".into(),
+        };
+        let sent: Arc<Mutex<Vec<(String, Action)>>> = Arc::new(Mutex::new(Vec::new()));
+        let sent_ref = Arc::clone(&sent);
+        let seq = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut store = Store::remote_client(profile, move |action, _| {
+            let n = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let id = format!("pf-req-{n}");
+            sent_ref.lock().unwrap().push((id.clone(), action));
+            Ok(id)
+        });
+        store.set_wave4_capabilities(true, true, true);
+        store
+            .apply_host(Server::Snapshot {
+                cursor: crate::host_protocol::Cursor {
+                    epoch: "e".into(),
+                    seq: 1,
+                },
+                scopes: vec![ScopeState {
+                    scope: scope.clone(),
+                    connection: "ready".into(),
+                    capabilities: vec![],
+                    sessions: vec![SessionView {
+                        id: "lead".into(),
+                        title: "Lead".into(),
+                        parent: None,
+                        status: "idle".into(),
+                        updated_at: 1,
+                        capabilities: vec!["open".into()],
+                        detail: json!({}),
+                    }],
+                    asks: vec![],
+                    transcripts: Default::default(),
+                    detail: json!({}),
+                    synced: Default::default(),
+                }],
+            })
+            .unwrap();
+
+        // 1. Request preflight for passing Host A on default route (`None`).
+        let req_a_id = store
+            .request_portable_preflight(PortablePreflightRequest {
+                thread: "lead".into(),
+                destination_host: Some("host-a".into()),
+                target_route: None,
+                context_chips: vec![],
+                include_export_bundle: true,
+            })
+            .unwrap();
+        store
+            .apply_host(Server::PortableTaskPreflight {
+                id: req_a_id,
+                scope: scope.clone(),
+                preflight: Box::new(PortableTaskPreflight {
+                    thread: "lead".into(),
+                    destination_host: Some("host-a".into()),
+                    summary: PortableTaskSummary {
+                        included_memories: 2,
+                        ..Default::default()
+                    },
+                    destinations: vec![],
+                    checks: vec![],
+                    stale_memories: vec![PortableStaleMemory {
+                        id: "mem-1".into(),
+                        seq: 3,
+                        scope: "project".into(),
+                        kind: "fact".into(),
+                        sensitivity: "private".into(),
+                        text: "Old note".into(),
+                        stale_reason: "Capability missing".into(),
+                        stale_since: None,
+                        verified_at: None,
+                        verified_host: Some("host-a".into()),
+                        applies_to_capability: Some("docker".into()),
+                    }],
+                    can_continue: true,
+                    bundle: Some(Box::new(PortableTaskBundle {
+                        schema_version: PORTABLE_TASK_SCHEMA_VERSION,
+                        created_at: 100,
+                        source_host_id: "local".into(),
+                        source_host_name: "local".into(),
+                        source_session: "lead".into(),
+                        source_route: scope.route.clone(),
+                        title: "Lead".into(),
+                        objective: "Ship".into(),
+                        handoff_excerpt: vec![],
+                        total_items: 0,
+                        omitted_items: 0,
+                        context_chips: vec![],
+                        queued_prompts: vec![],
+                        workspace: PortableWorkspaceSnapshot::default(),
+                        workers: vec![],
+                        verification_summary: None,
+                        memories: vec![],
+                        withheld_sensitive_memories: 0,
+                    })),
+                }),
+            })
+            .unwrap();
+
+        let state = store.portable_preflight_state().unwrap();
+        assert!(state.matches_ready("lead", Some("host-a"), None));
+        assert!(!state.matches_ready("lead", Some("host-b"), None));
+        assert!(!state.matches_ready("lead", Some("host-a"), Some(&Runtime::Claude.route(None))));
+        assert!(!state.matches_ready("other-thread", Some("host-a"), None));
+
+        // 2. Successful `Server::MemoryLifecycle` invalidates stale `preflight`/`bundle` immediately
+        //    and automatically dispatches a replacement `PreflightPortableTask` refresh!
+        let before_count = sent.lock().unwrap().len();
+        store
+            .apply_host(Server::MemoryLifecycle {
+                id: "mem-act-1".into(),
+                scope: scope.clone(),
+                entry_id: "mem-1".into(),
+                status: "deleted".into(),
+                stale_reason: None,
+            })
+            .unwrap();
+        let after_mem_state = store.portable_preflight_state().unwrap();
+        assert!(after_mem_state.loading);
+        assert!(
+            after_mem_state.preflight.is_none(),
+            "stale preflight & export bundle must be invalidated after memory mutation"
+        );
+        assert_eq!(
+            after_mem_state.last_memory_status.as_deref(),
+            Some("Memory forgotten.")
+        );
+        assert_eq!(sent.lock().unwrap().len(), before_count + 1);
+
+        // 3. Switching from Host A to Host B clears any stale preflight while loading.
+        let refresh_id = after_mem_state.request_id.clone().unwrap();
+        store
+            .apply_host(Server::PortableTaskPreflight {
+                id: refresh_id,
+                scope: scope.clone(),
+                preflight: Box::new(PortableTaskPreflight {
+                    thread: "lead".into(),
+                    destination_host: Some("host-a".into()),
+                    summary: PortableTaskSummary {
+                        included_memories: 1,
+                        ..Default::default()
+                    },
+                    destinations: vec![],
+                    checks: vec![],
+                    stale_memories: vec![],
+                    can_continue: true,
+                    bundle: None,
+                }),
+            })
+            .unwrap();
+        assert!(store.portable_preflight_state().unwrap().matches_ready(
+            "lead",
+            Some("host-a"),
+            None
+        ));
+
+        let _req_b_id = store
+            .request_portable_preflight(PortablePreflightRequest {
+                thread: "lead".into(),
+                destination_host: Some("host-b".into()),
+                target_route: None,
+                context_chips: vec![],
+                include_export_bundle: false,
+            })
+            .unwrap();
+        let loading_b = store.portable_preflight_state().unwrap();
+        assert!(loading_b.loading);
+        assert!(
+            loading_b.preflight.is_none(),
+            "Host A's passing preflight must not remain cached while Host B's preflight is loading"
+        );
+        assert!(!loading_b.matches_ready("lead", Some("host-a"), None));
+        assert!(!loading_b.matches_ready("lead", Some("host-b"), None));
     }
 }

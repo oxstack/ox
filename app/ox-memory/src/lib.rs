@@ -281,6 +281,12 @@ pub struct MemoryEntry {
     /// Unix timestamp (seconds) when this memory became stale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale_since: Option<i64>,
+    /// Explicit field-clear tombstones for provenance/freshness metadata
+    /// (`"source_run"`, `"verified"`, `"applies_to_capability"`, `"stale"`) so peers can
+    /// distinguish an explicit clear by a provenance-aware release from field omission by
+    /// an older release.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub cleared_provenance: BTreeSet<String>,
     /// Unknown persisted fields from newer OX releases, preserved across rewrites and sync.
     #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -322,6 +328,35 @@ impl MemoryEntry {
         copy
     }
 
+    /// Explicitly clear named provenance/freshness fields and record field-level tombstones
+    /// so peers know the clear was intentional rather than omitted by an older OX release.
+    pub fn clear_provenance_fields(&mut self, fields: &[&str]) {
+        for &field in fields {
+            match field {
+                "source_run" => {
+                    self.source_run = None;
+                    self.cleared_provenance.insert("source_run".into());
+                }
+                "verified" | "verified_at" | "verified_host" => {
+                    self.verified_at = None;
+                    self.verified_host = None;
+                    self.cleared_provenance.insert("verified".into());
+                }
+                "applies_to_capability" => {
+                    self.applies_to_capability = None;
+                    self.cleared_provenance
+                        .insert("applies_to_capability".into());
+                }
+                "stale" | "stale_reason" | "stale_since" => {
+                    self.stale_reason = None;
+                    self.stale_since = None;
+                    self.cleared_provenance.insert("stale".into());
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Clear all payload and provenance fields when tombstoning an entry.
     pub(crate) fn scrub_for_tombstone(&mut self) {
         self.deleted = true;
@@ -334,6 +369,7 @@ impl MemoryEntry {
         self.applies_to_capability = None;
         self.stale_reason = None;
         self.stale_since = None;
+        self.cleared_provenance.clear();
         self.extra.clear();
     }
 }

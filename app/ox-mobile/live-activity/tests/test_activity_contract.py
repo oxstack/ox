@@ -119,6 +119,7 @@ class ActivityContractTests(unittest.TestCase):
         self.assertIn("ready", model)
         self.assertIn("snapshot.fleetSummaryHeadline ?? snapshot.phase.headline", widget)
         self.assertIn("void ox_live_activity_update_fleet(", header)
+        self.assertIn("void ox_live_activity_remote_show_fleet(", header)
 
     def test_attributes_store_only_an_immutable_elapsed_anchor(self):
         source = read("Sources/OXSessionActivity/OXSessionActivityAttributes.swift")

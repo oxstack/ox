@@ -25,6 +25,7 @@ public enum OXSessionLiveActivityRequest: Equatable, Sendable {
         readyCount: Int
     )
     case remoteShow(generation: UInt64, phase: OXSessionActivityPhase, startedAt: Date?)
+    case remoteShowFleet(generation: UInt64, snapshot: OXSessionActivitySnapshot)
     case end
 }
 

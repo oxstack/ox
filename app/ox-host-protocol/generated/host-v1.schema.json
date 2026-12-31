@@ -5129,6 +5129,11 @@
           },
           "type": "array"
         },
+        "capabilities_verified": {
+          "default": false,
+          "description": "True when the destination host explicitly reported probed capability evidence\n(rather than only OS / runtime metadata from an older release).",
+          "type": "boolean"
+        },
         "has_project": {
           "type": "boolean"
         },
@@ -5152,6 +5157,11 @@
             "$ref": "#/$defs/Route"
           },
           "type": "array"
+        },
+        "routes_known": {
+          "default": true,
+          "description": "Whether the destination host's route inventory is authoritative (`worker_routes_known`).",
+          "type": "boolean"
         },
         "supports_move": {
           "type": "boolean"

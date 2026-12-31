@@ -85,7 +85,17 @@ public final class OXSessionLiveActivityBridge {
         phase: OXSessionActivityPhase,
         startedAt: Date?
     ) async -> OXSessionLiveActivityOutcome {
-        let snapshot = OXSessionActivitySnapshot(phase: phase, startedAt: startedAt)
+        await remoteShow(
+            generation: generation,
+            snapshot: OXSessionActivitySnapshot(phase: phase, startedAt: startedAt)
+        )
+    }
+
+    @discardableResult
+    public func remoteShow(
+        generation: UInt64,
+        snapshot: OXSessionActivitySnapshot
+    ) async -> OXSessionLiveActivityOutcome {
         guard snapshot.phase != .ended else {
             return await end()
         }

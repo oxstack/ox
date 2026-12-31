@@ -857,6 +857,8 @@ impl Catalog {
                             // The host's live rows are in: Home saves them for next time.
                             app.catalog_arrived(window, cx);
                         }
+                        #[cfg(all(target_os = "ios", feature = "live-activity"))]
+                        app.sync_live_activity(cx);
                         if known && app.catalog.follows(token) && app.catalog.nothing_waits() {
                             app.requests_settled(cx);
                         }
@@ -866,7 +868,11 @@ impl Catalog {
                     break;
                 }
             }
-            let _ = this.update_in(cx, |app, _, cx| app.catalog.ended(token, cx));
+            let _ = this.update_in(cx, |app, _, cx| {
+                app.catalog.ended(token, cx);
+                #[cfg(all(target_os = "ios", feature = "live-activity"))]
+                app.sync_live_activity(cx);
+            });
         })
         .detach();
         cx.notify();

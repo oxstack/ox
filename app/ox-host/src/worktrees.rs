@@ -183,24 +183,44 @@ pub(crate) fn read_git_diff(
     }
 }
 
-fn read_uncommitted_diff(checkout: &Path, policy: &GitDiffPolicy) -> GitDiffView {
+pub(crate) struct UncommittedWorkspaceInspection {
+    pub(crate) view: GitDiffView,
+    pub(crate) head_commit: Option<String>,
+    pub(crate) is_git_repo: bool,
+}
+
+/// Inspect uncommitted workspace changes AND return the authoritative `HEAD` commit OID
+/// (`git rev-parse --verify HEAD`, `None` on an unborn branch), separate from `view.snapshot_refs`
+/// (whose first entry is the diff-patch SHA-256 fingerprint).
+pub(crate) fn inspect_uncommitted_workspace(
+    checkout: &Path,
+    policy: &GitDiffPolicy,
+) -> UncommittedWorkspaceInspection {
     let scoped = match resolve_scoped_workspace(checkout, policy) {
         Ok(scoped) => scoped,
         Err(message) => {
-            return GitDiffView {
-                source_label: "Host Git · uncommitted".into(),
-                error: Some(message),
-                ..Default::default()
+            return UncommittedWorkspaceInspection {
+                view: GitDiffView {
+                    source_label: "Host Git · uncommitted".into(),
+                    error: Some(message),
+                    ..Default::default()
+                },
+                head_commit: None,
+                is_git_repo: false,
             };
         }
     };
     let head_oid = match results::head_commit(&scoped.canonical_repo) {
         Ok(oid) => oid,
         Err(error) => {
-            return GitDiffView {
-                source_label: "Host Git · uncommitted".into(),
-                error: Some(error.to_string()),
-                ..Default::default()
+            return UncommittedWorkspaceInspection {
+                view: GitDiffView {
+                    source_label: "Host Git · uncommitted".into(),
+                    error: Some(error.to_string()),
+                    ..Default::default()
+                },
+                head_commit: None,
+                is_git_repo: true,
             };
         }
     };
@@ -222,19 +242,31 @@ fn read_uncommitted_diff(checkout: &Path, policy: &GitDiffPolicy) -> GitDiffView
     ) {
         Ok(patch) => patch,
         Err(error) => {
-            return GitDiffView {
-                source_label,
-                head_label,
-                error: Some(error.to_string()),
-                ..Default::default()
+            return UncommittedWorkspaceInspection {
+                view: GitDiffView {
+                    source_label,
+                    head_label,
+                    error: Some(error.to_string()),
+                    ..Default::default()
+                },
+                head_commit: head_oid,
+                is_git_repo: true,
             };
         }
     };
     let mut view = build_view_from_patch(source_label, bounded, &scoped, policy);
-    view.snapshot_refs.extend(head_oid);
+    view.snapshot_refs.extend(head_oid.clone());
     view.head_label = head_label;
     append_untracked_files(&scoped, policy, &mut view);
-    view
+    UncommittedWorkspaceInspection {
+        view,
+        head_commit: head_oid,
+        is_git_repo: true,
+    }
+}
+
+fn read_uncommitted_diff(checkout: &Path, policy: &GitDiffPolicy) -> GitDiffView {
+    inspect_uncommitted_workspace(checkout, policy).view
 }
 
 fn read_branch_diff(

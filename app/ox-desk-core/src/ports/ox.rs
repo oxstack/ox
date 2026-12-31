@@ -181,6 +181,39 @@ pub fn model_efforts_from_snapshot(settings: &Snapshot) -> HashMap<String, Model
     out
 }
 
+/// Extract authoritative provider endpoint classifications from an OX settings snapshot.
+pub fn provider_endpoints_from_snapshot(
+    settings: &Snapshot,
+) -> crate::planner::ProviderEndpointClassifier {
+    let mut classifier = crate::planner::ProviderEndpointClassifier::default();
+    if let Some(registry) = &settings.registry {
+        for provider in &registry.providers {
+            let base_url = match provider.fields.get(&Key::BaseUrl) {
+                Some(Cell::Text(url)) => url.as_str(),
+                _ => "",
+            };
+            classifier.record_provider(provider.id.clone(), base_url);
+            for model in &provider.models {
+                let model_id = match model.get(&Key::Id) {
+                    Some(Cell::Text(id)) => Some(id.as_str()),
+                    _ => None,
+                };
+                let alias = match model.get(&Key::Alias) {
+                    Some(Cell::Text(a)) => Some(a.as_str()),
+                    _ => None,
+                };
+                classifier.record_model(&provider.id, model_id, alias);
+            }
+        }
+    }
+    if let Some(legacy) = &settings.legacy
+        && let Some(Cell::Text(url)) = legacy.fields.get(&Key::BaseUrl)
+    {
+        classifier.set_legacy_base_url(url);
+    }
+    classifier
+}
+
 /// Every credential environment variable name OX manages (saved keys, provider
 /// `env_key`s, search `env_key`, and legacy `env_key`), obtained via the typed
 /// OX settings port rather than opening Codex-owned files directly.

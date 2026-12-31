@@ -148,6 +148,26 @@ impl Job {
         }
         v
     }
+    pub(crate) fn portable_worker_summary(
+        &self,
+        lead_scope: &Scope,
+        native_thread: &str,
+    ) -> Option<ox_desk_core::portable_task::PortableWorkerSummary> {
+        if self.origin.parent.scope.as_ref() != Some(lead_scope)
+            || self.origin.parent.session.as_deref() != Some(native_thread)
+        {
+            return None;
+        }
+        let target = self.diff_target(lead_scope);
+        Some(ox_desk_core::portable_task::PortableWorkerSummary {
+            job_id: self.origin.job_id,
+            runtime: self.origin.runtime.name().to_owned(),
+            status: target.status,
+            host: Some(self.name.clone()).filter(|s| !s.is_empty()),
+            result_ref: target.reference,
+        })
+    }
+
     pub(super) fn diff_target(&self, lead_scope: &Scope) -> crate::worktrees::WorkerDiffTarget {
         let job_id = self.origin.job_id;
         let label = match self.title.as_deref().filter(|t| !t.trim().is_empty()) {
