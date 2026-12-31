@@ -372,7 +372,8 @@ impl HostLink {
                             && (req["definition"]["checkout"] == "worktree"
                                 || req["definition"]["gate_command"]
                                     .as_str()
-                                    .is_some_and(|s| !s.trim().is_empty()))
+                                    .is_some_and(|s| !s.trim().is_empty())
+                                || !req["definition"]["gate_timeout_seconds"].is_null())
                         {
                             return Err(
                                 "Update the OX session host to use routine gate commands or per-run worktrees."

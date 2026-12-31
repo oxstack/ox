@@ -8,8 +8,20 @@ use std::sync::{Arc, Condvar, Mutex};
 
 pub(super) const ROUTINE_CLIENT: u64 = u64::MAX;
 const INTERVAL: Duration = Duration::from_secs(2);
-const DEFAULT_GATE_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const GATE_COMMAND_TIMEOUT: Duration = Duration::from_secs(DEFAULT_GATE_TIMEOUT_SECONDS);
+const GATE_POLL_TICK: Duration = Duration::from_millis(20);
 const MAX_GATE_SNIPPET_CHARS: usize = 2048;
+
+pub(crate) fn effective_gate_timeout(
+    gate_timeout_seconds: Option<u64>,
+    default_timeout: Duration,
+) -> Option<Duration> {
+    match gate_timeout_seconds {
+        None => Some(default_timeout),
+        Some(0) => None,
+        Some(secs) => Some(Duration::from_secs(secs)),
+    }
+}
 
 pub(crate) enum PreflightOutcome {
     Proceed {
@@ -112,13 +124,24 @@ impl Engine {
         request: RoutineRequest,
         caller: &str,
     ) -> RoutineResponse {
+        self.routine_request_with_gate_authorizer(request, caller, caller)
+    }
+
+    pub(crate) fn routine_request_with_gate_authorizer(
+        &mut self,
+        request: RoutineRequest,
+        caller: &str,
+        gate_authorizer: &str,
+    ) -> RoutineResponse {
         let now = crate::durable::unix_now();
         let mut response = RoutineResponse {
             owner: self.host_id.to_string(),
             refreshed_at: now,
             ..RoutineResponse::default()
         };
-        if let Err(error) = self.apply_routine_request(request, caller, &mut response) {
+        if let Err(error) =
+            self.apply_routine_request(request, caller, gate_authorizer, &mut response)
+        {
             response.error = Some(error);
         }
         response
@@ -128,6 +151,7 @@ impl Engine {
         &mut self,
         request: RoutineRequest,
         caller: &str,
+        gate_authorizer: &str,
         response: &mut RoutineResponse,
     ) -> Result<(), String> {
         let now = response.refreshed_at;
@@ -173,11 +197,13 @@ impl Engine {
                 let mut result = None;
                 self.ledger
                     .change(|data| {
-                        result =
-                            Some(
-                                data.routines
-                                    .save(*definition, &response.owner, caller, now),
-                            );
+                        result = Some(data.routines.save_with_gate_authorizer(
+                            *definition,
+                            &response.owner,
+                            caller,
+                            gate_authorizer,
+                            now,
+                        ));
                     })
                     .map_err(|e| e.to_string())?;
                 selected = Some(result.expect("edit was applied")?);
@@ -688,34 +714,73 @@ impl Engine {
             let Some((device_id, role)) = rest.split_once(':') else {
                 return Err("Invalid linked gate_command authorizing identity.".into());
             };
-            if source.is_empty()
-                || device_id.is_empty()
-                || !ox_host_web::link_may_run_routine_gates(&self.host_dir, device_id, source)
+            if source.is_empty() || device_id.is_empty() {
+                return Err("Invalid linked gate_command authorizing identity.".into());
+            }
+            if role == "local-operator" {
+                if !ox_host_web::link_may_run_routine_gates(&self.host_dir, device_id, source)
                     .map_err(|e| e.to_string())?
-            {
+                {
+                    return Err(
+                        "The linked host that authorized this routine's gate_command no longer has command and routine access on this host."
+                            .into(),
+                    );
+                }
+                return Ok(());
+            }
+            let Some(yolo_role) = role.strip_prefix("yolo:") else {
                 return Err(
-                    "The linked host that authorized this routine's gate_command no longer has command and routine access on this host."
+                    "This routine's gate_command was saved without verified YOLO agent authority. Re-save the routine from a verified YOLO session or an authorized operator."
                         .into(),
                 );
+            };
+            if yolo_role.is_empty() {
+                return Err("Invalid linked gate_command authorizing identity.".into());
             }
-            if role != "local-operator"
-                && let Some(rules) = crate::project_workers::governing(&self.host_dir, base_folder)?
+            if !ox_host_web::link_may_run_agent_routine_gates(&self.host_dir, device_id, source)
+                .map_err(|e| e.to_string())?
             {
-                rules.check_permission(ox_desk_core::modes::ModeRequest::Level(Level::Write))?;
-            }
-            return Ok(());
-        }
-        if is_agent_revision(authorizer) {
-            if authorizer.starts_with("terminal-agent:") && self.terminal_ceiling() < Level::Write {
                 return Err(
-                    "The host's terminal worker permission ceiling no longer allows agent-authored routine gate commands."
+                    "The linked host that authorized this routine's gate_command no longer has command, routine, and YOLO access on this host."
                         .into(),
                 );
             }
             if let Some(rules) = crate::project_workers::governing(&self.host_dir, base_folder)? {
-                rules.check_permission(ox_desk_core::modes::ModeRequest::Level(Level::Write))?;
+                rules.check_permission(ox_desk_core::modes::ModeRequest::Level(Level::Yolo))?;
             }
             return Ok(());
+        }
+        if is_agent_revision(authorizer) {
+            if let Some(term_id) = authorizer.strip_prefix("terminal-agent:yolo:") {
+                if term_id.is_empty() {
+                    return Err("Invalid terminal agent gate_command authorizing identity.".into());
+                }
+                if self.terminal_ceiling() < Level::Write {
+                    return Err(
+                        "The host's terminal worker permission ceiling no longer allows agent-authored routine gate commands."
+                            .into(),
+                    );
+                }
+                if let Some(rules) = crate::project_workers::governing(&self.host_dir, base_folder)?
+                {
+                    rules.check_permission(ox_desk_core::modes::ModeRequest::Level(Level::Yolo))?;
+                }
+                return Ok(());
+            }
+            if let Some(agent_id) = authorizer.strip_prefix("agent:yolo:") {
+                if agent_id.is_empty() {
+                    return Err("Invalid agent gate_command authorizing identity.".into());
+                }
+                if let Some(rules) = crate::project_workers::governing(&self.host_dir, base_folder)?
+                {
+                    rules.check_permission(ox_desk_core::modes::ModeRequest::Level(Level::Yolo))?;
+                }
+                return Ok(());
+            }
+            return Err(
+                "This routine's gate_command was saved without verified YOLO agent authority. Re-save the routine from a verified YOLO session, OX Desktop, ox routine, or a paired device with terminal access."
+                    .into(),
+            );
         }
         Err("This routine's gate_command has an unrecognized authorizing identity.".into())
     }
@@ -997,6 +1062,8 @@ impl Engine {
         self.routine_clock
             .preflights
             .insert(run_id.clone(), Arc::clone(&control));
+        let gate_timeout =
+            effective_gate_timeout(entry.definition.gate_timeout_seconds, GATE_COMMAND_TIMEOUT);
         let tx = self.tx.clone();
         let err_run_id = run_id.clone();
         let spawn = thread::Builder::new()
@@ -1006,7 +1073,7 @@ impl Engine {
                     base_folder,
                     None,
                     gate_cmd.as_deref(),
-                    DEFAULT_GATE_TIMEOUT,
+                    gate_timeout,
                     &control,
                 );
                 let _ = tx.send(Message::RoutinePreflight(
@@ -1156,6 +1223,8 @@ impl Engine {
                 .insert(run_id.to_owned(), Arc::clone(&fresh));
             fresh
         });
+        let gate_timeout =
+            effective_gate_timeout(entry.definition.gate_timeout_seconds, GATE_COMMAND_TIMEOUT);
         let tx = self.tx.clone();
         let run_id_owned = run_id.to_owned();
         let err_run_id = run_id.to_owned();
@@ -1167,7 +1236,7 @@ impl Engine {
                     wt_path,
                     Some(created_wt),
                     Some(&gate_cmd),
-                    DEFAULT_GATE_TIMEOUT,
+                    gate_timeout,
                     &control,
                 );
                 let _ = tx.send(Message::RoutinePreflight(
@@ -2138,7 +2207,7 @@ fn execute_routine_preflight(
         needs_worktree,
         slug_hint,
         gate_command,
-        timeout,
+        Some(timeout),
         &control,
     )
 }
@@ -2149,7 +2218,7 @@ fn execute_routine_preflight_with_control(
     needs_worktree: bool,
     slug_hint: &str,
     gate_command: Option<&str>,
-    timeout: Duration,
+    timeout: Option<Duration>,
     control: &GateControl,
 ) -> PreflightOutcome {
     if control.is_cancelled() {
@@ -2183,7 +2252,7 @@ fn execute_routine_gate(
     target_folder: PathBuf,
     created_worktree: Option<PathBuf>,
     gate_command: Option<&str>,
-    timeout: Duration,
+    timeout: Option<Duration>,
     control: &GateControl,
 ) -> PreflightOutcome {
     if control.is_cancelled() {
@@ -2217,13 +2286,13 @@ fn execute_routine_gate(
             }
         }
         Err(GateError::Cancelled) => PreflightOutcome::Cancelled { created_worktree },
-        Err(GateError::TimedOut(snippet)) => PreflightOutcome::SkippedByGate {
+        Err(GateError::TimedOut(timed_out_after, snippet)) => PreflightOutcome::SkippedByGate {
             folder: target_folder,
             created_worktree,
             exit_code: None,
             reason: format!(
                 "Skipped by gate command (timed out after {}s).",
-                timeout.as_secs()
+                timed_out_after.as_secs()
             ),
             snippet,
         },
@@ -2236,7 +2305,7 @@ fn execute_routine_gate(
 
 enum GateError {
     Cancelled,
-    TimedOut(Option<String>),
+    TimedOut(Duration, Option<String>),
     Spawn(String),
 }
 
@@ -2282,7 +2351,7 @@ fn drain_nonblocking_pipe(
     cap: usize,
     dest: &mut Vec<u8>,
     max_drain_bytes: usize,
-    deadline: Instant,
+    deadline: Option<Instant>,
     control: &GateControl,
 ) {
     let Some(reader) = stream.as_mut() else {
@@ -2291,7 +2360,7 @@ fn drain_nonblocking_pipe(
     let mut drained = 0usize;
     let mut scratch = [0u8; 4096];
     while drained < max_drain_bytes {
-        if control.is_cancelled() || Instant::now() >= deadline {
+        if control.is_cancelled() || deadline.is_some_and(|dl| Instant::now() >= dl) {
             break;
         }
         let to_read = scratch.len().min(max_drain_bytes - drained);
@@ -2350,7 +2419,7 @@ fn drain_remaining_gate_snippet(
 fn run_gate_command(
     cwd: &Path,
     command: &str,
-    timeout: Duration,
+    timeout: Option<Duration>,
     control: &GateControl,
 ) -> Result<(Option<i32>, Option<String>), GateError> {
     use std::os::fd::AsRawFd as _;
@@ -2358,7 +2427,7 @@ fn run_gate_command(
     if control.is_cancelled() {
         return Err(GateError::Cancelled);
     }
-    let deadline = Instant::now() + timeout;
+    let deadline = timeout.and_then(|dur| Instant::now().checked_add(dur));
     let mut child = Command::new("/bin/sh")
         .args(["-c", command])
         .current_dir(cwd)
@@ -2454,7 +2523,7 @@ fn run_gate_command(
         if control.is_cancelled() {
             break Outcome::Cancelled;
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
             break Outcome::TimedOut;
         }
         if !leader_exited && child_exited_unreaped(raw_pid) {
@@ -2482,11 +2551,16 @@ fn run_gate_command(
         if leader_exited && stdout.is_none() && stderr.is_none() {
             break Outcome::Finished;
         }
-        let now = Instant::now();
-        if now >= deadline {
-            break Outcome::TimedOut;
-        }
-        let wait_for = deadline - now;
+        let tick = match deadline {
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    break Outcome::TimedOut;
+                }
+                (dl - now).min(GATE_POLL_TICK)
+            }
+            None => GATE_POLL_TICK,
+        };
         let mut fds = [
             libc::pollfd {
                 fd: -1,
@@ -2509,7 +2583,7 @@ fn run_gate_command(
             nfds += 1;
         }
         if nfds > 0 {
-            let timeout_ms = (wait_for.as_millis() as libc::c_int).clamp(1, 10);
+            let timeout_ms = (tick.as_millis().clamp(1, GATE_POLL_TICK.as_millis())) as libc::c_int;
             let _ = unsafe { libc::poll(fds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms) };
         } else {
             let guard = control.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -2518,7 +2592,7 @@ fn run_gate_command(
             }
             let _ = control
                 .wake
-                .wait_timeout(guard, wait_for.min(Duration::from_millis(10)))
+                .wait_timeout(guard, tick)
                 .unwrap_or_else(|p| p.into_inner());
         }
     };
@@ -2558,7 +2632,10 @@ fn run_gate_command(
 
     match outcome {
         Outcome::Cancelled => Err(GateError::Cancelled),
-        Outcome::TimedOut => Err(GateError::TimedOut(snippet)),
+        Outcome::TimedOut => Err(GateError::TimedOut(
+            timeout.unwrap_or(GATE_COMMAND_TIMEOUT),
+            snippet,
+        )),
         Outcome::Finished => match exit_status {
             Ok(status) => Ok((status.code(), snippet)),
             Err(e) => Err(GateError::Spawn(e.to_string())),
@@ -3054,7 +3131,7 @@ mod tests {
                 false,
                 "routine-cancel-mid-gate",
                 Some(&cmd),
-                Duration::from_secs(10),
+                Some(Duration::from_secs(10)),
                 &control_bg,
             )
         });
@@ -3845,5 +3922,330 @@ mod tests {
             Some("ELIGIBLE_PRIOR_CHECKPOINT")
         );
         assert!(routine_prompt(eligible_backup).contains("ELIGIBLE_PRIOR_CHECKPOINT"));
+    }
+
+    #[test]
+    fn gate_timeout_seconds_overrides_or_disables_deadline_and_cancels_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let state_dir = cwd.join("state");
+        let bin_dir = cwd.join("bin");
+        let workspace = cwd.join("workspace");
+        for p in [&state_dir, &bin_dir, &workspace] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        crate::executable::write(
+            &bin_dir.join(Runtime::Codex.executable()),
+            "#!/bin/sh\ncat >/dev/null\n",
+        );
+
+        let short_default = Duration::from_millis(80);
+        assert_eq!(
+            effective_gate_timeout(None, GATE_COMMAND_TIMEOUT),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            effective_gate_timeout(Some(15), GATE_COMMAND_TIMEOUT),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(effective_gate_timeout(Some(0), short_default), None);
+
+        // 1. Short default timeout skips a 0.25s gate, while custom extended timeout or
+        //    `Some(0)` (disabled timeout) lets the exact same 0.25s gate succeed!
+        let cmd = "sleep 0.25 && echo 'build gate ok'";
+        let short_control = GateControl::new();
+        let short_out = execute_routine_preflight_with_control(
+            workspace.clone(),
+            false,
+            "routine-short-default",
+            Some(cmd),
+            effective_gate_timeout(None, short_default),
+            &short_control,
+        );
+        assert!(matches!(
+            short_out,
+            PreflightOutcome::SkippedByGate {
+                exit_code: None,
+                ..
+            }
+        ));
+
+        let extended_control = GateControl::new();
+        let extended_out = execute_routine_preflight_with_control(
+            workspace.clone(),
+            false,
+            "routine-extended-timeout",
+            Some(cmd),
+            effective_gate_timeout(Some(5), short_default),
+            &extended_control,
+        );
+        match extended_out {
+            PreflightOutcome::Proceed { gate_output, .. } => {
+                assert_eq!(gate_output.as_deref(), Some("build gate ok"));
+            }
+            _ => panic!("expected Proceed with extended gate_timeout_seconds"),
+        }
+
+        let unbounded_control = GateControl::new();
+        let unbounded_out = execute_routine_preflight_with_control(
+            workspace.clone(),
+            false,
+            "routine-disabled-timeout",
+            Some(cmd),
+            effective_gate_timeout(Some(0), short_default),
+            &unbounded_control,
+        );
+        match unbounded_out {
+            PreflightOutcome::Proceed { gate_output, .. } => {
+                assert_eq!(gate_output.as_deref(), Some("build gate ok"));
+            }
+            _ => panic!("expected Proceed when gate_timeout_seconds = Some(0) disables timeout"),
+        }
+
+        // 2. End-to-end Engine run: `gate_timeout_seconds: Some(1)` shortens the 60s default
+        //    deadline to 1s and records `RoutineStatus::SkippedByGate`.
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let mut engine = Engine::open(
+            RuntimeConfig {
+                ox: "/usr/bin/false".into(),
+                path: bin_dir.as_os_str().to_owned(),
+                desktop: state_dir.clone(),
+                home: None,
+                codex_home: None,
+                stock_clients: None,
+            },
+            &state_dir,
+            tx,
+        )
+        .unwrap();
+
+        let short_def: RoutineDefinition = serde_json::from_value(serde_json::json!({
+            "title": "Short 1s gate",
+            "instructions": "Run quick check.",
+            "folder": workspace,
+            "gate_command": "echo 'starting slow check' && sleep 5",
+            "gate_timeout_seconds": 1,
+            "primary": {"route": {"runtime": "codex", "billing": "subscription"}, "access": "workspace"},
+        }))
+        .unwrap();
+        let short_routine_id = engine
+            .routine_request(
+                RoutineRequest::Save {
+                    definition: Box::new(short_def),
+                },
+                "local-operator",
+            )
+            .definitions[0]
+            .id
+            .clone();
+        let short_run_id = engine
+            .routine_request(
+                RoutineRequest::Run {
+                    routine: short_routine_id,
+                },
+                "local-operator",
+            )
+            .runs[0]
+            .id
+            .clone();
+
+        let started_1s = Instant::now();
+        engine.poll_routines(Instant::now()).unwrap();
+        match rx.recv_timeout(Duration::from_secs(4)).unwrap() {
+            Message::RoutinePreflight(id, attempt, out) => {
+                assert_eq!(id, short_run_id);
+                engine.finish_routine_preflight(&id, attempt, *out).unwrap();
+            }
+            _ => panic!("expected RoutinePreflight for 1s timeout run"),
+        }
+        assert!(
+            started_1s.elapsed() < Duration::from_secs(4),
+            "1s gate_timeout_seconds did not shorten 60s default"
+        );
+        let skipped_entry = engine.ledger.data.routines.get(&short_run_id).unwrap();
+        assert_eq!(skipped_entry.run.status, RoutineStatus::SkippedByGate);
+        assert_eq!(
+            skipped_entry.run.error.as_deref(),
+            Some("Skipped by gate command (timed out after 1s).")
+        );
+        assert_eq!(
+            skipped_entry.run.output.as_deref(),
+            Some("starting slow check")
+        );
+
+        // 3. End-to-end Engine run: `gate_timeout_seconds: Some(0)` (no timeout) still aborts
+        //    immediately on `RoutineRequest::Cancel`, killing the process group cleanly!
+        let started_marker = workspace.join("unbounded-gate-started");
+        let survived_marker = workspace.join("unbounded-gate-survived-cancel");
+        let unbounded_def: RoutineDefinition = serde_json::from_value(serde_json::json!({
+            "title": "Unbounded gate cancel",
+            "instructions": "Run integration suite.",
+            "folder": workspace,
+            "gate_command": format!(
+                "touch '{}' && (sleep 0.4 && touch '{}') & wait",
+                started_marker.display(),
+                survived_marker.display()
+            ),
+            "gate_timeout_seconds": 0,
+            "primary": {"route": {"runtime": "codex", "billing": "subscription"}, "access": "workspace"},
+        }))
+        .unwrap();
+        let unbounded_routine_id = engine
+            .routine_request(
+                RoutineRequest::Save {
+                    definition: Box::new(unbounded_def),
+                },
+                "local-operator",
+            )
+            .definitions[0]
+            .id
+            .clone();
+        let unbounded_run_id = engine
+            .routine_request(
+                RoutineRequest::Run {
+                    routine: unbounded_routine_id,
+                },
+                "local-operator",
+            )
+            .runs[0]
+            .id
+            .clone();
+
+        engine.routine_clock.next = Instant::now();
+        engine.poll_routines(Instant::now()).unwrap();
+        let wait_marker = Instant::now();
+        while !started_marker.exists() {
+            assert!(
+                wait_marker.elapsed() < Duration::from_secs(3),
+                "unbounded gate did not start"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let cancel_started = Instant::now();
+        let cancel_resp = engine.routine_request(
+            RoutineRequest::Cancel {
+                run: unbounded_run_id.clone(),
+            },
+            "local-operator",
+        );
+        assert!(cancel_resp.error.is_none(), "{cancel_resp:?}");
+        match rx.recv_timeout(Duration::from_millis(500)).unwrap() {
+            Message::RoutinePreflight(id, attempt, out) => {
+                assert_eq!(id, unbounded_run_id);
+                assert!(matches!(*out, PreflightOutcome::Cancelled { .. }));
+                engine.finish_routine_preflight(&id, attempt, *out).unwrap();
+            }
+            _ => panic!("expected cancelled RoutinePreflight"),
+        }
+        assert!(
+            cancel_started.elapsed() < Duration::from_millis(500),
+            "cancelling gate_timeout_seconds=0 took too long"
+        );
+        assert_eq!(
+            engine
+                .ledger
+                .data
+                .routines
+                .get(&unbounded_run_id)
+                .unwrap()
+                .run
+                .status,
+            RoutineStatus::Cancelled
+        );
+        thread::sleep(Duration::from_millis(500));
+        assert!(
+            !survived_marker.exists(),
+            "background descendant survived RoutineRequest::Cancel when gate_timeout_seconds = Some(0)!"
+        );
+    }
+
+    #[test]
+    fn pre_spawn_revalidation_blocks_legacy_write_agent_gates_before_executing_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let state_dir = cwd.join("state");
+        let bin_dir = cwd.join("bin");
+        let workspace = cwd.join("workspace");
+        for p in [&state_dir, &bin_dir, &workspace] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        crate::executable::write(
+            &bin_dir.join(Runtime::Codex.executable()),
+            "#!/bin/sh\ncat >/dev/null\n",
+        );
+
+        let forbidden_marker = workspace.join("legacy-write-gate-ran");
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let mut engine = Engine::open(
+            RuntimeConfig {
+                ox: "/usr/bin/false".into(),
+                path: bin_dir.as_os_str().to_owned(),
+                desktop: state_dir.clone(),
+                home: None,
+                codex_home: None,
+                stock_clients: None,
+            },
+            &state_dir,
+            tx,
+        )
+        .unwrap();
+
+        let def: RoutineDefinition = serde_json::from_value(serde_json::json!({
+            "title": "Legacy write-saved gate",
+            "instructions": "Should never pass pre-spawn revalidation.",
+            "folder": workspace,
+            "gate_command": format!("touch '{}'", forbidden_marker.display()),
+            "primary": {"route": {"runtime": "codex", "billing": "subscription"}, "access": "workspace"},
+        }))
+        .unwrap();
+        let routine_id = engine
+            .routine_request(
+                RoutineRequest::Save {
+                    definition: Box::new(def),
+                },
+                "local-operator",
+            )
+            .definitions[0]
+            .id
+            .clone();
+
+        // Simulate a previously persisted routine whose `gate_authorized_by` was stamped by
+        // a legacy Write-level terminal caller (`"terminal-agent:write-sess"` without `"yolo:"`).
+        let mut run_id = String::new();
+        engine
+            .ledger
+            .change(|data| {
+                let stored = data.routines.definitions.get_mut(&routine_id).unwrap();
+                stored.gate_authorized_by = Some("terminal-agent:write-sess".into());
+                let snapshot = stored.clone();
+                run_id = data
+                    .routines
+                    .claim(snapshot, "manual:legacy-write".into(), 100, None)
+                    .unwrap();
+            })
+            .unwrap();
+
+        engine.routine_clock.next = Instant::now();
+        engine.poll_routines(Instant::now()).unwrap();
+        assert!(
+            rx.try_recv().is_err(),
+            "preflight thread must NOT spawn for legacy non-YOLO terminal authorizer"
+        );
+        assert!(
+            !forbidden_marker.exists(),
+            "legacy Write-authored gate_command must NEVER execute!"
+        );
+        let failed = engine.ledger.data.routines.get(&run_id).unwrap();
+        assert_eq!(failed.run.status, RoutineStatus::Failed);
+        assert!(
+            failed
+                .run
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("YOLO")),
+            "unexpected failure message: {:?}",
+            failed.run.error
+        );
     }
 }

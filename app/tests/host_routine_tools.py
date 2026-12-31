@@ -91,42 +91,70 @@ def exercise(ox, host, root):
         first = made["structuredContent"]["definitions"][0]
         assert first["revision"] == 1
 
-        # Read-only and unverified terminal launches cannot create or edit gate_command,
-        # whereas a verified workspace-write launch can.
+        # Read-only, workspace-write, and unverified terminal launches CANNOT create,
+        # edit, clear, re-time, or run a routine gate_command, whereas verified YOLO can.
         ro_args = ("--sandbox", "read-only")
         wr_args = ("--sandbox", "workspace-write")
-        assert tool(
-            "save_ox_routine",
-            extra_args=ro_args,
-            definition={**definition, "title": "RO gate", "gate_command": "echo nope"},
-        )["isError"]
-        assert tool(
-            "save_ox_routine",
-            definition={**definition, "title": "Unverified gate", "gate_command": "echo nope"},
-        )["isError"]
-        assert tool(
-            "save_ox_routine",
-            extra_args=ro_args,
-            definition={**first, "gate_command": "echo nope"},
-        )["isError"]
-        assert tool(
-            "save_ox_routine",
-            definition={**first, "gate_command": "echo nope"},
-        )["isError"]
+        yolo_args = ("--yolo",)
+        for denied_args in ((), ro_args, wr_args):
+            assert tool(
+                "save_ox_routine",
+                extra_args=denied_args,
+                definition={**definition, "title": "Denied gate", "gate_command": "echo nope"},
+            )["isError"], denied_args
+            assert tool(
+                "save_ox_routine",
+                extra_args=denied_args,
+                definition={**first, "gate_command": "echo nope"},
+            )["isError"], denied_args
+
         verified_gated = tool(
             "save_ox_routine",
-            extra_args=wr_args,
-            definition={**definition, "title": "Verified gate", "gate_command": "true", "event": None},
+            extra_args=yolo_args,
+            definition={
+                **definition,
+                "title": "Verified YOLO gate",
+                "gate_command": "true",
+                "gate_timeout_seconds": 120,
+                "event": None,
+            },
         )
         assert not verified_gated.get("isError"), verified_gated
         gated_row = verified_gated["structuredContent"]["definitions"][0]
         assert gated_row.get("gate_command") == "true"
-        # Read-only cannot modify or clear an existing gate_command either.
-        assert tool(
+        assert gated_row.get("gate_timeout_seconds") == 120
+        assert gated_row.get("gate_authorized_by", "").startswith("terminal-agent:yolo:")
+
+        # Read-only, workspace-write, and unverified launches cannot clear gate_command,
+        # modify gate_timeout_seconds, or trigger run_ox_routine on a gated routine.
+        for denied_args in ((), ro_args, wr_args):
+            assert tool(
+                "save_ox_routine",
+                extra_args=denied_args,
+                definition={**gated_row, "gate_command": None},
+            )["isError"], denied_args
+            assert tool(
+                "save_ox_routine",
+                extra_args=denied_args,
+                definition={**gated_row, "gate_timeout_seconds": 0},
+            )["isError"], denied_args
+            assert tool(
+                "run_ox_routine",
+                extra_args=denied_args,
+                routine=gated_row["id"],
+            )["isError"], denied_args
+
+        # Verified YOLO can update gate_timeout_seconds to 0 (disabled timeout).
+        retimed_gated = tool(
             "save_ox_routine",
-            extra_args=ro_args,
-            definition={**gated_row, "gate_command": None},
-        )["isError"]
+            extra_args=yolo_args,
+            definition={**gated_row, "gate_timeout_seconds": 0},
+        )
+        assert not retimed_gated.get("isError"), retimed_gated
+        gated_row = retimed_gated["structuredContent"]["definitions"][0]
+        assert gated_row.get("gate_timeout_seconds") == 0
+
+        # Workspace-write can still archive an existing gated routine without altering its gate or timeout.
         archived_gated = tool(
             "save_ox_routine",
             extra_args=wr_args,

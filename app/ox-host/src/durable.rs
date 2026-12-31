@@ -503,6 +503,8 @@ struct RevisionGateRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gate_command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    gate_timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     gate_authorized_by: Option<String>,
 }
 
@@ -511,17 +513,22 @@ impl RevisionGateRecord {
         Self {
             checkout: def.checkout,
             gate_command: def.gate_command.clone(),
+            gate_timeout_seconds: def.gate_timeout_seconds,
             gate_authorized_by: def.gate_authorized_by.clone(),
         }
     }
 
     fn has_default_gates(def: &ox_desk_core::routines::RoutineDefinition) -> bool {
-        def.checkout.is_folder() && def.gate_command.is_none() && def.gate_authorized_by.is_none()
+        def.checkout.is_folder()
+            && def.gate_command.is_none()
+            && def.gate_timeout_seconds.is_none()
+            && def.gate_authorized_by.is_none()
     }
 
     fn is_default(&self) -> bool {
         self.checkout.is_folder()
             && self.gate_command.is_none()
+            && self.gate_timeout_seconds.is_none()
             && self.gate_authorized_by.is_none()
     }
 
@@ -532,6 +539,7 @@ impl RevisionGateRecord {
     fn apply_to(&self, def: &mut ox_desk_core::routines::RoutineDefinition) {
         def.checkout = self.checkout;
         def.gate_command.clone_from(&self.gate_command);
+        def.gate_timeout_seconds = self.gate_timeout_seconds;
         def.gate_authorized_by.clone_from(&self.gate_authorized_by);
     }
 }
@@ -1879,6 +1887,7 @@ mod tests {
                 folder: Some(tmp.path().to_path_buf()),
                 checkout: RoutineCheckout::Worktree,
                 gate_command: Some("test -s inbox.log".into()),
+                gate_timeout_seconds: Some(180),
                 gate_authorized_by: Some("local-operator".into()),
                 schedule: None,
                 event: None,
@@ -2016,6 +2025,7 @@ mod tests {
             restored_def.gate_command.as_deref(),
             Some("test -s inbox.log")
         );
+        assert_eq!(restored_def.gate_timeout_seconds, Some(180));
         assert_eq!(
             restored_def.gate_authorized_by.as_deref(),
             Some("local-operator")
@@ -2056,6 +2066,7 @@ mod tests {
             restored_ready.definition.gate_command.as_deref(),
             Some("test -s inbox.log")
         );
+        assert_eq!(restored_ready.definition.gate_timeout_seconds, Some(180));
         assert_eq!(
             restored_ready.definition.gate_authorized_by.as_deref(),
             Some("local-operator")
@@ -2087,6 +2098,7 @@ mod tests {
                 folder: Some(tmp.path().to_path_buf()),
                 checkout: RoutineCheckout::Worktree,
                 gate_command: Some("test -s queued.flag".into()),
+                gate_timeout_seconds: Some(0),
                 gate_authorized_by: Some("local-operator".into()),
                 schedule: None,
                 event: None,
@@ -2136,6 +2148,7 @@ mod tests {
         let strip_gate_fields = |obj: &mut Map<String, Value>| {
             obj.remove("checkout");
             obj.remove("gate_command");
+            obj.remove("gate_timeout_seconds");
             obj.remove("gate_authorized_by");
             obj.remove(GATE_AWARE_REVISION_FIELD);
         };
@@ -2181,6 +2194,7 @@ mod tests {
             queued_rev1.definition.gate_command.as_deref(),
             Some("test -s queued.flag")
         );
+        assert_eq!(queued_rev1.definition.gate_timeout_seconds, Some(0));
         assert_eq!(
             queued_rev1.definition.gate_authorized_by.as_deref(),
             Some("local-operator")
@@ -2190,6 +2204,7 @@ mod tests {
         assert_eq!(queued_rev2.run.status, RoutineStatus::Queued);
         assert_eq!(queued_rev2.definition.checkout, RoutineCheckout::Folder);
         assert_eq!(queued_rev2.definition.gate_command, None);
+        assert_eq!(queued_rev2.definition.gate_timeout_seconds, None);
         assert_eq!(queued_rev2.definition.gate_authorized_by, None);
     }
 
@@ -2202,6 +2217,7 @@ mod tests {
         let strip_gate_fields = |obj: &mut Map<String, Value>| {
             obj.remove("checkout");
             obj.remove("gate_command");
+            obj.remove("gate_timeout_seconds");
             obj.remove("gate_authorized_by");
             obj.remove(GATE_AWARE_REVISION_FIELD);
         };
@@ -2307,6 +2323,7 @@ mod tests {
                 folder: Some(tmp.path().to_path_buf()),
                 checkout: RoutineCheckout::Folder,
                 gate_command: None,
+                gate_timeout_seconds: None,
                 gate_authorized_by: None,
                 schedule: None,
                 event: None,
@@ -2493,6 +2510,7 @@ mod tests {
         let strip_gate_fields = |obj: &mut Map<String, Value>| {
             obj.remove("checkout");
             obj.remove("gate_command");
+            obj.remove("gate_timeout_seconds");
             obj.remove("gate_authorized_by");
             obj.remove(GATE_AWARE_REVISION_FIELD);
         };
@@ -2638,6 +2656,7 @@ mod tests {
             folder: Some(folder),
             checkout: RoutineCheckout::Folder,
             gate_command: None,
+            gate_timeout_seconds: None,
             gate_authorized_by: None,
             schedule: None,
             event: None,

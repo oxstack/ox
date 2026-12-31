@@ -68,24 +68,36 @@ impl Routines {
         Some(id)
     }
 
+    #[cfg(test)]
     pub(crate) fn save(
         &mut self,
-        mut definition: RoutineDefinition,
+        definition: RoutineDefinition,
         owner: &str,
         caller: &str,
         now: i64,
     ) -> Result<String, String> {
+        self.save_with_gate_authorizer(definition, owner, caller, caller, now)
+    }
+
+    pub(crate) fn save_with_gate_authorizer(
+        &mut self,
+        mut definition: RoutineDefinition,
+        owner: &str,
+        caller: &str,
+        gate_authorizer: &str,
+        now: i64,
+    ) -> Result<String, String> {
         let old = self.definitions.get(&definition.id);
+        let needs_gate_authority = requires_gate_command_authority(&definition, old);
         definition.gate_command = normalize_gate(definition.gate_command.as_deref());
-        definition.gate_authorized_by = if definition.gate_command.is_none() {
-            None
-        } else if requires_gate_command_authority(&definition, old)
-            || old.and_then(|o| o.gate_authorized_by.as_ref()).is_none()
-        {
-            Some(caller.to_owned())
+        if definition.gate_command.is_none() {
+            definition.gate_timeout_seconds = None;
+            definition.gate_authorized_by = None;
+        } else if needs_gate_authority {
+            definition.gate_authorized_by = Some(gate_authorizer.to_owned());
         } else {
-            old.and_then(|o| o.gate_authorized_by.clone())
-        };
+            definition.gate_authorized_by = old.and_then(|o| o.gate_authorized_by.clone());
+        }
         if definition.id.is_empty() && definition.revision == 0 {
             definition.id = uuid::Uuid::new_v4().to_string();
         } else if old.is_none_or(|old| old.revision != definition.revision) {
@@ -232,9 +244,29 @@ pub(crate) fn normalize_gate(cmd: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Preserve omitted `gate_command` (with its recorded `gate_authorized_by`) and
-/// `checkout` when an older editor submits a revision update without advertising
-/// [`ROUTINE_GATES_CAPABILITY`].
+/// Build the YOLO-qualified `gate_authorized_by` stamp for an agent caller that
+/// passed `AgentScope::may_write_gate` (`verified_level == Some(Level::Yolo)`),
+/// keeping `updated_by` unchanged while distinguishing verified YOLO gate
+/// authorizations from legacy non-YOLO agent stamps during pre-spawn revalidation.
+pub(crate) fn agent_gate_authorizer(caller: &str) -> String {
+    if let Some(id) = caller.strip_prefix("terminal-agent:") {
+        return format!("terminal-agent:yolo:{id}");
+    }
+    if let Some(id) = caller.strip_prefix("agent:") {
+        return format!("agent:yolo:{id}");
+    }
+    if let Some(rest) = caller.strip_prefix("linked:")
+        && let Some((source, rest)) = rest.split_once(':')
+        && let Some((device, role)) = rest.split_once(':')
+    {
+        return format!("linked:{source}:{device}:yolo:{role}");
+    }
+    format!("agent:yolo:{caller}")
+}
+
+/// Preserve omitted `gate_command` (with its recorded `gate_timeout_seconds` and
+/// `gate_authorized_by`) and `checkout` when an older editor submits a revision
+/// update without advertising [`ROUTINE_GATES_CAPABILITY`].
 pub(crate) fn preserve_legacy_omissions(
     definition: &mut RoutineDefinition,
     old: Option<&RoutineDefinition>,
@@ -248,6 +280,7 @@ pub(crate) fn preserve_legacy_omissions(
     };
     if normalize_gate(definition.gate_command.as_deref()).is_none() {
         definition.gate_command.clone_from(&old.gate_command);
+        definition.gate_timeout_seconds = old.gate_timeout_seconds;
         definition
             .gate_authorized_by
             .clone_from(&old.gate_authorized_by);
@@ -258,8 +291,8 @@ pub(crate) fn preserve_legacy_omissions(
 }
 
 /// Whether saving `definition` authors, modifies, removes, or alters the execution
-/// context (working directory, checkout mode, triggers, or enabling) of an
-/// executable `gate_command` and therefore requires command/terminal authority.
+/// context (working directory, checkout mode, gate timeout, triggers, or enabling)
+/// of an executable `gate_command` and therefore requires command/YOLO authority.
 pub(crate) fn requires_gate_command_authority(
     definition: &RoutineDefinition,
     old: Option<&RoutineDefinition>,
@@ -270,14 +303,16 @@ pub(crate) fn requires_gate_command_authority(
         return true;
     }
     let Some(old) = old.filter(|_| new_gate.is_some()) else {
-        return false;
+        return definition.gate_timeout_seconds.is_some();
     };
     definition.folder != old.folder
         || definition.checkout != old.checkout
+        || definition.gate_timeout_seconds != old.gate_timeout_seconds
         || (!old.enabled && definition.enabled)
         || (old.archived && !definition.archived)
         || definition.schedule != old.schedule
         || definition.event != old.event
+        || (definition.enabled && !definition.archived && old.gate_authorized_by.is_none())
 }
 
 pub(crate) fn validate(definition: &RoutineDefinition) -> Result<(), String> {
@@ -403,6 +438,7 @@ mod tests {
             folder: None,
             checkout: RoutineCheckout::Folder,
             gate_command: None,
+            gate_timeout_seconds: None,
             gate_authorized_by: None,
             schedule: None,
             event: None,

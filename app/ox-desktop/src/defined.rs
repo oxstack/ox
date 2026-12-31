@@ -29,6 +29,8 @@ pub(crate) struct Defined {
     /// The host makes Git worktrees for sessions (`host_protocol::WORKTREES`) and stores
     /// where a project's new sessions start.
     pub worktrees: bool,
+    /// The host supports routine gate commands and per-run worktree isolation (`routine_gates`).
+    pub routine_gates: bool,
     /// Why the host cannot read its projects file, as its sentence for the user.
     pub error: Option<String>,
     /// The host can repair that file (`host_protocol::PROJECTS_REPAIR`).
@@ -272,6 +274,7 @@ impl Defined {
             routes: directory.routes,
             scratch: has(ox_desk_core::host_protocol::SCRATCH),
             worktrees: has(ox_desk_core::host_protocol::WORKTREES),
+            routine_gates: has(ox_desk_core::routines::ROUTINE_GATES_CAPABILITY),
             error: directory.projects_error,
             repair: has(ox_desk_core::host_protocol::PROJECTS_REPAIR),
             revision: directory.projects_revision,

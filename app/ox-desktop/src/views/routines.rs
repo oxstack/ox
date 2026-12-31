@@ -26,6 +26,7 @@ pub(crate) struct Target {
     pub projects: Vec<Project>,
     pub routes: Vec<Route>,
     pub current_route: Route,
+    pub routine_gates: bool,
 }
 
 type CachedThread = Box<dyn Fn(&Scope, &str, &App) -> Option<ThreadRow>>;
@@ -519,6 +520,7 @@ impl Library {
                     .cloned(),
                 checkout: ox_desk_core::routines::RoutineCheckout::Folder,
                 gate_command: None,
+                gate_timeout_seconds: None,
                 gate_authorized_by: None,
                 schedule: None,
                 event: None,
@@ -827,13 +829,25 @@ impl Library {
                 ))
             })
             .when_some(definition.gate_command.as_ref(), |panel, gate| {
-                panel.child(label(
-                    p,
-                    "Gate command",
-                    div()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .child(gate.clone()),
-                ))
+                panel
+                    .child(label(
+                        p,
+                        "Gate command",
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(gate.clone()),
+                    ))
+                    .when_some(definition.gate_timeout_seconds, |panel, secs| {
+                        panel.child(label(
+                            p,
+                            "Gate timeout",
+                            div().child(if secs == 0 {
+                                "No limit".to_owned()
+                            } else {
+                                format!("{secs}s")
+                            }),
+                        ))
+                    })
             })
             .when(!definition.updated_by.is_empty(), |panel| {
                 panel.child(small(

@@ -50,9 +50,9 @@ impl AgentScope {
             );
         }
         self.verified_level
-            .filter(|level| *level >= Level::Write)
+            .filter(|level| *level >= Level::Yolo)
             .ok_or_else(|| {
-                "Saving or modifying a routine gate_command requires verified write access (Level::Write or higher) in this project."
+                "Routine gate commands run on the host outside the workspace sandbox and require a verified YOLO session (Level::Yolo), or saving from OX Desktop, ox routine, or a paired device with terminal access."
                     .into()
             })
     }
@@ -73,12 +73,11 @@ impl AgentScope {
         current: Option<&RoutineDefinition>,
     ) -> Result<(), String> {
         if (!definition.enabled || definition.archived)
+            && !crate::routines::requires_gate_command_authority(definition, current)
             && current.is_some_and(|current| {
                 current.folder == definition.folder
                     && current.project == definition.project
                     && current.checkout == definition.checkout
-                    && crate::routines::normalize_gate(current.gate_command.as_deref())
-                        == crate::routines::normalize_gate(definition.gate_command.as_deref())
                     && current.instructions == definition.instructions
                     && current.primary == definition.primary
                     && current.backup == definition.backup
@@ -88,8 +87,9 @@ impl AgentScope {
             self.may_write()?;
             return Ok(());
         }
-        // Any agent-created, modified, removed, or re-targeted gate_command requires
-        // verified Level::Write or higher (and command authority on linked hosts).
+        // Any agent-created, modified, removed, or re-targeted gate_command (or
+        // gate_timeout_seconds change) runs outside the workspace sandbox and
+        // requires verified Level::Yolo (plus command authority on linked hosts).
         if crate::routines::requires_gate_command_authority(definition, current) {
             self.may_write_gate()?;
         }
@@ -296,7 +296,11 @@ impl Engine {
             } => {
                 let identity = session.unwrap_or(launch);
                 let terminal_ceiling = self.terminal_ceiling();
-                let capped_verified = verified_level.map(|v| v.min(terminal_ceiling));
+                let capped_verified = if terminal_ceiling < Level::Write {
+                    verified_level.map(|v| v.min(terminal_ceiling))
+                } else {
+                    verified_level
+                };
                 let effective = Some(capped_verified.unwrap_or(terminal_ceiling));
                 (
                     project,
@@ -404,7 +408,9 @@ impl Engine {
                 );
             }
         }
-        let mut response = self.routine_request(request, identity);
+        let gate_authorizer = crate::routines::agent_gate_authorizer(identity);
+        let mut response =
+            self.routine_request_with_gate_authorizer(request, identity, &gate_authorizer);
         let routines = &self.ledger.data.routines;
         response
             .definitions
@@ -460,7 +466,9 @@ impl Engine {
         let (repository, level, unverified_level, agent) = if let Some((scope, identity)) = agent {
             if request.uses_gates_or_worktree()
                 && let RoutineRequest::Save { definition } = &request
-                && crate::routines::normalize_gate(definition.gate_command.as_deref()).is_some()
+                && definition.id.is_empty()
+                && (crate::routines::normalize_gate(definition.gate_command.as_deref()).is_some()
+                    || definition.gate_timeout_seconds.is_some())
             {
                 scope.may_write_gate()?;
             }
@@ -792,7 +800,7 @@ mod tests {
     }
 
     #[test]
-    fn read_only_and_unverified_sessions_cannot_save_gate_commands_while_write_sessions_can() {
+    fn non_yolo_sessions_cannot_save_or_retime_gate_commands_while_verified_yolo_sessions_can() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().canonicalize().unwrap();
         let existing = definition(folder.clone());
@@ -803,6 +811,12 @@ mod tests {
             // Unverified terminal launch where effective `level` defaults to Write ceiling,
             // while `verified_level` is None!
             (Some(Level::Write), None),
+            // Verified Write (workspace-write / acceptEdits) and Classifier (auto) sessions
+            // are sandboxed/bounded and must NOT authorize unsandboxed host gate_command!
+            (Some(Level::Write), Some(Level::Write)),
+            (Some(Level::Classifier), Some(Level::Classifier)),
+            // Unverified terminal even when effective level is Yolo.
+            (Some(Level::Yolo), None),
         ] {
             let scope = AgentScope {
                 level,
@@ -818,14 +832,14 @@ mod tests {
                 .bind_definition(&mut with_gate, Some(&existing))
                 .unwrap_err();
             assert!(
-                err.contains("verified write access") || err.contains("Level::Write"),
+                err.contains("YOLO") || err.contains("Level::Yolo") || err.contains("write"),
                 "unexpected error for ({level:?}, {verified_level:?}): {err}"
             );
         }
 
         let no_cmd_link = AgentScope {
-            level: Some(Level::Write),
-            verified_level: Some(Level::Write),
+            level: Some(Level::Yolo),
+            verified_level: Some(Level::Yolo),
             may_author_gate: false,
             project: None,
             folder: folder.clone(),
@@ -839,6 +853,22 @@ mod tests {
                 .contains("may_run_commands")
         );
 
+        let yolo = AgentScope {
+            level: Some(Level::Yolo),
+            verified_level: Some(Level::Yolo),
+            may_author_gate: true,
+            project: None,
+            folder: folder.clone(),
+        };
+        let mut allowed = existing.clone();
+        allowed.gate_command = Some("git status --porcelain | grep -q .".into());
+        allowed.gate_timeout_seconds = Some(120);
+        allowed.gate_authorized_by = Some("agent:yolo:sess-1".into());
+        assert!(yolo.bind_definition(&mut allowed, Some(&existing)).is_ok());
+
+        // A verified Write session can pause an existing gated routine if it leaves the
+        // gate command, timeout, and execution context untouched, but CANNOT modify
+        // `gate_timeout_seconds` (even while pausing!).
         let writer = AgentScope {
             level: Some(Level::Write),
             verified_level: Some(Level::Write),
@@ -846,11 +876,27 @@ mod tests {
             project: None,
             folder: folder.clone(),
         };
-        let mut allowed = existing.clone();
-        allowed.gate_command = Some("git status --porcelain | grep -q .".into());
+        let mut pause_only = allowed.clone();
+        pause_only.enabled = false;
         assert!(
             writer
-                .bind_definition(&mut allowed, Some(&existing))
+                .bind_definition(&mut pause_only, Some(&allowed))
+                .is_ok()
+        );
+
+        let mut sneak_timeout = allowed.clone();
+        sneak_timeout.enabled = false;
+        sneak_timeout.gate_timeout_seconds = Some(0);
+        let timeout_err = writer
+            .bind_definition(&mut sneak_timeout, Some(&allowed))
+            .unwrap_err();
+        assert!(
+            timeout_err.contains("YOLO") || timeout_err.contains("Level::Yolo"),
+            "unexpected timeout modification error: {timeout_err}"
+        );
+
+        assert!(
+            yolo.bind_definition(&mut sneak_timeout, Some(&allowed))
                 .is_ok()
         );
     }

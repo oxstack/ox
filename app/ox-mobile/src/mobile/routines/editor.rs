@@ -31,6 +31,7 @@ pub(super) struct Draft {
     folder: Field,
     checkout: RoutineCheckout,
     gate_command: Field,
+    gate_timeout_seconds: Field,
     frequency: Frequency,
     date: Field,
     clock: Field,
@@ -80,6 +81,16 @@ fn default_route(route: Route) -> RoutineRoute {
 fn optional(text: String) -> Option<String> {
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn parse_gate_timeout_seconds(raw: Option<&str>) -> Result<Option<u64>, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    raw.parse::<u64>().map(Some).map_err(|_| {
+        "Enter a non-negative whole number of seconds for the gate timeout (0 disables the timeout)."
+            .to_owned()
+    })
 }
 
 impl Draft {
@@ -202,6 +213,14 @@ impl Draft {
             window,
             cx,
         );
+        let gate_timeout_seconds = Field::new(
+            "60 (0 = no limit)",
+            &base
+                .gate_timeout_seconds
+                .map_or_else(String::new, |secs| secs.to_string()),
+            window,
+            cx,
+        );
         let checkout = base.checkout;
         let mut draft = Self {
             title,
@@ -211,6 +230,7 @@ impl Draft {
             folder,
             checkout,
             gate_command,
+            gate_timeout_seconds,
             frequency,
             date,
             clock,
@@ -242,6 +262,7 @@ impl Draft {
             &self.title,
             &self.folder,
             &self.gate_command,
+            &self.gate_timeout_seconds,
             &self.date,
             &self.clock,
             &self.timezone,
@@ -361,13 +382,20 @@ impl Draft {
                     .into(),
             );
         }
+        let gate_command = optional(self.gate_command.text(cx));
+        let gate_timeout_seconds = if gate_command.is_some() {
+            parse_gate_timeout_seconds(optional(self.gate_timeout_seconds.text(cx)).as_deref())?
+        } else {
+            None
+        };
         Ok(RoutineDefinition {
             title,
             instructions,
             project: self.project.clone(),
             folder,
             checkout: self.checkout,
-            gate_command: optional(self.gate_command.text(cx)),
+            gate_command,
+            gate_timeout_seconds,
             schedule: self.schedule(cx)?,
             event,
             primary,
@@ -446,6 +474,7 @@ impl Mobile {
                 folder,
                 checkout: RoutineCheckout::Folder,
                 gate_command: None,
+                gate_timeout_seconds: None,
                 gate_authorized_by: None,
                 schedule: None,
                 event: None,
@@ -938,6 +967,10 @@ impl Mobile {
         } else {
             "Runs directly in the selected working folder."
         };
+        let supports_gates = self.directory.routine_gates
+            || draft.base.gate_command.is_some()
+            || draft.base.checkout == RoutineCheckout::Worktree;
+        let has_gate_command = optional(draft.gate_command.text(cx)).is_some();
         card.child(draft.folder.view(cx))
             .child(note(
                 if draft.project.is_some() {
@@ -980,12 +1013,18 @@ impl Mobile {
                     ),
             )
             .child(note(checkout_note, palette))
-            .child(label("Gate command · optional"))
-            .child(draft.gate_command.view(cx))
-            .child(note(
-                "Runs with a 60s timeout before starting the turn. Exit 0 proceeds; non-zero records Skipped by gate with zero model tokens.",
-                palette,
-            ))
+            .when(supports_gates, |card| {
+                card.child(label("Gate command · optional"))
+                    .child(draft.gate_command.view(cx))
+                    .when(has_gate_command, |card| {
+                        card.child(label("Gate timeout (seconds)"))
+                            .child(draft.gate_timeout_seconds.view(cx))
+                    })
+                    .child(note(
+                        "Runs before starting the turn (60s default timeout; 0 disables the limit). Exit 0 proceeds; non-zero records Skipped by gate with zero model tokens.",
+                        palette,
+                    ))
+            })
     }
 
     fn routine_agent(
@@ -1171,5 +1210,20 @@ impl Mobile {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_gate_timeout_seconds;
+
+    #[test]
+    fn parse_gate_timeout_seconds_accepts_blank_zero_and_positive_integers() {
+        assert_eq!(parse_gate_timeout_seconds(None), Ok(None));
+        assert_eq!(parse_gate_timeout_seconds(Some("   ")), Ok(None));
+        assert_eq!(parse_gate_timeout_seconds(Some("0")), Ok(Some(0)));
+        assert_eq!(parse_gate_timeout_seconds(Some(" 300 ")), Ok(Some(300)));
+        assert!(parse_gate_timeout_seconds(Some("-5")).is_err());
+        assert!(parse_gate_timeout_seconds(Some("abc")).is_err());
     }
 }

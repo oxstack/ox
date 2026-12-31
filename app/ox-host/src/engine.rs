@@ -20040,7 +20040,10 @@ for line in sys.stdin:
             .unwrap()
         };
 
-        let mut call_save = |id: &str, verified_level: Option<Level>, def: RoutineDefinition| {
+        let call_routine = |engine: &mut Engine,
+                            id: &str,
+                            verified_level: Option<Level>,
+                            request: RoutineRequest| {
             engine
                 .request(
                     1,
@@ -20055,9 +20058,7 @@ for line in sys.stdin:
                         },
                         call: ParentCall::Routine {
                             host: None,
-                            request: RoutineRequest::Save {
-                                definition: Box::new(def),
-                            },
+                            request,
                         },
                     },
                 )
@@ -20065,19 +20066,38 @@ for line in sys.stdin:
             serde_json::from_slice::<Server>(&out.try_recv().unwrap()).unwrap()
         };
 
-        // 1. Creation with gate_command is refused for both read-only and unverified terminal callers.
-        for (req_id, level) in [("ro-create", Some(Level::Read)), ("unv-create", None)] {
+        // 1. Creation with gate_command is refused for unverified, read-only, write, and classifier terminal callers.
+        for (req_id, level) in [
+            ("unv-create", None),
+            ("ro-create", Some(Level::Read)),
+            ("wr-create-gate", Some(Level::Write)),
+            ("cls-create-gate", Some(Level::Classifier)),
+        ] {
             let mut gated = base_def();
             gated.gate_command = Some("echo should-not-install".into());
-            let reply = call_save(req_id, level, gated);
+            let reply = call_routine(
+                &mut engine,
+                req_id,
+                level,
+                RoutineRequest::Save {
+                    definition: Box::new(gated),
+                },
+            );
             assert!(
-                matches!(&reply, Server::WorkerReply { error: Some(err), .. } if err.contains("write")),
-                "expected refusal for {level:?}, got {reply:?}"
+                matches!(&reply, Server::WorkerReply { error: Some(err), .. } if err.contains("YOLO")),
+                "expected YOLO refusal for {level:?}, got {reply:?}"
             );
         }
 
-        // 2. Verified write terminal caller CAN create a routine (without gate_command first).
-        let created_reply = call_save("wr-create", Some(Level::Write), base_def());
+        // 2. Verified write terminal caller CAN create an ordinary routine (without gate_command).
+        let created_reply = call_routine(
+            &mut engine,
+            "wr-create",
+            Some(Level::Write),
+            RoutineRequest::Save {
+                definition: Box::new(base_def()),
+            },
+        );
         let Server::WorkerReply {
             result: Some(val),
             error: None,
@@ -20090,39 +20110,130 @@ for line in sys.stdin:
         let existing = created_resp.definitions[0].clone();
         assert_eq!(existing.revision, 1);
 
-        // 3. Revision update adding gate_command is refused for read-only and unverified terminal callers.
-        for (req_id, level) in [("ro-edit", Some(Level::Read)), ("unv-edit", None)] {
+        // 3. Revision update adding gate_command is refused for unverified, read-only, write, and classifier callers.
+        for (req_id, level) in [
+            ("unv-edit", None),
+            ("ro-edit", Some(Level::Read)),
+            ("wr-edit", Some(Level::Write)),
+            ("cls-edit", Some(Level::Classifier)),
+        ] {
             let mut edit = existing.clone();
             edit.gate_command = Some("echo sneak-in".into());
-            let reply = call_save(req_id, level, edit);
+            let reply = call_routine(
+                &mut engine,
+                req_id,
+                level,
+                RoutineRequest::Save {
+                    definition: Box::new(edit),
+                },
+            );
             assert!(
-                matches!(&reply, Server::WorkerReply { error: Some(err), .. } if err.contains("write")),
-                "expected revision update refusal for {level:?}, got {reply:?}"
+                matches!(&reply, Server::WorkerReply { error: Some(err), .. } if err.contains("YOLO")),
+                "expected revision update YOLO refusal for {level:?}, got {reply:?}"
             );
         }
 
-        // 4. Verified write terminal caller CAN update gate_command and stamps gate_authorized_by.
+        // 4. Verified YOLO terminal caller CAN update gate_command + gate_timeout_seconds
+        //    and stamps `terminal-agent:yolo:term-sess-1`.
         let mut allowed_edit = existing;
         allowed_edit.gate_command = Some("test -d .".into());
-        let ok_reply = call_save("wr-edit", Some(Level::Write), allowed_edit);
+        allowed_edit.gate_timeout_seconds = Some(120);
+        let ok_reply = call_routine(
+            &mut engine,
+            "yolo-edit",
+            Some(Level::Yolo),
+            RoutineRequest::Save {
+                definition: Box::new(allowed_edit),
+            },
+        );
         let Server::WorkerReply {
             result: Some(val),
             error: None,
             ..
         } = ok_reply
         else {
-            panic!("expected verified write gate update to succeed");
+            panic!("expected verified YOLO gate update to succeed");
         };
         let updated: RoutineResponse = serde_json::from_value(val).unwrap();
-        assert_eq!(updated.definitions[0].revision, 2);
+        let gated_def = updated.definitions[0].clone();
+        assert_eq!(gated_def.revision, 2);
+        assert_eq!(gated_def.gate_command.as_deref(), Some("test -d ."));
+        assert_eq!(gated_def.gate_timeout_seconds, Some(120));
+        assert_eq!(gated_def.updated_by, "terminal-agent:term-sess-1");
         assert_eq!(
-            updated.definitions[0].gate_command.as_deref(),
-            Some("test -d .")
+            gated_def.gate_authorized_by.as_deref(),
+            Some("terminal-agent:yolo:term-sess-1")
         );
-        assert_eq!(
-            updated.definitions[0].gate_authorized_by.as_deref(),
-            Some("terminal-agent:term-sess-1")
+        assert!(
+            engine
+                .revalidate_gate_authority(&gated_def, &folder)
+                .is_ok()
         );
+
+        // 5. Verified Write / Classifier callers CANNOT modify `gate_timeout_seconds`, clear `gate_command`,
+        //    or invoke `RoutineRequest::Run` on a gated routine, while YOLO can!
+        for (req_id, level) in [
+            ("wr-retime", Some(Level::Write)),
+            ("cls-retime", Some(Level::Classifier)),
+        ] {
+            let mut retime = gated_def.clone();
+            retime.gate_timeout_seconds = Some(0);
+            let reply = call_routine(
+                &mut engine,
+                req_id,
+                level,
+                RoutineRequest::Save {
+                    definition: Box::new(retime),
+                },
+            );
+            assert!(
+                matches!(&reply, Server::WorkerReply { error: Some(err), .. } if err.contains("YOLO")),
+                "expected timeout-edit YOLO refusal for {level:?}, got {reply:?}"
+            );
+            let run_reply = call_routine(
+                &mut engine,
+                &format!("{req_id}-run"),
+                level,
+                RoutineRequest::Run {
+                    routine: gated_def.id.clone(),
+                },
+            );
+            assert!(
+                matches!(&run_reply, Server::WorkerReply { error: Some(err), .. } if err.contains("YOLO")),
+                "expected run YOLO refusal for {level:?}, got {run_reply:?}"
+            );
+        }
+        assert!(matches!(
+            call_routine(
+                &mut engine,
+                "yolo-run",
+                Some(Level::Yolo),
+                RoutineRequest::Run {
+                    routine: gated_def.id.clone()
+                }
+            ),
+            Server::WorkerReply { error: None, .. }
+        ));
+
+        // 6. Any previously saved non-YOLO terminal/agent `gate_authorized_by` stamp
+        //    cannot slip past pre-spawn revalidation!
+        for legacy_stamp in [
+            "terminal-agent:term-sess-1",
+            "agent:sess-1",
+            "hosted-agent",
+            "linked:source-host-1:link-1:terminal-agent:term-sess-1",
+            "linked:source-host-1:link-1:agent:sess-1",
+        ] {
+            let mut legacy_def = gated_def.clone();
+            legacy_def.gate_authorized_by = Some(legacy_stamp.into());
+            let err = engine
+                .revalidate_gate_authority(&legacy_def, &folder)
+                .unwrap_err();
+            assert!(
+                err.contains("YOLO"),
+                "expected YOLO revalidation rejection for {legacy_stamp}, got: {err}"
+            );
+        }
     }
 
     #[test]
@@ -20444,13 +20555,14 @@ for line in sys.stdin:
             )
             .unwrap();
 
-        // Modern client saves a routine with `checkout: Worktree` and `gate_command`.
+        // Modern client saves a routine with `checkout: Worktree`, `gate_command`, and `gate_timeout_seconds`.
         let def: RoutineDefinition = serde_json::from_value(json!({
             "title": "Gated worktree routine",
             "instructions": "Original instructions.",
             "folder": repo,
             "checkout": "worktree",
             "gate_command": "exit 3",
+            "gate_timeout_seconds": 240,
             "primary": {"route": Route::CODEX_SUBSCRIPTION, "access": Access::ReadOnly},
         }))
         .unwrap();
@@ -20509,6 +20621,7 @@ for line in sys.stdin:
         let raw_legacy: Value = serde_json::from_slice(&legacy_out.try_recv().unwrap()).unwrap();
         let legacy_def_json = &raw_legacy["response"]["definitions"][0];
         assert!(legacy_def_json.get("gate_command").is_none());
+        assert!(legacy_def_json.get("gate_timeout_seconds").is_none());
         assert!(legacy_def_json.get("checkout").is_none());
         let legacy_run_status: LegacyV12Status =
             serde_json::from_value(raw_legacy["response"]["runs"][0]["status"].clone()).unwrap();
@@ -20541,6 +20654,7 @@ for line in sys.stdin:
             .clone();
         assert_eq!(on_host.instructions, "Edited by legacy v12 client.");
         assert_eq!(on_host.gate_command.as_deref(), Some("exit 3"));
+        assert_eq!(on_host.gate_timeout_seconds, Some(240));
         assert_eq!(on_host.checkout, RoutineCheckout::Worktree);
         assert_eq!(
             on_host.gate_authorized_by.as_deref(),
@@ -20570,6 +20684,7 @@ for line in sys.stdin:
             panic!("expected cleared response");
         };
         assert_eq!(cleared.definitions[0].gate_command, None);
+        assert_eq!(cleared.definitions[0].gate_timeout_seconds, None);
         assert_eq!(cleared.definitions[0].gate_authorized_by, None);
         assert_eq!(cleared.definitions[0].checkout, RoutineCheckout::Folder);
     }
@@ -20882,7 +20997,7 @@ for line in sys.stdin:
         let (owner_rep_tx, owner_rep_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
         let owner_rep_rx = std::sync::Arc::new(std::sync::Mutex::new(owner_rep_rx));
         let accept_thread = std::thread::spawn(move || {
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
@@ -20934,6 +21049,7 @@ for line in sys.stdin:
             "folder": canon_repo,
             "checkout": "worktree",
             "gate_command": "test -f READY",
+            "gate_timeout_seconds": 180,
             "primary": {"route": Route::CODEX_SUBSCRIPTION, "access": Access::ReadOnly},
         }))
         .unwrap();
@@ -21114,23 +21230,62 @@ for line in sys.stdin:
         );
         assert_eq!(after_legacy.checkout, RoutineCheckout::Worktree);
         assert_eq!(after_legacy.gate_command.as_deref(), Some("test -f READY"));
+        assert_eq!(after_legacy.gate_timeout_seconds, Some(180));
         assert_eq!(
             after_legacy.gate_authorized_by.as_deref(),
             Some("local-operator")
         );
 
-        // 2. Modern caller (`verified_level: Some(Level::Write)` + `routine_gates` capability)
-        // explicitly clears `gate_command` and resets `checkout` to `Folder` -> cleared!
-        let modern_caller = ExternalCaller {
+        // 2. Modern Write caller (`verified_level: Some(Level::Write)`) is REFUSED when attempting
+        // to clear `gate_command`, whereas modern YOLO caller (`verified_level: Some(Level::Yolo)`) succeeds!
+        let write_caller = ExternalCaller {
             runtime: Runtime::Codex,
-            project: canon_repo,
-            launch: "modern-launch-1".into(),
-            session: Some("modern-sess-1".into()),
+            project: canon_repo.clone(),
+            launch: "modern-write-launch".into(),
+            session: Some("modern-write-sess".into()),
             verified_level: Some(Level::Write),
         };
         let mut modern_clear = after_legacy;
         modern_clear.checkout = RoutineCheckout::Folder;
         modern_clear.gate_command = None;
+        sec_engine
+            .request(
+                20,
+                Client::WorkerCall {
+                    id: "mod-write-deny".into(),
+                    caller: write_caller,
+                    call: ParentCall::Routine {
+                        request: RoutineRequest::Save {
+                            definition: Box::new(modern_clear.clone()),
+                        },
+                        host: None,
+                    },
+                },
+            )
+            .unwrap();
+        let forwarded_deny = owner_req_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        owner_engine.request(1, forwarded_deny).unwrap();
+        owner_rep_tx
+            .send(owner_peer_out.try_recv().unwrap().to_vec())
+            .unwrap();
+        match sec_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Message::RoutineAgentReply(reply, res) => sec_engine.answer(reply, res).unwrap(),
+            _ => panic!("expected RoutineAgentReply"),
+        }
+        let denied_reply =
+            serde_json::from_slice::<Server>(&modern_agent_out.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(&denied_reply, Server::WorkerReply { error: Some(err), .. } if err.contains("YOLO")),
+            "expected forwarded Write caller refusal, got {denied_reply:?}"
+        );
+
+        let modern_caller = ExternalCaller {
+            runtime: Runtime::Codex,
+            project: canon_repo,
+            launch: "modern-launch-1".into(),
+            session: Some("modern-sess-1".into()),
+            verified_level: Some(Level::Yolo),
+        };
         sec_engine
             .request(
                 20,
@@ -21163,7 +21318,7 @@ for line in sys.stdin:
         let Server::WorkerReply { error: None, .. } =
             serde_json::from_slice::<Server>(&modern_agent_out.try_recv().unwrap()).unwrap()
         else {
-            panic!("forwarded modern clear must succeed");
+            panic!("forwarded modern YOLO clear must succeed");
         };
         let after_modern = owner_engine
             .ledger
@@ -21174,6 +21329,7 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(after_modern.checkout, RoutineCheckout::Folder);
         assert_eq!(after_modern.gate_command, None);
+        assert_eq!(after_modern.gate_timeout_seconds, None);
         assert_eq!(after_modern.gate_authorized_by, None);
         accept_thread.join().unwrap();
     }

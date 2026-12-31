@@ -37,6 +37,7 @@ ox routine create --json <<'JSON'
   "folder": "/work/team-notes",
   "checkout": "folder",
   "gate_command": "test -n \"$(git status --porcelain)\"",
+  "gate_timeout_seconds": 60,
   "primary": {
     "route": {"runtime": "codex", "billing": "subscription"},
     "access": "workspace"
@@ -58,9 +59,13 @@ definition.
 ## Gate commands and per-run worktree isolation
 
 Set `gate_command` in Desktop, Mobile, the CLI JSON definition, or
-`save_ox_routine` to run a fast preflight shell check before waking the model:
+`save_ox_routine` to run a preflight shell check before waking the model:
 
-- OX runs `gate_command` in the target checkout with a 60-second timeout.
+- OX runs `gate_command` in the target checkout with a 60-second timeout by
+  default. Set `gate_timeout_seconds` (or **Gate timeout (seconds)** in Desktop
+  and Mobile) to a positive integer to customize the deadline, or to `0` to
+  disable the timeout so long builds or test suites run until exit or
+  cancellation.
 - Exit `0` starts the agent turn as normal.
 - Any non-zero exit (or timeout) records a terminal `skipped_by_gate` run with
   `gate_exit_code` and a trimmed output snippet in `output`, spending zero model
@@ -194,13 +199,16 @@ An agent can use `list_ox_routines` to discover routines in its workspace,
 `get_ox_routine` for their definitions and run history, and
 `preview_ox_routine_schedule` to verify a proposed calendar schedule.
 `save_ox_routine`, `run_ox_routine`, `cancel_ox_routine_run`, and
-`recover_ox_routine_run` require write access in the project. Creating or
-modifying a routine `gate_command` is treated as command authority: agent calls
-require a verified `Level::Write` (or higher) launch permission, paired-device
-edits require terminal access on that host, and linked-host edits require both
-routine access and the command grant (`may_run_commands`). OX revalidates the
-authorizing grant before executing `gate_command`. The routine's agent mode must fit within the caller's
-verified permissions.
+`recover_ox_routine_run` require write access in the project. Because a routine
+`gate_command` runs on the host outside the stock client's workspace sandbox,
+creating, modifying, removing, changing `gate_timeout_seconds` on, or manually
+running/recovering a routine with `gate_command` requires unsandboxed command
+authority: agent and terminal MCP calls (`save_ox_routine`, `run_ox_routine`,
+`recover_ox_routine_run`) require a verified YOLO session (`Level::Yolo`),
+paired-device edits require terminal access on that host, and linked-host edits
+require both routine access and the command grant (`may_run_commands`). OX
+revalidates the authorizing grant before executing `gate_command`. The routine's
+agent mode must fit within the caller's verified permissions.
 
 On the owner, enable **Routine access** for the sending host in Worker
 links, or use `ox host routine-access DEVICE on`. The sending host can then

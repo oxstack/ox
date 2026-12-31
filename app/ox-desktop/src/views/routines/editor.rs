@@ -89,6 +89,7 @@ pub(super) struct Draft {
     folder: Entity<InputState>,
     checkout: RoutineCheckout,
     gate_command: Entity<InputState>,
+    gate_timeout_seconds: Entity<InputState>,
     primary: Agent,
     backup: Option<Agent>,
     continuing: bool,
@@ -187,6 +188,15 @@ impl Draft {
             gate_command: field(
                 base.gate_command.as_deref().unwrap_or(""),
                 "test -n \"$(git status --porcelain)\"",
+                false,
+                w,
+                cx,
+            ),
+            gate_timeout_seconds: field(
+                &base
+                    .gate_timeout_seconds
+                    .map_or_else(String::new, |secs| secs.to_string()),
+                "60 (0 = no limit)",
                 false,
                 w,
                 cx,
@@ -292,6 +302,11 @@ impl Draft {
         }
         definition.checkout = self.checkout;
         definition.gate_command = optional_value(&self.gate_command, cx);
+        definition.gate_timeout_seconds = if definition.gate_command.is_some() {
+            parse_gate_timeout_seconds(optional_value(&self.gate_timeout_seconds, cx).as_deref())?
+        } else {
+            None
+        };
         definition.primary = self.primary.read(cx);
         definition.backup = self.backup.as_ref().map(|agent| agent.read(cx));
         definition.continuing = self.continuing && self.checkout != RoutineCheckout::Worktree;
@@ -322,6 +337,7 @@ impl Draft {
             folder,
             checkout,
             gate_command,
+            gate_timeout_seconds,
             schedule,
             event,
             primary,
@@ -342,6 +358,16 @@ fn optional_value(editor: &Entity<InputState>, cx: &App) -> Option<String> {
 
 fn required_value(editor: &Entity<InputState>, message: &str, cx: &App) -> Result<String, String> {
     optional_value(editor, cx).ok_or_else(|| message.to_owned())
+}
+
+fn parse_gate_timeout_seconds(raw: Option<&str>) -> Result<Option<u64>, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    raw.parse::<u64>().map(Some).map_err(|_| {
+        "Enter a non-negative whole number of seconds for the gate timeout (0 disables the timeout)."
+            .to_owned()
+    })
 }
 
 fn option_menu<T: Clone + PartialEq + 'static>(
@@ -582,23 +608,45 @@ impl Library {
         } else {
             "Runs directly in the configured working folder."
         };
+        let supports_gates = self.target.routine_gates
+            || draft.base.gate_command.is_some()
+            || draft.base.checkout == RoutineCheckout::Worktree;
+        let has_gate_command = optional_value(&draft.gate_command, cx).is_some();
         workspace = workspace
             .child(label(p, "Checkout isolation", checkout_choices))
             .child(small(p, checkout_caption))
-            .child(label(
-                p,
-                "Gate command (optional)",
-                crate::platform::layout_probe::mark_element(
-                    input(&draft.gate_command).relative(),
-                    &"routine-gate-command".into(),
-                    &"Routine gate command".into(),
-                    !self.busy,
-                ),
-            ))
-            .child(small(
-                p,
-                "Runs in the target checkout with a 60s timeout before starting the turn. Exit 0 proceeds; non-zero records Skipped by gate without spending model tokens.",
-            ));
+            .when(supports_gates, |workspace| {
+                workspace
+                    .child(label(
+                        p,
+                        "Gate command (optional)",
+                        crate::platform::layout_probe::mark_element(
+                            input(&draft.gate_command).relative(),
+                            &"routine-gate-command".into(),
+                            &"Routine gate command".into(),
+                            !self.busy,
+                        ),
+                    ))
+                    .when(has_gate_command, |workspace| {
+                        workspace.child(
+                            label(
+                                p,
+                                "Gate timeout (seconds)",
+                                crate::platform::layout_probe::mark_element(
+                                    input(&draft.gate_timeout_seconds).relative(),
+                                    &"routine-gate-timeout".into(),
+                                    &"Routine gate timeout in seconds".into(),
+                                    !self.busy,
+                                ),
+                            )
+                            .w(px(220.)),
+                        )
+                    })
+                    .child(small(
+                        p,
+                        "Runs in the target checkout before starting the turn (60s default timeout; set 0 for no limit). Exit 0 proceeds; non-zero records Skipped by gate without spending model tokens.",
+                    ))
+            });
         body = body.child(workspace).child(self.agent(draft, false, p, cx));
         if draft.backup.is_some() {
             body = body.child(self.agent(draft, true, p, cx));
@@ -942,7 +990,7 @@ impl Draft {
 
 #[cfg(test)]
 mod tests {
-    use super::default_access;
+    use super::{default_access, parse_gate_timeout_seconds};
     use ox_desk_core::runtime::{Access, Runtime};
 
     #[test]
@@ -959,5 +1007,15 @@ mod tests {
             default_access(&Runtime::Claude.route(None)),
             Access::Default
         );
+    }
+
+    #[test]
+    fn parse_gate_timeout_seconds_accepts_blank_zero_and_positive_integers() {
+        assert_eq!(parse_gate_timeout_seconds(None), Ok(None));
+        assert_eq!(parse_gate_timeout_seconds(Some("   ")), Ok(None));
+        assert_eq!(parse_gate_timeout_seconds(Some("0")), Ok(Some(0)));
+        assert_eq!(parse_gate_timeout_seconds(Some(" 180 ")), Ok(Some(180)));
+        assert!(parse_gate_timeout_seconds(Some("-1")).is_err());
+        assert!(parse_gate_timeout_seconds(Some("60s")).is_err());
     }
 }

@@ -830,7 +830,14 @@ impl Mobile {
                         |card| card.child(note("Checkout · Isolated worktree per run", palette)),
                     )
                     .when_some(definition.gate_command.as_ref(), |card, gate| {
-                        card.child(note(format!("Gate · {gate}"), palette))
+                        let card = card.child(note(format!("Gate · {gate}"), palette));
+                        match definition.gate_timeout_seconds {
+                            Some(0) => card.child(note("Gate timeout · No limit", palette)),
+                            Some(secs) => {
+                                card.child(note(format!("Gate timeout · {secs}s"), palette))
+                            }
+                            None => card,
+                        }
                     }),
             )
             .child(arcade::section_rule(palette, "INSTRUCTIONS", cx))

@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 pub const CAPABILITY: &str = "routines";
 pub const ROUTINE_GATES_CAPABILITY: &str = "routine_gates";
+pub const DEFAULT_GATE_TIMEOUT_SECONDS: u64 = 60;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -52,6 +53,8 @@ pub struct RoutineDefinition {
     pub checkout: RoutineCheckout,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_timeout_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_authorized_by: Option<String>,
     pub schedule: Option<RoutineSchedule>,
@@ -271,6 +274,7 @@ impl RoutineRequest {
                         .gate_command
                         .as_deref()
                         .is_some_and(|cmd| !cmd.trim().is_empty())
+                    || definition.gate_timeout_seconds.is_some()
             }
             _ => false,
         }
@@ -336,6 +340,7 @@ impl RoutineResponse {
         for definition in &mut self.definitions {
             definition.checkout = RoutineCheckout::Folder;
             definition.gate_command = None;
+            definition.gate_timeout_seconds = None;
             definition.gate_authorized_by = None;
         }
         for run in &mut self.runs {
@@ -655,16 +660,28 @@ mod tests {
         let parsed: RoutineDefinition = serde_json::from_value(legacy).unwrap();
         assert_eq!(parsed.checkout, RoutineCheckout::Folder);
         assert_eq!(parsed.gate_command, None);
+        assert_eq!(parsed.gate_timeout_seconds, None);
         let reencoded = serde_json::to_value(&parsed).unwrap();
         assert!(reencoded.get("checkout").is_none());
         assert!(reencoded.get("gate_command").is_none());
+        assert!(reencoded.get("gate_timeout_seconds").is_none());
 
         let mut with_gate = parsed;
         with_gate.checkout = RoutineCheckout::Worktree;
         with_gate.gate_command = Some("test -f NEEDS_TRIAGE".into());
+        with_gate.gate_timeout_seconds = Some(0);
         let encoded = serde_json::to_value(&with_gate).unwrap();
         assert_eq!(encoded["checkout"], "worktree");
         assert_eq!(encoded["gate_command"], "test -f NEEDS_TRIAGE");
+        assert_eq!(encoded["gate_timeout_seconds"], 0);
+
+        let mut resp = RoutineResponse {
+            definitions: vec![with_gate],
+            ..Default::default()
+        };
+        resp.project_for_legacy_gates();
+        assert_eq!(resp.definitions[0].gate_command, None);
+        assert_eq!(resp.definitions[0].gate_timeout_seconds, None);
         assert!(RoutineStatus::SkippedByGate.terminal());
     }
 }

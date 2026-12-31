@@ -15,7 +15,7 @@ const TOOLS: [Tool; 7] = [
     Tool {
         name: "list_ox_routines",
         op: "list",
-        description: "Find the OX routines available to this project. Pass host to find routines on a linked owner.",
+        description: "Find the OX routines available to this project, including any gate_command and gate_timeout_seconds. Pass host to find routines on a linked owner.",
         required: &[],
         properties: || json!({"project":{"type":"string","description":"Optional registered project ID."}}),
         read_only: true,
@@ -23,7 +23,7 @@ const TOOLS: [Tool; 7] = [
     Tool {
         name: "get_ox_routine",
         op: "get",
-        description: "Read an OX routine's definition, current revision, schedule, and run history with thread links.",
+        description: "Read an OX routine's definition (including gate_command and gate_timeout_seconds), current revision, schedule, and run history with thread links.",
         required: &["routine"],
         properties: || json!({"routine":{"type":"string","description":"Routine ID."}}),
         read_only: true,
@@ -120,7 +120,8 @@ fn definition_schema() -> Value {
             "project":{"type":["string","null"],"description":"Registered project ID. The host can derive it from the calling project."},
             "folder":{"type":["string","null"],"description":"Absolute working folder on the owner. Defaults to the caller's current work directory."},
             "checkout":{"enum":["folder","worktree"],"description":"Where each run executes: folder (default) uses the configured working folder, or worktree provisions a fresh isolated ox-worktree per run."},
-            "gate_command":{"type":["string","null"],"description":"Optional shell command executed with a 60s timeout in the target checkout before starting the LLM turn. Exit 0 proceeds; non-zero records a cheap skipped_by_gate run without spending model tokens. Requires verified write access."},
+            "gate_command":{"type":["string","null"],"description":"Optional shell command executed on the host in the target checkout before starting the LLM turn (60s timeout by default; configure or disable with gate_timeout_seconds). Exit 0 proceeds; non-zero records a cheap skipped_by_gate run without spending model tokens. Requires a verified YOLO session."},
+            "gate_timeout_seconds":{"type":["integer","null"],"minimum":0,"description":"Optional timeout in seconds for gate_command. Omit or set null for the 60s default; set 0 to disable the timeout so gate_command runs until exit or cancellation."},
             "schedule":{"anyOf":[schedule_schema(),{"type":"null"}]},
             "event":{"type":["object","null"],"required":["source","name"],"properties":{
                 "source":{"type":"string"},

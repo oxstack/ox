@@ -4777,6 +4777,14 @@
             "null"
           ]
         },
+        "gate_timeout_seconds": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "id": {
           "default": "",
           "type": "string"

@@ -1170,6 +1170,11 @@ impl Host {
                 .map_or_else(Vec::new, |defined| defined.projects.clone()),
             routes,
             current_route,
+            routine_gates: self
+                .discovery
+                .defined
+                .as_ref()
+                .is_some_and(|defined| defined.routine_gates),
         };
         let catalog = target.clone();
         self.message = super::routines::open(
