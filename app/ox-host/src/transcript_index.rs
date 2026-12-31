@@ -26,7 +26,7 @@ use std::{
 
 const INDEX_FILE: &str = "transcript-index-v2.json";
 const LEGACY_INDEX_FILE: &str = "transcript-index-v1.json";
-const INDEX_VERSION: u32 = 6;
+const INDEX_VERSION: u32 = 7;
 
 const MAX_DISCOVERED_CANDIDATES: usize = 16_384;
 const MAX_INDEXED_DOCS: usize = 2048;
@@ -1608,55 +1608,73 @@ fn open_nonblocking_regular(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+fn push_decoded_jsonl_line(lines: &mut Vec<String>, raw_line: &[u8]) {
+    let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+    match std::str::from_utf8(raw_line) {
+        Ok(s) => {
+            let trimmed = s.trim_end();
+            if !trimmed.trim().is_empty() {
+                lines.push(trimmed.to_owned());
+            }
+        }
+        Err(_) => {
+            let lossy = String::from_utf8_lossy(raw_line);
+            let trimmed = lossy.trim_end();
+            if !trimmed.trim().is_empty() {
+                lines.push(trimmed.to_owned());
+            }
+        }
+    }
+}
+
 /// Read bounded head + tail lines of a large `.jsonl` without loading multi-MB files into memory.
 fn read_bounded_jsonl_lines(path: &Path, total_size: u64) -> io::Result<Vec<String>> {
     let mut file = open_nonblocking_regular(path)?;
     let total_size = total_size.min(file.metadata()?.len());
     let mut lines = Vec::new();
-    if total_size <= MAX_HEAD_READ_BYTES + MAX_TAIL_READ_BYTES {
-        let mut buf = String::new();
-        (&mut file)
-            .take(MAX_HEAD_READ_BYTES + MAX_TAIL_READ_BYTES)
-            .read_to_string(&mut buf)?;
-        for line in buf.lines() {
-            if !line.trim().is_empty() {
-                lines.push(line.to_owned());
+    let max_combined = MAX_HEAD_READ_BYTES + MAX_TAIL_READ_BYTES;
+    if total_size <= max_combined {
+        let mut raw = Vec::with_capacity(total_size as usize);
+        (&mut file).take(max_combined).read_to_end(&mut raw)?;
+        let slice = if (raw.len() as u64) == max_combined
+            && file.metadata().is_ok_and(|m| m.len() > max_combined)
+        {
+            match raw.iter().rposition(|&b| b == b'\n') {
+                Some(last_nl) => &raw[..last_nl],
+                None => &[][..],
             }
+        } else {
+            &raw[..]
+        };
+        for raw_line in slice.split(|&b| b == b'\n') {
+            push_decoded_jsonl_line(&mut lines, raw_line);
         }
         return Ok(lines);
     }
 
-    // Read head chunk
+    // Read head chunk as raw bytes and discard the trailing incomplete line after the final `\n`
+    // so a multibyte UTF-8 character split at `MAX_HEAD_READ_BYTES` never fails with `InvalidData`.
     {
-        let mut head_reader = BufReader::new((&mut file).take(MAX_HEAD_READ_BYTES));
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = head_reader.read_line(&mut line)?;
-            if n == 0 {
-                break;
-            }
-            if line.ends_with('\n') && !line.trim().is_empty() {
-                lines.push(line.trim_end().to_owned());
+        let mut head_raw = Vec::with_capacity(MAX_HEAD_READ_BYTES as usize);
+        (&mut file)
+            .take(MAX_HEAD_READ_BYTES)
+            .read_to_end(&mut head_raw)?;
+        if let Some(last_nl) = head_raw.iter().rposition(|&b| b == b'\n') {
+            for raw_line in head_raw[..last_nl].split(|&b| b == b'\n') {
+                push_decoded_jsonl_line(&mut lines, raw_line);
             }
         }
     }
 
-    // Seek to tail chunk and skip partial first line
+    // Seek to tail chunk as raw bytes and discard everything up to and including the first `\n`
+    // so a multibyte UTF-8 character split at `tail_start` also never fails with `InvalidData`.
     let tail_start = total_size.saturating_sub(MAX_TAIL_READ_BYTES);
     file.seek(SeekFrom::Start(tail_start))?;
-    let mut tail_reader = BufReader::new(file.take(MAX_TAIL_READ_BYTES));
-    let mut discard = Vec::new();
-    let _ = tail_reader.read_until(b'\n', &mut discard)?;
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = tail_reader.read_line(&mut line)?;
-        if n == 0 {
-            break;
-        }
-        if !line.trim().is_empty() {
-            lines.push(line.trim_end().to_owned());
+    let mut tail_raw = Vec::with_capacity(MAX_TAIL_READ_BYTES as usize);
+    file.take(MAX_TAIL_READ_BYTES).read_to_end(&mut tail_raw)?;
+    if let Some(first_nl) = tail_raw.iter().position(|&b| b == b'\n') {
+        for raw_line in tail_raw[first_nl + 1..].split(|&b| b == b'\n') {
+            push_decoded_jsonl_line(&mut lines, raw_line);
         }
     }
     Ok(lines)
@@ -5279,5 +5297,142 @@ mod tests {
             .is_empty(),
             "stale v5 truncated cache entry must be discarded after version bump"
         );
+    }
+
+    #[test]
+    fn multibyte_utf8_split_across_head_and_tail_boundaries_preserves_session_and_matches_both() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let cache_dir = root.join("cache");
+        let state_dir = root.join("state");
+        let desktop_dir = root.join("desktop");
+        let home = root.join("home");
+        let proj = root.join("proj");
+        let session_uuid = "99999999-8888-7777-6666-555555555555";
+        let claude_proj = home.join(".claude/projects/proj-utf8-boundaries");
+        for dir in [&cache_dir, &state_dir, &desktop_dir, &claude_proj, &proj] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let mut buf = String::with_capacity(115 * 1024);
+        buf.push_str(&format!(
+            "{}\n",
+            json!({
+                "type": "user",
+                "sessionId": session_uuid,
+                "cwd": proj,
+                "message": {
+                    "role": "user",
+                    "content": "Investigate unique_head_multibyte_boundary_token_alpha carefully"
+                }
+            })
+        ));
+
+        // Place 2-byte UTF-8 `'é'` (`0xC3 0xA9`) strictly across `MAX_HEAD_READ_BYTES` (32,768):
+        // byte 32,767 == 0xC3 and byte 32,768 == 0xA9.
+        let line_prefix = "{\"type\":\"progress\",\"data\":\"";
+        let line_suffix = "\"}\n";
+        let head_limit = MAX_HEAD_READ_BYTES as usize;
+        assert!(buf.len() + line_prefix.len() < head_limit - 1);
+        let pad_before_head_split = head_limit - 1 - (buf.len() + line_prefix.len());
+        buf.push_str(line_prefix);
+        buf.push_str(&"a".repeat(pad_before_head_split));
+        buf.push('é');
+        buf.push_str(&"b".repeat(64));
+        buf.push_str(line_suffix);
+
+        // Middle filler so total size comfortably exceeds `MAX_HEAD_READ_BYTES + MAX_TAIL_READ_BYTES` (96 KiB).
+        let mid_line = format!(
+            "{}\n",
+            json!({
+                "type": "progress",
+                "data": "m".repeat(1024)
+            })
+        );
+        for _ in 0..12 {
+            buf.push_str(&mid_line);
+        }
+
+        let tail_msg_line = format!(
+            "{}\n",
+            json!({
+                "type": "assistant",
+                "sessionId": session_uuid,
+                "cwd": proj,
+                "message": {
+                    "role": "assistant",
+                    "content": "Resolved unique_tail_multibyte_boundary_token_omega cleanly"
+                }
+            })
+        );
+
+        // Place another 2-byte UTF-8 `'é'` (`0xC3 0xA9`) strictly across `tail_start`
+        // (`total_size - MAX_TAIL_READ_BYTES`): `raw[tail_start - 1] == 0xC3`, `raw[tail_start] == 0xA9`.
+        buf.push_str(line_prefix);
+        buf.push_str(&"p".repeat(32));
+        let tail_split_first_byte = buf.len();
+        buf.push('é');
+        let pad_after_tail_split =
+            (MAX_TAIL_READ_BYTES as usize) - 1 - line_suffix.len() - tail_msg_line.len();
+        buf.push_str(&"z".repeat(pad_after_tail_split));
+        buf.push_str(line_suffix);
+        buf.push_str(&tail_msg_line);
+
+        let raw = buf.as_bytes();
+        assert!(
+            (raw.len() as u64) > MAX_HEAD_READ_BYTES + MAX_TAIL_READ_BYTES,
+            "expected transcript > 96 KiB, got {}",
+            raw.len()
+        );
+        assert_eq!(raw[head_limit - 1], 0xC3);
+        assert_eq!(raw[head_limit], 0xA9);
+        let tail_start = raw.len() - (MAX_TAIL_READ_BYTES as usize);
+        assert_eq!(tail_start, tail_split_first_byte + 1);
+        assert_eq!(raw[tail_start - 1], 0xC3);
+        assert_eq!(raw[tail_start], 0xA9);
+        for line in buf.lines() {
+            serde_json::from_str::<Value>(line).expect("every JSONL line must be valid JSON");
+        }
+
+        let transcript_path = claude_proj.join(format!("{session_uuid}.jsonl"));
+        fs::write(&transcript_path, raw).unwrap();
+
+        let sources = TranscriptSources {
+            cache_dir,
+            state_dir,
+            desktop_dir,
+            home: Some(home),
+            codex_home: None,
+        };
+        let expected_tid = format!("claude:subscription:{session_uuid}");
+
+        for needle in [
+            "unique_head_multibyte_boundary_token_alpha",
+            "unique_tail_multibyte_boundary_token_omega",
+        ] {
+            let hits = search(
+                &sources,
+                &[],
+                &TranscriptSearchQuery {
+                    query: needle.into(),
+                    project: Some(proj.clone()),
+                    limit: Some(10),
+                    ..Default::default()
+                },
+                Some(std::slice::from_ref(&proj)),
+                std::slice::from_ref(&proj),
+            );
+            assert_eq!(
+                hits.len(),
+                1,
+                "expected {needle} to be indexed when multibyte UTF-8 straddles head/tail boundaries"
+            );
+            assert_eq!(hits[0].thread_id, expected_tid);
+        }
+
+        let rebuilt: CachedIndexOnDisk =
+            serde_json::from_slice(&fs::read(sources.cache_dir.join(INDEX_FILE)).unwrap()).unwrap();
+        assert_eq!(rebuilt.version, 7);
+        assert_eq!(rebuilt.version, INDEX_VERSION);
     }
 }

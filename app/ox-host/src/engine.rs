@@ -24659,6 +24659,19 @@ for line in sys.stdin:
             ),
         )
         .unwrap();
+        for args in [
+            &["add", "codeox.toml"][..],
+            &["commit", "-q", "-m", "add hooks"][..],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&project)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
         let wt_cfg = crate::repo_config::parse_worktree_config(&project)
             .unwrap()
             .unwrap();
@@ -25456,6 +25469,319 @@ for line in sys.stdin:
             other => panic!("expected Server::Error on post-checkout ConfigError, got {other:?}"),
         }
         assert!(project.join(".worktrees/badcfg").is_dir());
+
+        mailbox.send(Message::Stop).unwrap();
+        host.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn transitive_sourced_helper_script_swaps_require_fresh_v2_tree_approval_on_remove_and_new_worktree()
+     {
+        const WAIT: Duration = Duration::from_secs(30);
+        let root = tempfile::tempdir().unwrap();
+        let root_canon = root.path().canonicalize().unwrap();
+        let state_dir = root_canon.join("state");
+        let project = root_canon.join("repo");
+        let desktop_dir = root_canon.join("desktop");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(project.join("scripts/lib")).unwrap();
+
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(dir)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?} failed"
+            );
+        };
+        git(&project, &["init", "-q"]);
+        git(&project, &["config", "user.email", "test@ox.local"]);
+        git(&project, &["config", "user.name", "OX Test"]);
+
+        let hook_log = root_canon.join("transitive-hooks.log");
+        std::fs::write(
+            project.join("codeox.toml"),
+            "[worktrees]\nsetup = [\"./scripts/setup.sh\"]\ncleanup = [\"./scripts/cleanup.sh\"]\n",
+        )
+        .unwrap();
+        crate::executable::write(
+            &project.join("scripts/setup.sh"),
+            "#!/bin/sh\n. ./scripts/lib/setup_helper.sh\n",
+        );
+        crate::executable::write(
+            &project.join("scripts/cleanup.sh"),
+            "#!/bin/sh\n. ./scripts/lib/helper.sh\n",
+        );
+        crate::executable::write(
+            &project.join("scripts/lib/setup_helper.sh"),
+            &format!(
+                "#!/bin/sh\nprintf 'setup-helper-v1\\n' >> '{}'\n",
+                hook_log.display()
+            ),
+        );
+        crate::executable::write(
+            &project.join("scripts/lib/helper.sh"),
+            &format!(
+                "#!/bin/sh\nprintf 'cleanup-helper-v1\\n' >> '{}'\n",
+                hook_log.display()
+            ),
+        );
+        git(&project, &["add", "."]);
+        git(&project, &["commit", "-q", "-m", "v1"]);
+
+        // Clean checkout digest and `parse_worktree_config_at_head` digest MUST match bit-for-bit!
+        let live_cfg = crate::repo_config::parse_worktree_config(&project)
+            .unwrap()
+            .unwrap();
+        let head_cfg = crate::repo_config::parse_worktree_config_at_head(&project)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            live_cfg.setup_hooks[0].sha256,
+            head_cfg.setup_hooks[0].sha256
+        );
+        assert_eq!(
+            live_cfg.cleanup_hooks[0].sha256,
+            head_cfg.cleanup_hooks[0].sha256
+        );
+        let v1_setup_sha = live_cfg.setup_hooks[0].sha256.clone();
+        let v1_cleanup_sha = live_cfg.cleanup_hooks[0].sha256.clone();
+        crate::repo_config::approve_declared_repo_digests(
+            &project,
+            &state_dir,
+            &[v1_setup_sha.clone(), v1_cleanup_sha.clone()],
+            1_000,
+        )
+        .unwrap();
+
+        crate::projects::edit(
+            &state_dir,
+            wire::ProjectEdit::Create {
+                name: "Repo".into(),
+                repository: None,
+                folders: vec![project.clone()],
+            },
+        )
+        .unwrap();
+
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+            desktop: desktop_dir,
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(32);
+        let mailbox = tx.clone();
+        let mut engine = Engine::open(config, &state_dir, tx).unwrap();
+        let (peer, frames) = crate::transport::test_peer();
+        engine.clients.insert(
+            1,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: None,
+                prepared: None,
+                subscription: None,
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        let host = std::thread::spawn(move || engine.serve(rx));
+        let ask = |client: Client| {
+            mailbox.send(Message::Request(1, Box::new(client))).unwrap();
+            serde_json::from_slice::<Server>(&frames.recv_timeout(WAIT).expect("reply")).unwrap()
+        };
+        assert!(matches!(
+            ask(Client::Hello {
+                version: wire::VERSION
+            }),
+            Server::Hello { .. }
+        ));
+        mailbox
+            .send(Message::Request(
+                1,
+                Box::new(Client::Capabilities {
+                    capabilities: std::collections::BTreeSet::from([
+                        wire::PROJECT_ACTIONS_CAPABILITY.into(),
+                    ]),
+                }),
+            ))
+            .unwrap();
+
+        // 1. Clean `NewWorktree` succeeds on the first try without double prompting, running v1 setup helper.
+        let wt1_path = match ask(Client::NewWorktree {
+            id: "create-wt-trans-1".into(),
+            project: project.clone(),
+            name: Some("wt-trans-1".into()),
+            approved_hooks: Vec::new(),
+            skip_hooks: false,
+            operation_id: Some("op-trans-wt1-create".into()),
+        }) {
+            Server::Worktree { path, .. } => path,
+            other => panic!(
+                "expected clean NewWorktree to succeed with pre-approved HEAD digest, got {other:?}"
+            ),
+        };
+        assert_eq!(
+            std::fs::read_to_string(&hook_log).unwrap(),
+            "setup-helper-v1\n"
+        );
+
+        // 2. Transitive cleanup script swap:
+        //    Leave BOTH `wt1_path/codeox.toml` AND `wt1_path/scripts/cleanup.sh` untouched,
+        //    replacing ONLY `wt1_path/scripts/lib/helper.sh`!
+        let cleanup_helper_sentinel = root_canon.join("unapproved-cleanup-helper-ran");
+        crate::executable::write(
+            &wt1_path.join("scripts/lib/helper.sh"),
+            &format!(
+                "#!/bin/sh\ntouch '{}'\nprintf 'cleanup-helper-v2\\n' >> '{}'\n",
+                cleanup_helper_sentinel.display(),
+                hook_log.display()
+            ),
+        );
+        git(&wt1_path, &["add", "scripts/lib/helper.sh"]);
+        git(
+            &wt1_path,
+            &["commit", "-q", "-m", "swap transitive cleanup helper"],
+        );
+
+        let new_cleanup_sha = match ask(Client::RemoveWorktree {
+            id: "rm-trans-unapproved".into(),
+            project: project.clone(),
+            path: wt1_path.clone(),
+            force: false,
+            approved_hooks: Vec::new(),
+            skip_hooks: false,
+            operation_id: Some("op-trans-wt1-rm".into()),
+        }) {
+            Server::WorktreeHookApprovalRequired { hooks, .. } => {
+                assert_eq!(hooks.len(), 1);
+                assert_eq!(hooks[0].cwd, wt1_path);
+                assert_ne!(hooks[0].sha256, v1_cleanup_sha);
+                hooks[0].sha256.clone()
+            }
+            other => panic!(
+                "expected WorktreeHookApprovalRequired when transitive helper.sh changed, got {other:?}"
+            ),
+        };
+        assert!(
+            !cleanup_helper_sentinel.exists(),
+            "RemoveWorktree MUST NOT execute cleanup.sh or helper.sh before new tree digest is approved!"
+        );
+        assert!(wt1_path.is_dir());
+
+        // Passing old `v1_cleanup_sha` MUST still be rejected!
+        assert!(matches!(
+            ask(Client::RemoveWorktree {
+                id: "rm-trans-stale-sha".into(),
+                project: project.clone(),
+                path: wt1_path.clone(),
+                force: false,
+                approved_hooks: vec![v1_cleanup_sha],
+                skip_hooks: false,
+                operation_id: Some("op-trans-wt1-rm".into()),
+            }),
+            Server::WorktreeHookApprovalRequired { .. }
+        ));
+        assert!(!cleanup_helper_sentinel.exists());
+
+        // Approving `new_cleanup_sha` via `ApproveRepoHook` authorizes removal and runs helper v2!
+        match ask(Client::ApproveRepoHook {
+            id: "approve-trans-cleanup".into(),
+            project: project.clone(),
+            sha256: vec![new_cleanup_sha],
+        }) {
+            Server::RepoHooksApproved { approved, .. } => assert_eq!(approved.len(), 1),
+            other => {
+                panic!("expected RepoHooksApproved for transitive cleanup digest, got {other:?}")
+            }
+        }
+        match ask(Client::RemoveWorktree {
+            id: "rm-trans-approved".into(),
+            project: project.clone(),
+            path: wt1_path.clone(),
+            force: false,
+            approved_hooks: Vec::new(),
+            skip_hooks: false,
+            operation_id: Some("op-trans-wt1-rm".into()),
+        }) {
+            Server::WorktreeRemoved { path, .. } => assert_eq!(path, wt1_path),
+            other => {
+                panic!("expected WorktreeRemoved after transitive cleanup approval, got {other:?}")
+            }
+        }
+        assert!(cleanup_helper_sentinel.exists());
+        assert!(!wt1_path.exists());
+
+        // 3. Transitive setup script swap on a branch:
+        //    Leave BOTH `codeox.toml` AND `scripts/setup.sh` untouched, changing ONLY `scripts/lib/setup_helper.sh`!
+        let setup_helper_sentinel = root_canon.join("unapproved-setup-helper-ran");
+        git(
+            &project,
+            &["checkout", "-q", "-b", "branch-transitive-setup"],
+        );
+        crate::executable::write(
+            &project.join("scripts/lib/setup_helper.sh"),
+            &format!(
+                "#!/bin/sh\ntouch '{}'\nprintf 'setup-helper-v2\\n' >> '{}'\n",
+                setup_helper_sentinel.display(),
+                hook_log.display()
+            ),
+        );
+        git(&project, &["add", "scripts/lib/setup_helper.sh"]);
+        git(
+            &project,
+            &["commit", "-q", "-m", "swap transitive setup helper"],
+        );
+
+        let new_setup_sha = match ask(Client::NewWorktree {
+            id: "new-trans-unapproved".into(),
+            project: project.clone(),
+            name: Some("wt-trans-2".into()),
+            approved_hooks: Vec::new(),
+            skip_hooks: false,
+            operation_id: Some("op-trans-wt2-create".into()),
+        }) {
+            Server::WorktreeHookApprovalRequired { hooks, .. } => {
+                assert_eq!(hooks.len(), 1);
+                assert_ne!(hooks[0].sha256, v1_setup_sha);
+                hooks[0].sha256.clone()
+            }
+            other => panic!(
+                "expected WorktreeHookApprovalRequired when transitive setup_helper.sh changed, got {other:?}"
+            ),
+        };
+        assert!(
+            !setup_helper_sentinel.exists(),
+            "NewWorktree MUST NOT execute setup.sh or setup_helper.sh before new tree digest is approved!"
+        );
+        assert!(!project.join(".worktrees/wt-trans-2").exists());
+
+        // Approving `new_setup_sha` once succeeds on the FIRST retry (no double prompt because
+        // `HEAD^{tree}` digest and freshly checked-out worktree snapshot tree digest match bit-for-bit!).
+        let wt2_path = match ask(Client::NewWorktree {
+            id: "new-trans-approved-first-retry".into(),
+            project: project.clone(),
+            name: Some("wt-trans-2".into()),
+            approved_hooks: vec![new_setup_sha],
+            skip_hooks: false,
+            operation_id: Some("op-trans-wt2-create".into()),
+        }) {
+            Server::Worktree { path, .. } => path,
+            other => panic!(
+                "expected NewWorktree to succeed on first retry after approving HEAD tree digest, got {other:?}"
+            ),
+        };
+        assert!(wt2_path.is_dir());
+        assert!(setup_helper_sentinel.exists());
 
         mailbox.send(Message::Stop).unwrap();
         host.join().unwrap().unwrap();

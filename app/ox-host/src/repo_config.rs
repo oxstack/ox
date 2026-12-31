@@ -17,12 +17,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::{CString, OsStr, OsString},
-    fs, io,
+    fs,
+    io::{self, Read as _},
     os::{
         fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
-        unix::{ffi::OsStrExt as _, fs::MetadataExt as _},
+        unix::{
+            ffi::OsStrExt as _,
+            fs::{MetadataExt as _, OpenOptionsExt as _},
+        },
     },
     path::{Component, Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
@@ -39,6 +43,10 @@ const HOOK_STREAM_CAP: usize = 32 * 1024;
 const MAX_HASHED_SCRIPT_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SCRIPT_EXCERPT_CHARS: usize = 1200;
 const MAX_WORKTREE_OP_RECEIPTS: usize = 256;
+const MAX_NONGIT_SNAPSHOT_FILES: usize = 4_096;
+const MAX_NONGIT_SNAPSHOT_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_NONGIT_SNAPSHOT_DEPTH: usize = 32;
+const MAX_GITLINK_SNAPSHOT_DEPTH: usize = 4;
 
 /// Whether the host operator enabled `[host] trust_repo_worktree_hooks = true`
 /// in `$CODEX_HOME/codeox.toml` or `OX_TRUST_REPO_WORKTREE_HOOKS=1`.
@@ -300,6 +308,11 @@ pub(crate) fn approve_declared_repo_digests(
             }
             if let Ok(Some(wt_cfg)) = parse_worktree_config_for_target(checkout, &wt.path) {
                 push_wt(&mut declared, wt_cfg);
+            }
+            if wt.main
+                && let Ok(Some(wt_head)) = parse_worktree_config_at_head(&wt.path)
+            {
+                push_wt(&mut declared, wt_head);
             }
             if let Ok(Some(act_cfg)) = parse_actions_config(&wt.path) {
                 push_act(&mut declared, act_cfg);
@@ -1159,7 +1172,7 @@ fn parse_hook_list_with(
     kind: &'static str,
     title_prefix: &str,
     timeout_seconds: Option<u64>,
-    mut digest_fn: impl FnMut(&'static str, &ProjectCommand) -> (String, Option<String>),
+    mut digest_fn: impl FnMut(&'static str, &ProjectCommand) -> Result<(String, Option<String>), String>,
 ) -> Result<Vec<ResolvedHook>, String> {
     let Some(item) = item else {
         return Ok(Vec::new());
@@ -1170,7 +1183,7 @@ fn parse_hook_list_with(
     let mut hooks = Vec::with_capacity(arr.len());
     for (index, elem) in arr.iter().enumerate() {
         let command = parse_command_value(elem, &format!("worktrees.{title_prefix}[{index}]"))?;
-        let (sha256, script_excerpt) = digest_fn(kind, &command);
+        let (sha256, script_excerpt) = digest_fn(kind, &command)?;
         hooks.push(ResolvedHook {
             index,
             kind,
@@ -1182,19 +1195,6 @@ fn parse_hook_list_with(
         });
     }
     Ok(hooks)
-}
-
-fn parse_hook_list(
-    item: Option<&toml_edit::Item>,
-    kind: &'static str,
-    title_prefix: &str,
-    timeout_seconds: Option<u64>,
-    checkout_root: &Path,
-    exec_cwd: &Path,
-) -> Result<Vec<ResolvedHook>, String> {
-    parse_hook_list_with(item, kind, title_prefix, timeout_seconds, |k, cmd| {
-        compute_hook_digest(k, checkout_root, exec_cwd, cmd)
-    })
 }
 
 fn encode_command_and_extract_tokens(hasher: &mut Sha256, command: &ProjectCommand) -> Vec<String> {
@@ -1246,22 +1246,671 @@ fn normalize_candidate_token(token: &str) -> Option<&str> {
     )
 }
 
-/// Hash both the command definition AND the exact bytes of any workspace script files
-/// referenced by the command inside the ACTUAL target checkout (`checkout_root` / `exec_cwd`),
-/// never reading scripts from a different checkout or sibling worktree.
+fn parse_hex_oid(raw: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(raw).ok()?.trim();
+    if (text.len() == 40 || text.len() == 64) && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(text.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn format_git_alternates_entry(raw_obj_dir: &[u8]) -> Vec<u8> {
+    let needs_quote = raw_obj_dir.is_empty()
+        || raw_obj_dir[0] == b'#'
+        || raw_obj_dir[0] == b'"'
+        || raw_obj_dir
+            .iter()
+            .any(|&b| matches!(b, b'\n' | b'\r' | b'\\'));
+    if !needs_quote {
+        let mut out = Vec::with_capacity(raw_obj_dir.len() + 1);
+        out.extend_from_slice(raw_obj_dir);
+        out.push(b'\n');
+        return out;
+    }
+    let mut out = Vec::with_capacity(raw_obj_dir.len() + 8);
+    out.push(b'"');
+    for &b in raw_obj_dir {
+        match b {
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            0x20..=0x7e => out.push(b),
+            _ => out.extend_from_slice(format!("\\{b:03o}").as_bytes()),
+        }
+    }
+    out.push(b'"');
+    out.push(b'\n');
+    out
+}
+
+fn is_real_dot_git_marker(dot_git: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dot_git) else {
+        return false;
+    };
+    let ft = meta.file_type();
+    if ft.is_file() || ft.is_symlink() {
+        return true;
+    }
+    ft.is_dir()
+        && (dot_git.join("HEAD").exists()
+            || dot_git.join("config").exists()
+            || dot_git.join("objects").exists()
+            || dot_git.join("commondir").exists())
+}
+
+fn has_git_repo_marker(dir: &Path) -> bool {
+    dir.ancestors()
+        .any(|ancestor| is_real_dot_git_marker(&ancestor.join(".git")))
+}
+
+enum GitProbe {
+    Worktree {
+        toplevel: PathBuf,
+        objects_dir: Vec<u8>,
+    },
+    NotGit,
+}
+
+fn probe_git_worktree_and_objects(checkout_root: &Path) -> Result<GitProbe, String> {
+    let out = match ox_worktree::sanitized_git(checkout_root)
+        .args([
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-path",
+            "objects",
+        ])
+        .stderr(std::process::Stdio::piped())
+        .output()
+    {
+        Ok(out) => out,
+        Err(e) => {
+            if has_git_repo_marker(checkout_root) {
+                return Err(format!(
+                    "Could not start git to verify checkout tree in {}: {e}",
+                    checkout_root.display()
+                ));
+            }
+            return Ok(GitProbe::NotGit);
+        }
+    };
+    if !out.status.success() {
+        if has_git_repo_marker(checkout_root) {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let detail = stderr
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("git rev-parse failed");
+            return Err(format!(
+                "Could not verify Git repository state in {}: {detail}",
+                checkout_root.display()
+            ));
+        }
+        return Ok(GitProbe::NotGit);
+    }
+    fn trim_cr(line: &[u8]) -> &[u8] {
+        line.strip_suffix(b"\r").unwrap_or(line)
+    }
+    let mut lines = out.stdout.split(|&b| b == b'\n');
+    let inside = lines.next().map(trim_cr).unwrap_or_default();
+    if inside != b"true" {
+        if has_git_repo_marker(checkout_root) {
+            return Err(format!(
+                "{} is not an active Git working tree.",
+                checkout_root.display()
+            ));
+        }
+        return Ok(GitProbe::NotGit);
+    }
+    let toplevel_raw = lines
+        .next()
+        .map(trim_cr)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "Git did not report top-level path for {}.",
+                checkout_root.display()
+            )
+        })?;
+    let objects_raw = lines
+        .next()
+        .map(trim_cr)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "Git did not report objects path for {}.",
+                checkout_root.display()
+            )
+        })?;
+    Ok(GitProbe::Worktree {
+        toplevel: PathBuf::from(OsStr::from_bytes(toplevel_raw)),
+        objects_dir: objects_raw.to_vec(),
+    })
+}
+
+fn is_unborn_git_head(toplevel: &Path) -> bool {
+    let Ok(sym) = ox_worktree::sanitized_git(toplevel)
+        .args(["symbolic-ref", "--quiet", "HEAD"])
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !sym.status.success() {
+        return false;
+    }
+    let Ok(ref_str) = std::str::from_utf8(&sym.stdout) else {
+        return false;
+    };
+    let ref_name = ref_str.trim();
+    if !ref_name.starts_with("refs/heads/") {
+        return false;
+    }
+    let Ok(for_each) = ox_worktree::sanitized_git(toplevel)
+        .args(["for-each-ref", "--format=%(refname)", ref_name])
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    for_each.status.success() && for_each.stdout.trim_ascii().is_empty()
+}
+
+fn git_head_commit_oid(checkout_root: &Path) -> Result<String, String> {
+    let out = ox_worktree::sanitized_git(checkout_root)
+        .args(["rev-parse", "--verify", "HEAD^{commit}"])
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .map_err(|e| {
+            format!(
+                "Could not invoke git to inspect HEAD commit in {}: {e}",
+                checkout_root.display()
+            )
+        })?;
+    if !out.status.success() {
+        return Err(format!(
+            "Could not verify HEAD commit in {}.",
+            checkout_root.display()
+        ));
+    }
+    parse_hex_oid(&out.stdout)
+        .ok_or_else(|| format!("Invalid HEAD commit OID in {}.", checkout_root.display()))
+}
+
+fn git_head_tree_oid(checkout_root: &Path) -> Result<String, String> {
+    let out = ox_worktree::sanitized_git(checkout_root)
+        .args(["rev-parse", "--verify", "HEAD^{tree}"])
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .map_err(|e| {
+            format!(
+                "Could not invoke git to inspect HEAD tree in {}: {e}",
+                checkout_root.display()
+            )
+        })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = stderr
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("rev-parse HEAD^{tree} failed");
+        return Err(format!(
+            "Could not verify committed HEAD tree in {}: {detail}",
+            checkout_root.display()
+        ));
+    }
+    parse_hex_oid(&out.stdout).ok_or_else(|| {
+        format!(
+            "Git returned an invalid HEAD tree OID for {}.",
+            checkout_root.display()
+        )
+    })
+}
+
+fn walk_nongit_dir(
+    base: &Path,
+    dir: &Path,
+    depth: usize,
+    files_seen: &mut usize,
+    bytes_seen: &mut u64,
+    hasher: &mut Sha256,
+) -> Result<(), String> {
+    if depth > MAX_NONGIT_SNAPSHOT_DEPTH {
+        return Err(format!(
+            "Workspace directory {} exceeds maximum snapshot depth ({MAX_NONGIT_SNAPSHOT_DEPTH}).",
+            base.display()
+        ));
+    }
+    let rd = fs::read_dir(dir).map_err(|e| {
+        format!(
+            "Could not read directory {} while snapshotting workspace: {e}",
+            dir.display()
+        )
+    })?;
+    let mut entries: Vec<(OsString, PathBuf)> = Vec::new();
+    for item in rd {
+        let entry = item.map_err(|e| {
+            format!(
+                "Could not inspect directory entry in {} while snapshotting workspace: {e}",
+                dir.display()
+            )
+        })?;
+        entries.push((entry.file_name(), entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.as_encoded_bytes().cmp(b.0.as_encoded_bytes()));
+
+    for (_, entry_path) in entries {
+        *files_seen += 1;
+        if *files_seen > MAX_NONGIT_SNAPSHOT_FILES {
+            return Err(format!(
+                "Non-Git workspace {} exceeds maximum verifiable file count ({MAX_NONGIT_SNAPSHOT_FILES}) for hook/action approval.",
+                base.display()
+            ));
+        }
+        let rel = entry_path
+            .strip_prefix(base)
+            .map_err(|_| {
+                format!(
+                    "Snapshot path {} escaped workspace {}.",
+                    entry_path.display(),
+                    base.display()
+                )
+            })?
+            .as_os_str()
+            .as_encoded_bytes();
+        let meta = fs::symlink_metadata(&entry_path).map_err(|e| {
+            format!(
+                "Could not inspect {} while snapshotting workspace: {e}",
+                entry_path.display()
+            )
+        })?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            let target = fs::read_link(&entry_path).map_err(|e| {
+                format!(
+                    "Could not read symlink {} while snapshotting workspace: {e}",
+                    entry_path.display()
+                )
+            })?;
+            let target_bytes = target.as_os_str().as_encoded_bytes();
+            hasher.update(b"L\0");
+            hasher.update((rel.len() as u64).to_le_bytes());
+            hasher.update(rel);
+            hasher.update((target_bytes.len() as u64).to_le_bytes());
+            hasher.update(target_bytes);
+            hasher.update([0]);
+        } else if ft.is_dir() {
+            hasher.update(b"D\0");
+            hasher.update((rel.len() as u64).to_le_bytes());
+            hasher.update(rel);
+            hasher.update([0]);
+            walk_nongit_dir(base, &entry_path, depth + 1, files_seen, bytes_seen, hasher)?;
+            hasher.update(b"E\0");
+        } else if ft.is_file() {
+            let next_total = bytes_seen.checked_add(meta.len()).ok_or_else(|| {
+                format!(
+                    "Non-Git workspace {} exceeds maximum verifiable byte size.",
+                    base.display()
+                )
+            })?;
+            if next_total > MAX_NONGIT_SNAPSHOT_TOTAL_BYTES {
+                return Err(format!(
+                    "Non-Git workspace {} exceeds maximum verifiable size ({MAX_NONGIT_SNAPSHOT_TOTAL_BYTES} bytes) for hook/action approval.",
+                    base.display()
+                ));
+            }
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&entry_path)
+                .map_err(|e| {
+                    format!(
+                        "Could not read {} while snapshotting workspace: {e}",
+                        entry_path.display()
+                    )
+                })?;
+            let open_meta = file.metadata().map_err(|e| {
+                format!(
+                    "Could not verify {} while snapshotting workspace: {e}",
+                    entry_path.display()
+                )
+            })?;
+            if !open_meta.is_file() {
+                return Err(format!(
+                    "{} is not a regular file while snapshotting workspace.",
+                    entry_path.display()
+                ));
+            }
+            let mut file_hasher = Sha256::new();
+            let mut read_len: u64 = 0;
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = file.read(&mut buf).map_err(|e| {
+                    format!(
+                        "Could not read {} while snapshotting workspace: {e}",
+                        entry_path.display()
+                    )
+                })?;
+                if n == 0 {
+                    break;
+                }
+                read_len = read_len.saturating_add(n as u64);
+                let live_total = bytes_seen.checked_add(read_len).ok_or_else(|| {
+                    format!(
+                        "Non-Git workspace {} exceeds maximum verifiable byte size.",
+                        base.display()
+                    )
+                })?;
+                if live_total > MAX_NONGIT_SNAPSHOT_TOTAL_BYTES {
+                    return Err(format!(
+                        "Non-Git workspace {} exceeds maximum verifiable size ({MAX_NONGIT_SNAPSHOT_TOTAL_BYTES} bytes) for hook/action approval.",
+                        base.display()
+                    ));
+                }
+                file_hasher.update(&buf[..n]);
+            }
+            *bytes_seen = bytes_seen.saturating_add(read_len);
+            let exec_bit = u8::from((open_meta.mode() & 0o111) != 0);
+            hasher.update(b"F\0");
+            hasher.update([exec_bit]);
+            hasher.update((rel.len() as u64).to_le_bytes());
+            hasher.update(rel);
+            hasher.update(read_len.to_le_bytes());
+            hasher.update(file_hasher.finalize());
+        } else {
+            return Err(format!(
+                "Non-Git workspace {} contains unsupported special file {} and cannot be verified safely.",
+                base.display(),
+                entry_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn snapshot_nongit_directory_tree(root: &Path) -> Result<String, String> {
+    let meta = fs::symlink_metadata(root).map_err(|e| {
+        format!(
+            "Could not inspect workspace directory {}: {e}",
+            root.display()
+        )
+    })?;
+    if !meta.file_type().is_dir() {
+        return Err(format!(
+            "Workspace {} is not a real directory.",
+            root.display()
+        ));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"ox-nongit-tree-v2\0");
+    let mut files_seen = 0usize;
+    let mut bytes_seen = 0u64;
+    walk_nongit_dir(root, root, 0, &mut files_seen, &mut bytes_seen, &mut hasher)?;
+    Ok(format!("fs:{}", hex::encode(hasher.finalize())))
+}
+
+fn snapshot_git_worktree_tree(
+    toplevel: &Path,
+    objects_dir: &[u8],
+    depth: usize,
+) -> Result<String, String> {
+    let snap_tmp = tempfile::tempdir()
+        .map_err(|e| format!("Could not create temporary directory for Git tree snapshot: {e}"))?;
+    let tmp_idx = snap_tmp.path().join("index");
+    let tmp_obj = snap_tmp.path().join("objects");
+    fs::create_dir_all(tmp_obj.join("info"))
+        .map_err(|e| format!("Could not prepare temporary Git object store: {e}"))?;
+    fs::write(
+        tmp_obj.join("info/alternates"),
+        format_git_alternates_entry(objects_dir),
+    )
+    .map_err(|e| format!("Could not configure temporary Git alternates: {e}"))?;
+
+    let read_out = ox_worktree::sanitized_git(toplevel)
+        .env("GIT_INDEX_FILE", &tmp_idx)
+        .env("GIT_OBJECT_DIRECTORY", &tmp_obj)
+        .args(["read-tree", "HEAD"])
+        .output()
+        .map_err(|e| format!("Could not run git read-tree in {}: {e}", toplevel.display()))?;
+    if !read_out.status.success() {
+        if is_unborn_git_head(toplevel) {
+            let _ = fs::remove_file(&tmp_idx);
+        } else {
+            let stderr = String::from_utf8_lossy(&read_out.stderr);
+            let detail = stderr
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("git read-tree HEAD failed");
+            return Err(format!(
+                "Could not read HEAD tree in {}: {detail}",
+                toplevel.display()
+            ));
+        }
+    }
+
+    let add_out = ox_worktree::sanitized_git(toplevel)
+        .env("GIT_INDEX_FILE", &tmp_idx)
+        .env("GIT_OBJECT_DIRECTORY", &tmp_obj)
+        .args(["add", "-A"])
+        .output()
+        .map_err(|e| {
+            format!(
+                "Could not stage working tree snapshot in {}: {e}",
+                toplevel.display()
+            )
+        })?;
+    if !add_out.status.success() {
+        let stderr = String::from_utf8_lossy(&add_out.stderr);
+        let detail = stderr
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("git add -A failed");
+        return Err(format!(
+            "Could not snapshot working tree files in {}: {detail}",
+            toplevel.display()
+        ));
+    }
+
+    let wt_out = ox_worktree::sanitized_git(toplevel)
+        .env("GIT_INDEX_FILE", &tmp_idx)
+        .env("GIT_OBJECT_DIRECTORY", &tmp_obj)
+        .args(["write-tree"])
+        .output()
+        .map_err(|e| {
+            format!(
+                "Could not run git write-tree in {}: {e}",
+                toplevel.display()
+            )
+        })?;
+    if !wt_out.status.success() {
+        let stderr = String::from_utf8_lossy(&wt_out.stderr);
+        let detail = stderr
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("git write-tree failed");
+        return Err(format!(
+            "Could not compute checkout tree snapshot in {}: {detail}",
+            toplevel.display()
+        ));
+    }
+    let tree_oid = parse_hex_oid(&wt_out.stdout).ok_or_else(|| {
+        format!(
+            "Git write-tree returned an invalid tree OID for {}.",
+            toplevel.display()
+        )
+    })?;
+
+    let ls_out = ox_worktree::sanitized_git(toplevel)
+        .env("GIT_INDEX_FILE", &tmp_idx)
+        .env("GIT_OBJECT_DIRECTORY", &tmp_obj)
+        .args(["ls-files", "--stage", "-z"])
+        .output()
+        .map_err(|e| {
+            format!(
+                "Could not inspect snapshot index entries in {}: {e}",
+                toplevel.display()
+            )
+        })?;
+    if !ls_out.status.success() {
+        return Err(format!(
+            "Could not verify gitlink entries in {}.",
+            toplevel.display()
+        ));
+    }
+
+    let mut dirty_gitlinks: BTreeMap<Vec<u8>, String> = BTreeMap::new();
+    for rec in ls_out.stdout.split(|&b| b == 0) {
+        let Some(rest) = rec.strip_prefix(b"160000 ") else {
+            continue;
+        };
+        let Some(tab_pos) = rest.iter().position(|&b| b == b'\t') else {
+            return Err(format!(
+                "Malformed gitlink entry in {}.",
+                toplevel.display()
+            ));
+        };
+        let meta_part = &rest[..tab_pos];
+        let rel_bytes = &rest[tab_pos + 1..];
+        let expected_commit = meta_part
+            .split(|&b| b == b' ')
+            .next()
+            .and_then(parse_hex_oid)
+            .ok_or_else(|| format!("Invalid gitlink OID in {}.", toplevel.display()))?;
+        let sub_dir = toplevel.join(OsStr::from_bytes(rel_bytes));
+        let sub_meta = match fs::symlink_metadata(&sub_dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Could not inspect submodule path {}: {e}",
+                    sub_dir.display()
+                ));
+            }
+            Ok(meta) => meta,
+        };
+        if !sub_meta.file_type().is_dir() {
+            return Err(format!(
+                "Submodule path {} is not a directory.",
+                sub_dir.display()
+            ));
+        }
+        let mut rd = fs::read_dir(&sub_dir).map_err(|e| {
+            format!(
+                "Could not read submodule directory {}: {e}",
+                sub_dir.display()
+            )
+        })?;
+        if rd.next().is_none() {
+            // Uninitialized empty submodule directory matches a fresh `git worktree add` checkout.
+            continue;
+        }
+        if is_real_dot_git_marker(&sub_dir.join(".git")) {
+            let sub_snap = snapshot_checkout_tree_digest_inner(&sub_dir, depth + 1)?;
+            let is_clean_at_expected = git_head_commit_oid(&sub_dir)
+                .is_ok_and(|c| c == expected_commit)
+                && git_head_tree_oid(&sub_dir).is_ok_and(|t| t == sub_snap);
+            if !is_clean_at_expected {
+                dirty_gitlinks.insert(rel_bytes.to_vec(), sub_snap);
+            }
+        } else {
+            let sub_snap = snapshot_nongit_directory_tree(&sub_dir)?;
+            dirty_gitlinks.insert(rel_bytes.to_vec(), sub_snap);
+        }
+    }
+
+    if dirty_gitlinks.is_empty() {
+        Ok(tree_oid)
+    } else {
+        let mut sub_hasher = Sha256::new();
+        sub_hasher.update(b"dirty_gitlinks\0");
+        for (rel, snap) in dirty_gitlinks {
+            sub_hasher.update((rel.len() as u64).to_le_bytes());
+            sub_hasher.update(&rel);
+            sub_hasher.update([0]);
+            sub_hasher.update((snap.len() as u64).to_le_bytes());
+            sub_hasher.update(snap.as_bytes());
+            sub_hasher.update([0]);
+        }
+        Ok(format!(
+            "{tree_oid}+sub:{}",
+            hex::encode(sub_hasher.finalize())
+        ))
+    }
+}
+
+fn snapshot_checkout_tree_digest_inner(
+    checkout_root: &Path,
+    depth: usize,
+) -> Result<String, String> {
+    if depth > MAX_GITLINK_SNAPSHOT_DEPTH {
+        return Err(format!(
+            "Nested submodule depth in {} exceeds limit ({MAX_GITLINK_SNAPSHOT_DEPTH}).",
+            checkout_root.display()
+        ));
+    }
+    match probe_git_worktree_and_objects(checkout_root)? {
+        GitProbe::Worktree {
+            toplevel,
+            objects_dir,
+        } => snapshot_git_worktree_tree(&toplevel, &objects_dir, depth),
+        GitProbe::NotGit => snapshot_nongit_directory_tree(checkout_root),
+    }
+}
+
+/// Compute a fail-closed snapshot tree token for `checkout_root`:
+/// - For a Git working tree: exact `git write-tree` OID of `HEAD` + all tracked/untracked
+///   changes using a private temporary `GIT_INDEX_FILE` and `GIT_OBJECT_DIRECTORY` (never
+///   touching `.git/index` or writing loose objects into `.git/objects`), matching
+///   `git rev-parse HEAD^{tree}` bit-for-bit on a clean checkout of `HEAD`.
+/// - For a non-Git workspace directory: deterministic bounded tree walk (`fs:<sha256>`).
+fn snapshot_checkout_tree_digest(checkout_root: &Path) -> Result<String, String> {
+    snapshot_checkout_tree_digest_inner(checkout_root, 0)
+}
+
+/// Hash the command definition, the target checkout's complete snapshot tree OID, AND the exact
+/// bytes of any workspace script files directly referenced by the command inside `checkout_root` /
+/// `exec_cwd` (preserving prompt script excerpts and `.gitignore`d direct script binding).
 pub(crate) fn compute_hook_digest(
     kind: &str,
     checkout_root: &Path,
     exec_cwd: &Path,
     command: &ProjectCommand,
+) -> Result<(String, Option<String>), String> {
+    let checkout_tree = snapshot_checkout_tree_digest(checkout_root)?;
+    Ok(compute_hook_digest_with_tree(
+        kind,
+        checkout_root,
+        exec_cwd,
+        command,
+        &checkout_tree,
+    ))
+}
+
+fn compute_hook_digest_with_tree(
+    kind: &str,
+    checkout_root: &Path,
+    exec_cwd: &Path,
+    command: &ProjectCommand,
+    checkout_tree: &str,
 ) -> (String, Option<String>) {
     let mut hasher = Sha256::new();
-    hasher.update(b"ox-repo-hook-v1\0");
+    hasher.update(b"ox-repo-hook-v2\0");
     hasher.update(kind.as_bytes());
     hasher.update([0]);
     if let Ok(rel_cwd) = exec_cwd.strip_prefix(checkout_root) {
         hasher.update(rel_cwd.as_os_str().as_encoded_bytes());
     }
+    hasher.update([0]);
+    hasher.update(b"checkout_tree\0");
+    hasher.update(checkout_tree.as_bytes());
     hasher.update([0]);
 
     let tokens = encode_command_and_extract_tokens(&mut hasher, command);
@@ -1441,20 +2090,39 @@ fn git_blob_size_and_bytes(checkout_root: &Path, oid: &str) -> Option<(u64, Opti
     Some((size, Some(blob_out.stdout)))
 }
 
-/// Compute a worktree hook's SHA-256 digest against the committed `HEAD` tree that
-/// `git worktree add` will check out, producing the exact same digest as `compute_hook_digest`
-/// on the resulting worktree checkout while preventing dirty working-tree edits in `project`
-/// from masking unapproved committed scripts in `HEAD`.
+#[cfg(test)]
 fn compute_hook_digest_at_git_head(
     kind: &str,
     checkout_root: &Path,
     command: &ProjectCommand,
+) -> Result<(String, Option<String>), String> {
+    let head_tree_oid = git_head_tree_oid(checkout_root)?;
+    Ok(compute_hook_digest_at_git_head_with_tree(
+        kind,
+        checkout_root,
+        command,
+        &head_tree_oid,
+    ))
+}
+
+/// Compute a worktree hook's SHA-256 digest against the committed `HEAD` tree that
+/// `git worktree add` will check out, producing the exact same digest as `compute_hook_digest`
+/// on the resulting worktree checkout while preventing dirty working-tree edits in `project`
+/// from masking unapproved committed scripts (or transitive helpers) in `HEAD`.
+fn compute_hook_digest_at_git_head_with_tree(
+    kind: &str,
+    checkout_root: &Path,
+    command: &ProjectCommand,
+    head_tree_oid: &str,
 ) -> (String, Option<String>) {
     let mut hasher = Sha256::new();
-    hasher.update(b"ox-repo-hook-v1\0");
+    hasher.update(b"ox-repo-hook-v2\0");
     hasher.update(kind.as_bytes());
     hasher.update([0]);
     // Worktree hooks execute at the root of the newly checked-out worktree (`rel_cwd == ""`).
+    hasher.update([0]);
+    hasher.update(b"checkout_tree\0");
+    hasher.update(head_tree_oid.as_bytes());
     hasher.update([0]);
 
     let tokens = encode_command_and_extract_tokens(&mut hasher, command);
@@ -1570,6 +2238,7 @@ fn parse_actions_from_doc(
     let table = actions_item
         .as_table_like()
         .ok_or("[actions] in codeox.toml must be a table.")?;
+    let mut cached_tree: Option<String> = None;
     for (name, entry) in table.iter() {
         let trimmed_name = name.trim();
         if trimmed_name.is_empty()
@@ -1640,9 +2309,16 @@ fn parse_actions_from_doc(
             None => None,
         };
         let timeout_seconds = parse_optional_timeout(tbl, &format!("actions.{name}"))?;
+        let checkout_tree = match &cached_tree {
+            Some(tree) => tree.as_str(),
+            None => {
+                cached_tree = Some(snapshot_checkout_tree_digest(checkout_root)?);
+                cached_tree.as_deref().unwrap_or_default()
+            }
+        };
         let kind = format!("action:{trimmed_name}");
         let (sha256, script_excerpt) =
-            compute_hook_digest(&kind, checkout_root, &exec_cwd, &command);
+            compute_hook_digest_with_tree(&kind, checkout_root, &exec_cwd, &command, checkout_tree);
         actions.push(ResolvedAction {
             name: trimmed_name.to_owned(),
             label,
@@ -1673,21 +2349,36 @@ fn parse_worktrees_from_doc(
         .as_table_like()
         .ok_or("[worktrees] in codeox.toml must be a table.")?;
     let timeout_seconds = parse_optional_timeout(tbl, "worktrees")?;
-    let setup = parse_hook_list(
+    let mut cached_tree: Option<String> = None;
+    let mut digest_for = |kind: &'static str, cmd: &ProjectCommand| {
+        let tree = match &cached_tree {
+            Some(tree) => tree.as_str(),
+            None => {
+                cached_tree = Some(snapshot_checkout_tree_digest(checkout_root)?);
+                cached_tree.as_deref().unwrap_or_default()
+            }
+        };
+        Ok(compute_hook_digest_with_tree(
+            kind,
+            checkout_root,
+            checkout_root,
+            cmd,
+            tree,
+        ))
+    };
+    let setup = parse_hook_list_with(
         tbl.get("setup"),
         "worktree_setup",
         "setup",
         timeout_seconds,
-        checkout_root,
-        checkout_root,
+        &mut digest_for,
     )?;
-    let cleanup = parse_hook_list(
+    let cleanup = parse_hook_list_with(
         tbl.get("cleanup"),
         "worktree_cleanup",
         "cleanup",
         timeout_seconds,
-        checkout_root,
-        checkout_root,
+        &mut digest_for,
     )?;
     Ok((timeout_seconds, setup, cleanup))
 }
@@ -1703,19 +2394,35 @@ fn parse_worktrees_from_doc_at_git_head(
         .as_table_like()
         .ok_or("[worktrees] in codeox.toml must be a table.")?;
     let timeout_seconds = parse_optional_timeout(tbl, "worktrees")?;
+    let mut cached_head_tree: Option<String> = None;
+    let mut digest_at_head = |kind: &'static str, cmd: &ProjectCommand| {
+        let head_tree = match &cached_head_tree {
+            Some(tree) => tree.as_str(),
+            None => {
+                cached_head_tree = Some(git_head_tree_oid(checkout_root)?);
+                cached_head_tree.as_deref().unwrap_or_default()
+            }
+        };
+        Ok(compute_hook_digest_at_git_head_with_tree(
+            kind,
+            checkout_root,
+            cmd,
+            head_tree,
+        ))
+    };
     let setup = parse_hook_list_with(
         tbl.get("setup"),
         "worktree_setup",
         "setup",
         timeout_seconds,
-        |k, cmd| compute_hook_digest_at_git_head(k, checkout_root, cmd),
+        &mut digest_at_head,
     )?;
     let cleanup = parse_hook_list_with(
         tbl.get("cleanup"),
         "worktree_cleanup",
         "cleanup",
         timeout_seconds,
-        |k, cmd| compute_hook_digest_at_git_head(k, checkout_root, cmd),
+        &mut digest_at_head,
     )?;
     Ok((timeout_seconds, setup, cleanup))
 }
@@ -2057,16 +2764,18 @@ pub(crate) fn run_worktree_hooks(
         return Ok(());
     }
     let exec_dir = verify_real_dir_canonical(worktree_path)?;
-    let envs = [
-        ("PATH", path_var),
-        ("OX_WORKTREE_PATH", exec_dir.as_os_str()),
-        ("OX_REPO_ROOT", canonical_repo.as_os_str()),
-    ];
+    // Re-verify every hook's v2 tree-bound SHA-256 against the exact target execution
+    // directory right before spawning `/bin/sh` so a hook hashed against another checkout
+    // or a checkout mutated mid-flight can NEVER execute unapproved code.
+    let pre_exec_tree = snapshot_checkout_tree_digest(&exec_dir)?;
     for hook in hooks {
-        // Re-verify the hook's SHA-256 against the exact target execution directory right
-        // before spawning so a hook hashed against another checkout or mutated mid-flight
-        // can NEVER execute unapproved code.
-        let (actual_sha, _) = compute_hook_digest(hook.kind, &exec_dir, &exec_dir, &hook.command);
+        let (actual_sha, _) = compute_hook_digest_with_tree(
+            hook.kind,
+            &exec_dir,
+            &exec_dir,
+            &hook.command,
+            &pre_exec_tree,
+        );
         if actual_sha != hook.sha256 {
             return Err(format!(
                 "{} changed before execution in {} (expected SHA-256 {}, found {}). Re-run to review and approve the updated script.",
@@ -2076,6 +2785,13 @@ pub(crate) fn run_worktree_hooks(
                 actual_sha
             ));
         }
+    }
+    let envs = [
+        ("PATH", path_var),
+        ("OX_WORKTREE_PATH", exec_dir.as_os_str()),
+        ("OX_REPO_ROOT", canonical_repo.as_os_str()),
+    ];
+    for hook in hooks {
         let timeout = resolve_hook_timeout(hook.timeout_seconds, codex_home);
         let spec = to_subproc_command(&hook.command, path_var, &exec_dir)?;
         let out = subproc::run_optional_timeout(
@@ -2311,7 +3027,7 @@ pub(crate) fn execute_project_action(
         &parsed.checkout_root,
         &reverified_cwd,
         &action.command,
-    );
+    )?;
     if reverified_sha != action.sha256 {
         return Err(
             "Action command or referenced script changed before execution; re-run to approve its updated SHA-256 digest."
@@ -2517,13 +3233,41 @@ cleanup = ["rm -f .hook-ran"]
             format!("{}|{}", repo.display(), repo.display())
         );
 
-        // 4. Approve action SHA-256 inline and execute `test` (with `timeout_seconds = 0`).
-        let outcome = execute_project_action(
+        // 4. Because `setup.sh` created `.hook-ran` inside `repo`, the workspace tree snapshot
+        //    changed, so the stale pre-hook `action_sha` MUST now require fresh approval!
+        let stale_outcome = execute_project_action(
             &repo,
             None,
             "test",
             false,
             Some(&action_sha),
+            &state,
+            Some(&codex),
+            &path_var,
+            &host_id,
+            190,
+            None,
+        )
+        .unwrap();
+        let fresh_action_sha = match stale_outcome {
+            ProjectActionOutcome::ApprovalRequired { prompt } => {
+                assert_ne!(prompt.sha256, action_sha);
+                prompt.sha256
+            }
+            other => {
+                panic!(
+                    "expected stale pre-tree-change action_sha to require approval, got {other:?}"
+                )
+            }
+        };
+
+        // Approve the updated tree-bound action SHA-256 inline and execute `test` (with `timeout_seconds = 0`).
+        let outcome = execute_project_action(
+            &repo,
+            None,
+            "test",
+            false,
+            Some(&fresh_action_sha),
             &state,
             Some(&codex),
             &path_var,
@@ -2731,10 +3475,16 @@ cleanup = ["./scripts/cleanup.sh"]
         )
         .unwrap();
 
-        // Create a linked worktree and modify `scripts/cleanup.sh` & `scripts/action.sh` to v2
-        // while leaving `codeox.toml` completely unchanged!
+        // Create a linked worktree: while clean at `HEAD`, its tree-bound digests match `v1` bit-for-bit.
         let created = ox_worktree::create(&repo, Some("untrusted")).unwrap();
         let wt_path = created.path;
+        let clean_target_wt = parse_worktree_config_for_target(&repo, &wt_path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(clean_target_wt.setup_hooks[0].sha256, v1_setup);
+        assert_eq!(clean_target_wt.cleanup_hooks[0].sha256, v1_cleanup);
+
+        // Modify `scripts/cleanup.sh` & `scripts/action.sh` in `wt_path` to v2 while leaving `codeox.toml` unchanged!
         let sentinel = root.join("unapproved-v2-ran");
         crate::executable::write(
             &wt_path.join("scripts/cleanup.sh"),
@@ -2750,8 +3500,8 @@ cleanup = ["./scripts/cleanup.sh"]
             .unwrap();
         assert_eq!(target_wt.canonical_repo, repo);
         assert_eq!(target_wt.checkout_root, wt_path);
-        // Unchanged setup.sh in `wt_path` matches approved v1; modified cleanup.sh produces v2!
-        assert_eq!(target_wt.setup_hooks[0].sha256, v1_setup);
+        // Because `wt_path`'s full checkout snapshot tree changed, ALL v2 tree-bound digests in `wt_path` invalidate!
+        assert_ne!(target_wt.setup_hooks[0].sha256, v1_setup);
         assert_ne!(target_wt.cleanup_hooks[0].sha256, v1_cleanup);
         let prompts = unapproved_worktree_prompts(
             &target_wt.cleanup_hooks,
@@ -3023,6 +3773,154 @@ cleanup = ["./scripts/cleanup.sh"]
             combined_err.contains("not a worktree")
                 && combined_err.contains("branch cleanup also failed"),
             "expected combined worktree + branch error, got: {combined_err}"
+        );
+    }
+
+    #[test]
+    fn v2_tree_snapshot_catches_transitive_helpers_preserves_git_index_and_fails_closed_on_snapshot_error()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        let state = root.join("state");
+        let codex = root.join("codex");
+        fs::create_dir_all(repo.join("scripts/lib")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&codex).unwrap();
+
+        let git = |dir: &Path, args: &[&str]| {
+            let out = ox_worktree::sanitized_git(dir).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "test@ox.local"]);
+        git(&repo, &["config", "user.name", "OX Test"]);
+
+        fs::write(
+            repo.join("codeox.toml"),
+            r#"
+[actions.run]
+command = "./scripts/entry.sh"
+
+[worktrees]
+setup = ["./scripts/setup.sh"]
+cleanup = ["./scripts/cleanup.sh"]
+"#,
+        )
+        .unwrap();
+        crate::executable::write(
+            &repo.join("scripts/entry.sh"),
+            "#!/bin/sh\n. ./scripts/lib/helper.sh\n",
+        );
+        crate::executable::write(
+            &repo.join("scripts/setup.sh"),
+            "#!/bin/sh\n. ./scripts/lib/helper.sh\n",
+        );
+        crate::executable::write(
+            &repo.join("scripts/cleanup.sh"),
+            "#!/bin/sh\n. ./scripts/lib/helper.sh\n",
+        );
+        crate::executable::write(
+            &repo.join("scripts/lib/helper.sh"),
+            "#!/bin/sh\nprintf 'safe-v1'\n",
+        );
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "v1"]);
+
+        // Capture real `.git/index` bytes before snapshotting to prove `.git/index` is NEVER touched.
+        let real_index_path = repo.join(".git/index");
+        let index_before = fs::read(&real_index_path).unwrap();
+
+        let cmd = ProjectCommand::Single("./scripts/setup.sh".into());
+        let (head_sha, _) = compute_hook_digest_at_git_head("worktree_setup", &repo, &cmd).unwrap();
+        let (live_sha, _) = compute_hook_digest("worktree_setup", &repo, &repo, &cmd).unwrap();
+        assert_eq!(
+            head_sha, live_sha,
+            "clean checkout v2 digest must match HEAD^{{tree}} digest bit-for-bit"
+        );
+
+        let act_v1 = parse_actions_config(&repo).unwrap().unwrap().actions[0]
+            .sha256
+            .clone();
+        approve_declared_repo_digests(&repo, &state, &[live_sha.clone(), act_v1.clone()], 100)
+            .unwrap();
+
+        // Replace ONLY transitive `scripts/lib/helper.sh` (leaving `codeox.toml` and `scripts/*.sh` untouched!).
+        let sentinel = root.join("transitive-action-ran");
+        crate::executable::write(
+            &repo.join("scripts/lib/helper.sh"),
+            &format!("#!/bin/sh\ntouch '{}'\n", sentinel.display()),
+        );
+
+        let index_after = fs::read(&real_index_path).unwrap();
+        assert_eq!(
+            index_before, index_after,
+            "compute_hook_digest must never mutate the real .git/index"
+        );
+
+        let (mutated_sha, _) = compute_hook_digest("worktree_setup", &repo, &repo, &cmd).unwrap();
+        assert_ne!(
+            mutated_sha, live_sha,
+            "changing only transitive scripts/lib/helper.sh must change v2 hook digest"
+        );
+        assert_eq!(
+            fs::read(&real_index_path).unwrap(),
+            index_before,
+            "snapshotting dirty working tree must still leave real .git/index byte-identical"
+        );
+
+        // `execute_project_action` must reject the prior approval when transitive `helper.sh` changed!
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        let host_id = HostIdentity {
+            id: "h1",
+            name: "local",
+            labels: &[],
+        };
+        match execute_project_action(
+            &repo,
+            None,
+            "run",
+            false,
+            Some(&act_v1),
+            &state,
+            Some(&codex),
+            &path_var,
+            &host_id,
+            200,
+            None,
+        )
+        .unwrap()
+        {
+            ProjectActionOutcome::ApprovalRequired { prompt } => {
+                assert_ne!(prompt.sha256, act_v1);
+            }
+            other => {
+                panic!("expected ApprovalRequired after transitive helper swap, got {other:?}")
+            }
+        }
+        assert!(!sentinel.exists());
+
+        // Fail closed if `.git/HEAD` in a Git repository is corrupted (never fall back to empty/token-only digest!).
+        let broken_repo = root.join("broken-git");
+        fs::create_dir_all(&broken_repo).unwrap();
+        git(&broken_repo, &["init", "-q"]);
+        fs::write(
+            broken_repo.join("codeox.toml"),
+            "[actions.run]\ncommand = 'echo hi'\n",
+        )
+        .unwrap();
+        fs::write(
+            broken_repo.join(".git/HEAD"),
+            "0000000000000000000000000000000000000000\n",
+        )
+        .unwrap();
+        assert!(
+            parse_actions_config(&broken_repo).is_err(),
+            "corrupt Git repository must fail closed instead of falling back to unverified digest"
         );
     }
 }
