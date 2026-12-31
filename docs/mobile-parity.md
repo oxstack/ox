@@ -45,6 +45,9 @@ select another available turn. **Fork into worktree** creates a branch under
 continues in a new thread in the existing checkout. **Conversation + restore
 files** also restores the changed paths after saving a safety checkpoint.
 The original conversation, Git branch and staging area stay in place.
+Select **Pre-rewind safety** in the source thread to inspect the saved files
+or choose **Restore files** to recover them without forking the conversation.
+OX reports the safety ref and attempts to roll back a partial file restore.
 
 Shared restore can overwrite another session's edits. If the host reports
 another live session in that checkout, confirm the individual restore or
@@ -66,7 +69,10 @@ Antigravity, OpenCode and Oxa. The handoff starts a new agent turn and can
 consume usage.
 
 Mobile saves submissions and queued follow-ups with their context chips and
-attachments in app-private pairing storage before dispatch. With
+attachments in app-private pairing storage before dispatch. Each pairing can
+hold 32 pending sends and up to 4 MiB of encoded outbox data. When a send
+would exceed either limit, the composer keeps the draft and displays an
+error. Editing a draft leaves queued follow-ups intact. With
 `outbox_dedupe` on the connection and owner, a reconnect in the same host
 epoch can replay a pending send using its original request ID. The host
 checks the action receipt before dispatch. **Cancel retry** stops a pending

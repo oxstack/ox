@@ -855,7 +855,8 @@ pub fn checkpoint_git(
     timeout: std::time::Duration,
 ) -> io::Result<Vec<u8>> {
     let mut cmd = super::git(repo);
-    cmd.env("GIT_INDEX_FILE", index)
+    cmd.args(["-c", "commit.gpgsign=false"])
+        .env("GIT_INDEX_FILE", index)
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GIT_AUTHOR_NAME", "OX")
         .env("GIT_AUTHOR_EMAIL", "checkpoint@localhost")

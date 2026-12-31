@@ -671,7 +671,27 @@ pub(super) enum Route {
     Unchanged,
 }
 
-fn unsupported_action(views: &Views, slot: Slot, request: &Client) -> Option<Route> {
+fn unsupported_action(
+    owners: &super::ownership::Ownership,
+    views: &Views,
+    slot: Slot,
+    request: &Client,
+) -> Option<Route> {
+    let needs_hello = matches!(
+        request,
+        Client::Act {
+            action: Action::Checkpoint(..)
+                | Action::ReadGitDiff(_, wire::GitDiffScope::Checkpoint { .. }),
+            ..
+        }
+    ) || matches!(request, Client::Act{id,..} if id.starts_with("outbox-"));
+    if !views.hello_seen(slot) {
+        return if needs_hello {
+            refusal(request).map(Route::Refuse)
+        } else {
+            None
+        };
+    }
     if let Client::Act {
         id,
         scope,
@@ -685,7 +705,7 @@ fn unsupported_action(views: &Views, slot: Slot, request: &Client) -> Option<Rou
             ),
         ..
     } = request
-        && views.shared_on_peer(slot, scope, source)
+        && (views.shared_on_peer(slot, scope, source) || owners.peer_active(&scope.project, slot))
     {
         return Some(Route::Refuse(Box::new(Server::Error {
             id: Some(id.clone()),
@@ -727,12 +747,12 @@ pub(super) fn route(
         // No second engine on this connection. Never send a request that belongs to
         // the other release to the primary: a job number or approval would resolve
         // to a different worker there.
-        if let Some(r) = unsupported_action(views, Slot::Primary, request) {
-            return Ok(r);
-        }
         return Ok(match owner(pool, Slot::Primary, request)? {
             Some(Slot::Secondary) => refusal(request).map_or(Route::Unchanged, Route::Refuse),
             _ => {
+                if let Some(r) = unsupported_action(&pool.owners, views, Slot::Primary, request) {
+                    return Ok(r);
+                }
                 if let Client::Act {
                     id,
                     action: Action::ReadGitDiff(..),
@@ -824,7 +844,9 @@ pub(super) fn route(
         return Ok(Route::Refuse(reply));
     }
     let slot = owner(pool, new, request)?.unwrap_or(Slot::Primary);
-    if let Some(r) = unsupported_action(views, slot, request) {
+    if (slot == Slot::Primary || connected)
+        && let Some(r) = unsupported_action(&pool.owners, views, slot, request)
+    {
         return Ok(r);
     }
     if let Client::Act {

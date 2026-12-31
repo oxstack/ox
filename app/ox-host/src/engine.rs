@@ -288,6 +288,13 @@ impl ClientState {
             .is_some_and(|version| wire::supports_route(version, &scope.route))
     }
 }
+struct CheckpointFork {
+    request: (u64, String),
+    source: String,
+    turn: String,
+    op: wire::CheckpointOperation,
+}
+
 struct Live {
     launching: Option<Launching>,
     fork_origin: Option<Origin>,
@@ -602,6 +609,8 @@ pub(crate) struct Engine {
     host_queries: HashMap<PathBuf, Vec<HostQuery>>,
     in_flows: bool,
     draining: Option<Instant>,
+    checkpoint_forks: HashMap<Scope, CheckpointFork>,
+    occupied: HashMap<Scope, std::fs::File>,
     checkpoints: crate::worktrees::checkpoints::History,
     state_dir: PathBuf,
     host_dir: PathBuf,
@@ -777,6 +786,8 @@ impl Engine {
             host_queries: Default::default(),
             in_flows: false,
             draining: None,
+            checkpoint_forks: Default::default(),
+            occupied: Default::default(),
             checkpoints: Default::default(),
             state_dir: dir.to_owned(),
             host_dir: host_dir.to_owned(),
@@ -3124,6 +3135,8 @@ impl Engine {
             }
         }
         let mut state = store.host_snapshot(scope);
+        self.checkpoints
+            .startup(&self.state_dir, scope, &state.sessions);
         for row in &mut state.sessions {
             self.checkpoints.project(&self.state_dir, scope, row);
         }
@@ -3451,6 +3464,18 @@ impl Engine {
             Action::EndSession(thread) => return self.end_thread(scope, &thread, false),
             Action::ForceEndSession(thread) => return self.end_thread(scope, &thread, true),
             Action::Checkpoint(source, turn, op) => {
+                // Safety snapshots represent files only. There is no native
+                // conversation boundary to fork or roll back for them.
+                if turn.starts_with("safety-") {
+                    if !matches!(op, wire::CheckpointOperation::Restore { .. }) {
+                        return Err(io::Error::other("A safety snapshot only restores files."));
+                    }
+                    let (_, notice) = self.apply_checkpoint(scope, &source, &turn, &op, None)?;
+                    return self.answer(
+                        Replier::Client(id, key.into()),
+                        Ok(json!({"checkpoint_notice":notice})),
+                    );
+                }
                 let model = match &scope.route.billing {
                     ox_desk_core::runtime::Billing::Api(alias) => Some(alias.clone()),
                     _ => None,
@@ -3725,12 +3750,12 @@ impl Engine {
             Some((prompt, batch)) => (prompt, Some(batch)),
             None => (action, None),
         };
-        if !running
+        let capturing = !running
             && matches!(
                 action,
                 Action::SendText(..) | Action::SendImages(..) | Action::Submit(..)
-            )
-        {
+            );
+        if capturing {
             let owner = action_thread(&action);
             let previous = owner
                 .and_then(|id| live.store.last_result(id))
@@ -3777,6 +3802,9 @@ impl Engine {
         };
         if let Some(before) = fork_restore {
             live.store.set_host_start(before);
+        }
+        if capturing && sent.is_err() {
+            self.checkpoints.cancel(scope, target.clone());
         }
         sent?;
         if antigravity_images {
@@ -4316,6 +4344,31 @@ impl Engine {
                 }
             }
         }
+        // A native fork may require several asynchronous requests. Only
+        // the confirmed opening may change the checkout.
+        let mut checkpoint_failed = false;
+        if self.checkpoint_forks.contains_key(scope)
+            && (opened.is_some() || !self.running[scope].store.opening_thread())
+            && let Some(fork) = self.checkpoint_forks.remove(scope)
+            && self.running[scope].opening.as_ref() == Some(&fork.request)
+        {
+            checkpoint_failed = opened.is_none();
+            if let Some(thread) = opened.as_deref()
+                && matches!(fork.op, wire::CheckpointOperation::Restore { .. })
+                && let Err(e) =
+                    self.apply_checkpoint(scope, &fork.source, &fork.turn, &fork.op, Some(thread))
+            {
+                let live = self.running.get_mut(scope).unwrap();
+                live.opening = None;
+                created.push((
+                    fork.request.0,
+                    Server::Error {
+                        id: Some(fork.request.1),
+                        message: format!("Opened {thread}, but file restore failed: {e}"),
+                    },
+                ));
+            }
+        }
         let live = self.running.get_mut(scope).unwrap();
         live.store.opencode_forget_key();
         dirty.merge(live.store.drain(vec![], Instant::now()));
@@ -4329,6 +4382,14 @@ impl Engine {
             }
         }
         live.tracker.sync(&processes);
+        if processes.is_empty() {
+            self.occupied.remove(scope);
+        } else if let Some((owners, slot)) = &self.session_owner
+            && !self.occupied.contains_key(scope)
+        {
+            self.occupied
+                .insert(scope.clone(), owners.occupy(&scope.project, *slot)?);
+        }
         let mut changes = live
             .store
             .host_project_rows(&dirty, &mut live.state, |row| {
@@ -4435,14 +4496,18 @@ impl Engine {
         }
         if !live.store.opening_thread()
             && let Some((id, key)) = live.opening.take()
-            && antigravity
+            && (antigravity || checkpoint_failed)
         {
             let frame = Server::Error {
                 id: Some(key.clone()),
                 message: live
                     .store
                     .notice()
-                    .unwrap_or("Antigravity could not open a session.")
+                    .unwrap_or(if checkpoint_failed {
+                        "Codex could not fork the checkpoint."
+                    } else {
+                        "Antigravity could not open a session."
+                    })
                     .into(),
             };
             self.receipts.finish(scope, &key, frame.clone());
@@ -6112,6 +6177,7 @@ impl Engine {
         self.capture_finals(scope);
         self.withdraw_activations(|r| &r.scope == scope, "The session host closed this route.")?;
         self.withdraw_shell_asks(|a| &a.scope == scope, "The session host closed this route.")?;
+        self.occupied.remove(scope);
         let live = self.running.remove(scope).expect("checked above");
         self.swap.remove_scope(scope);
         let mut recovered = SavedScope::from_state(&live.state).recover();
@@ -8586,6 +8652,41 @@ mod tests {
         /// In-flight session opens/forks and terminal handoffs hold a forced
         /// replacement until their runtime reply arrives so `Server::Opened`
         /// and `Server::Handoff` are not dropped before delivery.
+        #[test]
+        fn failed_native_checkpoint_fork_replies_to_the_opening_client_without_restoring() {
+            let root = tempfile::tempdir().unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (scope, _) = scopes(root.path());
+            let (mut live, _) = live(
+                &scope,
+                vec![view(&scope, "lead", "idle", "normal")],
+                &[],
+                vec![],
+            );
+            let request = (1, "checkpoint".to_string());
+            live.opening = Some(request.clone());
+            live.store.post_notice("Native fork rejected");
+            engine.running.insert(scope.clone(), live);
+            let frames = subscriber(&mut engine, 1, &scope);
+            engine.checkpoint_forks.insert(
+                scope.clone(),
+                CheckpointFork {
+                    request,
+                    source: "lead".into(),
+                    turn: "a".into(),
+                    op: wire::CheckpointOperation::Restore {
+                        allow_shared: false,
+                    },
+                },
+            );
+            engine.process_scope(&scope, vec![], false).unwrap();
+            assert!(frames.try_iter().any(|packet|matches!(serde_json::from_slice::<Server>(&packet),Ok(Server::Error{id:Some(key),message}) if key=="checkpoint" && message=="Native fork rejected")));
+            assert!(engine.running[&scope].opening.is_none());
+            assert!(engine.checkpoint_forks.is_empty());
+            assert!(!root.path().join("checkpoints").exists());
+        }
+
         #[test]
         fn in_flight_forks_and_terminal_handoffs_hold_a_forced_update() {
             let root = tempfile::tempdir().unwrap();

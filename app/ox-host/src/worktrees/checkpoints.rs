@@ -42,7 +42,16 @@ fn file(state: &Path, scope: &Scope, id: &str) -> PathBuf {
 }
 fn load(path: &Path) -> io::Result<Vec<Point>> {
     match fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Ok(bytes) => {
+            let mut points: Vec<Point> = serde_json::from_slice(&bytes)?;
+            for point in &mut points {
+                if point.safety {
+                    point.turn = safety_id(&point.reference);
+                    point.summary = "Pre-rewind safety".into();
+                }
+            }
+            Ok(points)
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
         Err(e) => Err(e),
     }
@@ -68,6 +77,50 @@ fn checkout<T>(
         },
     })
 }
+fn safety_id(reference: &str) -> String {
+    format!(
+        "safety-{}",
+        hex::encode(Sha256::digest(reference.as_bytes()))
+    )
+}
+
+// Sweep only timestamped pending refs. Published turns use a digest, and
+// older versions kept timestamped safety refs in the session sidecar.
+fn sweep(git: &Checkout, state: &Path, scope: &Scope, id: &str) -> io::Result<()> {
+    let prefix = format!("refs/ox/checkpoints/{}/", digest(scope, id));
+    let mut saved = load(&file(state, scope, id))?;
+    // Both releases see the same Git refs but keep separate sidecars.
+    let secondary = crate::rolling::absorb::SECONDARY;
+    let peer = if state.ends_with(secondary) {
+        state.ancestors().nth(2).unwrap_or(state).to_owned()
+    } else {
+        state.join(secondary)
+    };
+    saved.extend(load(&file(&peer, scope, id))?);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    for line in git
+        .git(&["for-each-ref", "--format=%(refname) %(objectname)", &prefix])?
+        .lines()
+    {
+        let Some((name, oid)) = line.split_once(' ') else {
+            continue;
+        };
+        if let Some((time, nonce)) = name.strip_prefix(&prefix).and_then(|s| s.split_once('-'))
+            && nonce.len() == 16
+            && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+            && time
+                .parse::<u64>()
+                .is_ok_and(|t| now.saturating_sub(t) > 86400)
+            && !saved.iter().any(|p| p.reference == name)
+        {
+            git.git(&["update-ref", "-d", name, oid])?;
+        }
+    }
+    Ok(())
+}
 fn capture(
     git: &Checkout,
     scope: &Scope,
@@ -81,14 +134,19 @@ fn capture(
         .unwrap_or_default()
         .as_secs();
     let reference = format!(
-        "refs/ox/checkpoints/{}/{}-{:016x}",
+        "refs/ox/checkpoints/{}/{}{}-{:016x}",
         digest(scope, id),
+        if safety { "safety-" } else { "" },
         timestamp,
         getrandom::u64().map_err(io::Error::other)?
     );
     git.git(&["update-ref", &reference, &snapshot.oid, ""])?;
     Ok(Point {
-        turn: String::new(),
+        turn: if safety {
+            safety_id(&reference)
+        } else {
+            String::new()
+        },
         reference,
         oid: snapshot.oid,
         timestamp,
@@ -99,6 +157,13 @@ fn capture(
     })
 }
 fn save(git: &Checkout, path: &Path, point: Point) -> io::Result<Vec<Point>> {
+    let result = save_inner(git, path, point.clone());
+    if result.is_err() {
+        retire(git, &point)
+    }
+    result
+}
+fn save_inner(git: &Checkout, path: &Path, point: Point) -> io::Result<Vec<Point>> {
     let mut history = load(path)?;
     history.insert(0, point);
     let expired = history.split_off(history.len().min(32));
@@ -115,6 +180,26 @@ fn retire(git: &Checkout, p: &Point) {
     }
 }
 impl History {
+    // At scope startup inspect only namespaces with loose pending refs.
+    // Capture also sweeps packed refs and linked worktrees.
+    pub(crate) fn startup(&self, state: &Path, scope: &Scope, rows: &[SessionView]) {
+        let root = scope.project.join(".git/refs/ox/checkpoints");
+        if !root.is_dir() {
+            return;
+        }
+        let _ = checkout(&scope.project, &GitDiffPolicy::default(), |git| {
+            for id in std::iter::once("opening").chain(rows.iter().map(|row| row.id.as_str())) {
+                if fs::read_dir(root.join(digest(scope, id))).is_ok_and(|mut entries| {
+                    entries.any(|e| {
+                        e.is_ok_and(|entry| entry.file_name().as_encoded_bytes().contains(&b'-'))
+                    })
+                }) {
+                    sweep(git, state, scope, id)?;
+                }
+            }
+            Ok(())
+        });
+    }
     pub(crate) fn begin(
         &mut self,
         scope: &Scope,
@@ -132,6 +217,12 @@ impl History {
             if let Some(p) = old {
                 retire(git, &p.point)
             }
+            sweep(
+                git,
+                &policy.state_dir,
+                scope,
+                owner.as_deref().unwrap_or("opening"),
+            )?;
             capture(
                 git,
                 scope,
@@ -142,6 +233,14 @@ impl History {
         });
         if let Ok(point) = point {
             self.pending.insert(key, Pending { point, previous });
+        }
+    }
+    pub(crate) fn cancel(&mut self, scope: &Scope, owner: Option<String>) {
+        if let Some(pending) = self.pending.remove(&(scope.clone(), owner)) {
+            let _ = checkout(&scope.project, &GitDiffPolicy::default(), |git| {
+                retire(git, &pending.point);
+                Ok(())
+            });
         }
     }
     pub(crate) fn opened(&mut self, scope: &Scope, thread: &str) {
@@ -186,7 +285,6 @@ impl History {
             .or_insert_with(|| load(&path).unwrap_or_default());
         let points: Vec<_> = history
             .iter()
-            .filter(|p| !p.safety)
             .map(|p| {
                 serde_json::json!({
                     "turn": p.turn, "summary": p.summary,
@@ -205,8 +303,7 @@ fn lookup(git: &Checkout, state: &Path, scope: &Scope, id: &str, turn: &str) -> 
     let point = load(&file(state, scope, id))?
         .into_iter()
         .find(|p| {
-            !p.safety
-                && p.turn == turn
+            p.turn == turn
                 && matches!(p.oid.len(), 40 | 64)
                 && p.oid.bytes().all(|b| b.is_ascii_hexdigit())
         })
@@ -239,55 +336,74 @@ pub(crate) fn inspect(scope: &Scope, id: &str, turn: &str, policy: &GitDiffPolic
         ..Default::default()
     })
 }
-pub(crate) fn apply(
+pub(crate) fn validate(
     scope: &Scope,
+    state: &Path,
     id: &str,
     turn: &str,
-    op: &CheckpointOperation,
     policy: &GitDiffPolicy,
-    shared: bool,
-) -> io::Result<PathBuf> {
+) -> io::Result<()> {
     checkout(&scope.project, policy, |git| {
-        git.verify_root()?;
-        let point = lookup(git, &policy.state_dir, scope, id, turn)?;
-        match op {
-            CheckpointOperation::Fork => {
-                let dir = git.root.join(ox_worktree::DIR);
-                fs::create_dir_all(&dir)?;
-                if dir.canonicalize()? != dir {
-                    return Err(io::Error::other("Invalid worktree directory"));
-                }
-                let name = format!(
-                    "checkpoint-{:016x}",
-                    getrandom::u64().map_err(io::Error::other)?
-                );
-                let path = dir.join(&name);
-                git.git(&[
-                    "worktree",
-                    "add",
-                    "-b",
-                    &format!("ox/{name}"),
-                    path.to_str()
-                        .ok_or_else(|| io::Error::other("Invalid path"))?,
-                    &point.oid,
-                ])?;
-                return Ok(path);
-            }
-            CheckpointOperation::Restore { allow_shared } => {
-                if shared && !allow_shared {
-                    return Err(io::Error::other(
-                        ox_desk_core::host_protocol::SHARED_CHECKOUT_WARNING,
-                    ));
-                }
-                let safety = capture(git, scope, id, "Before file restore", true)?;
-                let current = safety.oid.clone();
-                save(git, &file(&policy.state_dir, scope, id), safety)?;
-                git.restore(&current, &point.oid)?;
-            }
-            CheckpointOperation::Conversation => {}
-        }
-        Ok(scope.project.clone())
+        lookup(git, state, scope, id, turn).map(|_| ())
     })
+}
+
+impl History {
+    pub(crate) fn apply(
+        &mut self,
+        scope: &Scope,
+        id: &str,
+        turn: &str,
+        op: &CheckpointOperation,
+        policy: &GitDiffPolicy,
+        shared: bool,
+    ) -> io::Result<(PathBuf, Option<String>)> {
+        checkout(&scope.project, policy, |git| {
+            git.verify_root()?;
+            let point = lookup(git, &policy.state_dir, scope, id, turn)?;
+            match op {
+                CheckpointOperation::Fork => {
+                    let dir = git.root.join(ox_worktree::DIR);
+                    fs::create_dir_all(&dir)?;
+                    if dir.canonicalize()? != dir {
+                        return Err(io::Error::other("Invalid worktree directory"));
+                    }
+                    let name = format!(
+                        "checkpoint-{:016x}",
+                        getrandom::u64().map_err(io::Error::other)?
+                    );
+                    let path = dir.join(&name);
+                    git.git(&[
+                        "worktree",
+                        "add",
+                        "-b",
+                        &format!("ox/{name}"),
+                        path.to_str()
+                            .ok_or_else(|| io::Error::other("Invalid path"))?,
+                        &point.oid,
+                    ])?;
+                    return Ok((path, None));
+                }
+                CheckpointOperation::Restore { allow_shared } => {
+                    if shared && !allow_shared {
+                        return Err(io::Error::other(
+                            ox_desk_core::host_protocol::SHARED_CHECKOUT_WARNING,
+                        ));
+                    }
+                    let safety = capture(git, scope, id, "Pre-rewind safety", true)?;
+                    let current = safety.oid.clone();
+                    let reference = safety.reference.clone();
+                    let path = file(&policy.state_dir, scope, id);
+                    let history = save(git, &path, safety)?;
+                    self.cache.insert(path, history);
+                    git.restore(&current, &point.oid, &reference)?;
+                    return Ok((scope.project.clone(), Some(reference)));
+                }
+                CheckpointOperation::Conversation => {}
+            }
+            Ok((scope.project.clone(), None))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -327,6 +443,8 @@ mod tests {
             "base",
         ]);
         let head = git(&["rev-parse", "HEAD"]);
+        git(&["config", "commit.gpgsign", "true"]);
+        git(&["config", "gpg.program", "/nonexistent/failing-gpg"]);
         let scope = Scope {
             project: repo.clone(),
             route: ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
@@ -354,26 +472,69 @@ mod tests {
         .unwrap();
         fs::write(repo.join("file"), "after").unwrap();
         fs::write(repo.join("extra"), "after").unwrap();
-        let inspect = inspect(&scope, "session", "turn", &policy);
-        assert!(inspect.error.is_none(), "{:?}", inspect.error);
-        assert!(inspect.files.iter().any(|f| f.diff.contains("+after")));
-        let fork = apply(
-            &scope,
-            "session",
-            "turn",
-            &CheckpointOperation::Fork,
-            &policy,
-            false,
-        )
+        let view = inspect(&scope, "session", "turn", &policy);
+        assert!(view.error.is_none(), "{:?}", view.error);
+        assert!(view.files.iter().any(|f| f.diff.contains("+after")));
+        // Inject a failure after Git writes the checkout, with the original
+        // capture deadline already spent. Rollback needs a fresh budget too.
+        checkout(&repo, &policy, |g| {
+            let safety = g.snapshot()?;
+            let target = load(&path)?[0].oid.clone();
+            let faulty = Checkout {
+                deadline: Instant::now(),
+                run: |root, index, args, remaining| {
+                    let result = results::checkpoint_git(root, index, args, remaining)?;
+                    if args[0] == "restore" && !index.with_extension("failed").exists() {
+                        fs::write(index.with_extension("failed"), "")?;
+                        return Err(io::Error::other("injected failure"));
+                    }
+                    Ok(result)
+                },
+                ..*g
+            };
+            let error = faulty
+                .restore(&safety.oid, &target, "refs/ox/checkpoints/test/safety")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("Rolled back") && error.contains("refs/ox/checkpoints/test/safety"),
+                "{error}"
+            );
+            assert_eq!(fs::read_to_string(repo.join("extra"))?, "after");
+            assert_eq!(fs::read_to_string(repo.join("file"))?, "after");
+            Ok(())
+        })
         .unwrap();
+        let mut history = History::default();
+        // Fill the history to its retention boundary. Saving the safety
+        // point must expire the same entry in memory and on disk.
+        let mut full = load(&path).unwrap();
+        for n in 1..32 {
+            let mut old = full[0].clone();
+            old.turn = format!("older-{n}");
+            old.reference = format!("refs/ox/checkpoints/test/older-{n}");
+            full.push(old);
+        }
+        ox_desk_core::state_file::write_json(&path, &full).unwrap();
+        history.cache.insert(path.clone(), full);
+        let (fork, _) = history
+            .apply(
+                &scope,
+                "session",
+                "turn",
+                &CheckpointOperation::Fork,
+                &policy,
+                false,
+            )
+            .unwrap();
         assert_eq!(fs::read_to_string(fork.join("file")).unwrap(), "before");
         assert_eq!(
             fs::read_to_string(fork.join("untracked")).unwrap(),
             "before"
         );
         assert!(!fork.join("ignored").exists());
-        let restore = |allow_shared| {
-            apply(
+        let mut restore = |allow_shared| {
+            history.apply(
                 &scope,
                 "session",
                 "turn",
@@ -384,16 +545,74 @@ mod tests {
         };
         assert!(restore(false).is_err());
         assert_eq!(fs::read_to_string(repo.join("file")).unwrap(), "after");
-        restore(true).unwrap();
+        let (_, safety) = restore(true).unwrap();
+        assert_eq!(history.cache[&path].len(), 32);
+        assert!(!history.cache[&path].iter().any(|p| p.turn == "older-31"));
+        let saved = history.cache[&path][0].clone();
+        assert_eq!(safety.as_ref(), Some(&saved.reference));
+        assert_eq!(saved.summary, "Pre-rewind safety");
+        assert!(
+            inspect(&scope, "session", &saved.turn, &policy)
+                .error
+                .is_none()
+        );
         assert_eq!(fs::read_to_string(repo.join("file")).unwrap(), "before");
         assert!(!repo.join("extra").exists());
         assert_eq!(fs::read_to_string(repo.join("ignored")).unwrap(), "private");
         assert_eq!(git(&["rev-parse", "HEAD"]), head);
         assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
+        history.begin(&scope, None, None, "failed opening", &policy);
+        let pending = history.pending[&(scope.clone(), None)]
+            .point
+            .reference
+            .clone();
+        history.cancel(&scope, None);
+        assert!(git(&["for-each-ref", &pending]).is_empty());
+        let orphan = format!(
+            "refs/ox/checkpoints/{}/1-0000000000000002",
+            digest(&scope, "opening")
+        );
+        git(&["update-ref", &orphan, &head]);
+        history.startup(&policy.state_dir, &scope, &[]);
+        assert!(git(&["for-each-ref", &orphan]).is_empty());
+        let stale = format!(
+            "refs/ox/checkpoints/{}/1-0000000000000001",
+            digest(&scope, "session")
+        );
+        git(&["update-ref", &stale, &head]);
+        let peer = policy.state_dir.join(crate::rolling::absorb::SECONDARY);
+        let peer_path = file(&peer, &scope, "session");
+        ox_host_service::private_directory(peer_path.parent().unwrap()).unwrap();
+        let mut peer_safety = saved.clone();
+        peer_safety.reference = stale.clone();
+        ox_desk_core::state_file::write_json(&peer_path, &[peer_safety]).unwrap();
+        checkout(&repo, &policy, |g| {
+            sweep(g, &policy.state_dir, &scope, "session")
+        })
+        .unwrap();
+        assert_eq!(git(&["rev-parse", &stale]), head);
+        fs::remove_file(peer_path).unwrap();
+        checkout(&repo, &policy, |g| {
+            sweep(g, &policy.state_dir, &scope, "session")
+        })
+        .unwrap();
+        assert!(git(&["for-each-ref", &stale]).is_empty());
+        let saved = history.cache[&path][0].turn.clone();
+        history
+            .apply(
+                &scope,
+                "session",
+                &saved,
+                &CheckpointOperation::Restore { allow_shared: true },
+                &policy,
+                false,
+            )
+            .unwrap();
+        assert_eq!(fs::read_to_string(repo.join("extra")).unwrap(), "after");
         let history = load(&path).unwrap();
         assert!(history[0].safety);
         assert_eq!(
-            git(&["show", &format!("{}:extra", history[0].reference)]),
+            git(&["show", &format!("{}:extra", history[1].reference)]),
             "after"
         );
         fs::write(repo.join("iroh-key.json"), "secret").unwrap();

@@ -569,28 +569,38 @@ impl Preferences {
                 ),
             ))
             .child(
-                crate::kit::col()
-                    .gap_1()
-                    .child(
-                        gpui_component::switch::Switch::new("shared-checkout-rewind")
-                            .label("Allow rewind in shared checkouts")
-                            .checked(b.allow_shared_checkout_rewind)
-                            .color(rgb(p.accent))
-                            .on_change(cx.listener(move |s, checked: &bool, _, cx| {
-                                s.save_behavior(
-                                    b,
+                self.target(
+                    p,
+                    SearchField::SharedRewind,
+                    crate::kit::col()
+                        .gap_1()
+                        .child(self.preference_choices(
+                            "Allow rewind in shared checkouts",
+                            &[
+                                (
+                                    "Off",
                                     Behavior {
-                                        allow_shared_checkout_rewind: *checked,
+                                        allow_shared_checkout_rewind: false,
                                         ..b
                                     },
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(crate::kit::small(
-                        p,
-                        "Restoring files can overwrite changes from other active sessions.",
-                    )),
+                                ),
+                                (
+                                    "On",
+                                    Behavior {
+                                        allow_shared_checkout_rewind: true,
+                                        ..b
+                                    },
+                                ),
+                            ],
+                            b,
+                            p,
+                            cx,
+                        ))
+                        .child(crate::kit::small(
+                            p,
+                            "Restoring files can overwrite changes from other active sessions.",
+                        )),
+                ),
             )
             .when(cfg!(target_os = "macos"), |view| {
                 view.child(self.target(

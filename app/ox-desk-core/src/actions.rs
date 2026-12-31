@@ -132,6 +132,7 @@ impl Store {
             && !matches!(
                 action,
                 Action::SetAccess(..)
+                    | Action::Checkpoint(..)
                     | Action::ExecuteCommand(_)
                     | Action::NativeCommand(..)
                     | Action::PaletteCommand(..)
@@ -210,7 +211,12 @@ impl Store {
                     "Only the OX session host sends a thread's items.",
                 ));
             }
-            Action::Checkpoint(..) | Action::ReadGitDiff(..) => {
+            Action::Checkpoint(..) => {
+                return Err(io::Error::other(
+                    "Turn checkpoints require the OX session host.",
+                ));
+            }
+            Action::ReadGitDiff(..) => {
                 return Err(io::Error::other(
                     "Git diff scopes require the OX session host.",
                 ));

@@ -76,8 +76,21 @@ fn diff_line_style(line: &str, p: Palette) -> (Option<u32>, Option<u32>) {
     }
 }
 
+fn working_tree_note_key(turn: Option<&str>) -> String {
+    turn.map_or_else(
+        || "git:uncommitted".into(),
+        |turn| format!("git:checkpoint:{turn}"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn checkpoint_notes_are_distinct_from_head_and_from_other_turns() {
+        use super::working_tree_note_key as key;
+        assert_ne!(key(Some("a")), key(None));
+        assert_ne!(key(Some("a")), key(Some("b")));
+    }
     use super::{Palette, diff_line_style};
 
     #[test]
@@ -116,6 +129,7 @@ pub(super) struct ReviewPane {
     pub(super) scope: ReviewScope,
     pub(super) diff_layout: DiffLayout,
     checkpoint: Option<(String, String)>,
+    pub(super) restore_target: Option<(String, String)>,
     inspecting: bool,
     branch_base: Option<String>,
     worker_job: Option<String>,
@@ -260,6 +274,7 @@ impl Workbench {
             .as_ref()
             .is_some_and(|s| s.supports_git_diff_scopes());
         let effective = if supports { next } else { ReviewScope::Turn };
+        self.review.restore_target = None;
         self.review.inspecting = false;
         self.review.scope = effective;
         self.clear_review_note(window, cx);
@@ -308,6 +323,7 @@ impl Workbench {
         };
         // A newer review may have arrived while the menu was open. Honor the
         // row the user clicked, and follow live changes when it is still latest.
+        self.review.restore_target = None;
         if latest == turn {
             self.review.pinned.remove(owner);
         } else {
@@ -327,6 +343,7 @@ impl Workbench {
             .as_ref()
             .is_some_and(|s| s.selected().and_then(|id| s.transcript(id)).is_some())
         {
+            self.review.restore_target = None;
             self.review.open = !self.review.open;
             if self.review.open {
                 let _ = self.ensure_review_note_input(window, cx);
@@ -366,6 +383,7 @@ impl Workbench {
         {
             return;
         }
+        self.review.restore_target = None;
         self.review.inspecting = false;
         self.review.scope = ReviewScope::Turn;
         self.review.pinned.insert(owner.into(), turn.into());
@@ -544,7 +562,7 @@ impl Workbench {
                         p,
                         id,
                         label,
-                        active_scope == scope,
+                        !self.review.inspecting && active_scope == scope,
                         true,
                         cx.listener(move |s, _, window, cx| {
                             s.select_review_scope(scope, window, cx);
@@ -587,6 +605,7 @@ impl Workbench {
         let pick = |at: usize| {
             let key = (owner.clone(), points[at].0.clone());
             cx.listener(move |s: &mut Self, _: &ClickEvent, _, cx| {
+                s.review.restore_target = None;
                 s.review.checkpoint = Some(key.clone());
                 cx.notify();
             })
@@ -608,6 +627,7 @@ impl Workbench {
             )));
         };
         let (turn, summary) = &points[i];
+        let safety = turn.starts_with("safety-");
         let action = |op| {
             let request = Action::Checkpoint(owner.clone(), turn.clone(), op);
             cx.listener(move |s: &mut Self, _: &ClickEvent, _, cx| s.action(cx, request.clone()))
@@ -643,10 +663,11 @@ impl Workbench {
                     .child(button(
                         p,
                         "checkpoint-close",
-                        "Close",
+                        "Hide",
                         false,
                         true,
                         cx.listener(|s, _, _, cx| {
+                            s.review.restore_target = None;
                             s.review.checkpoint = None;
                             cx.notify();
                         }),
@@ -660,7 +681,11 @@ impl Workbench {
                     .child(button(
                         p,
                         "checkpoint-inspect",
-                        "Inspect before turn",
+                        if safety {
+                            "Inspect files"
+                        } else {
+                            "Inspect before turn"
+                        },
                         false,
                         true,
                         cx.listener(|s, _, w, cx| {
@@ -672,36 +697,48 @@ impl Workbench {
                             }
                         }),
                     ))
-                    .child(button(
-                        p,
-                        "checkpoint-fork",
-                        "Fork into worktree",
-                        false,
-                        true,
-                        action(Op::Fork),
-                    )),
+                    .when(!safety, |r| {
+                        r.child(button(
+                            p,
+                            "checkpoint-fork",
+                            "Fork into worktree",
+                            false,
+                            true,
+                            action(Op::Fork),
+                        ))
+                    }),
             )
             .child(micro_label(p, "REWIND"))
             .child(small(
                 p,
-                "Continue in a new thread with the history before this turn.",
+                if safety {
+                    "Restore files without changing the conversation."
+                } else {
+                    "Continue in a new thread with the history before this turn."
+                },
             ))
             .child(
                 row()
                     .flex_wrap()
                     .gap_2()
-                    .child(button(
-                        p,
-                        "checkpoint-chat",
-                        "Conversation only",
-                        false,
-                        true,
-                        action(Op::Conversation),
-                    ))
+                    .when(!safety, |r| {
+                        r.child(button(
+                            p,
+                            "checkpoint-chat",
+                            "Conversation only",
+                            false,
+                            true,
+                            action(Op::Conversation),
+                        ))
+                    })
                     .child(crate::kit::danger_button(
                         p,
                         "checkpoint-restore",
-                        "Conversation + restore files",
+                        if safety {
+                            "Restore files"
+                        } else {
+                            "Conversation + restore files"
+                        },
                         true,
                         action(Op::Restore { allow_shared }),
                     )),
@@ -718,11 +755,11 @@ impl Workbench {
                 .text_color(rgb(p.warning)),
             );
         if !allow_shared
+            && self.review.restore_target.as_ref() == selected
             && self
                 .store
                 .as_ref()
-                .and_then(|s| s.notice())
-                .is_some_and(|n| n.contains(ox_desk_core::host_protocol::SHARED_CHECKOUT_WARNING))
+                .is_some_and(|s| s.shared_restore_refused())
         {
             controls = controls.child(crate::kit::danger_button(
                 p,
@@ -970,12 +1007,17 @@ impl Workbench {
             });
         }
 
+        let checkpoint = match &expected_req {
+            GitDiffScope::Checkpoint { turn } => Some(turn),
+            _ => None,
+        };
         let loading = git_state.is_none_or(|s| s.loading);
         let source_text = git_state
             .and_then(|s| s.view.as_ref())
             .map(|v| v.source_label.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or(match active_scope {
+                ReviewScope::Uncommitted if checkpoint.is_some() => "Checkpoint · working tree",
                 ReviewScope::Uncommitted => "Host Git · working tree vs HEAD",
                 ReviewScope::Branch => "Host Git · three-dot merge-base diff",
                 ReviewScope::Workers => "Host Git · linked worker results",
@@ -991,7 +1033,11 @@ impl Workbench {
                 .gap_2()
                 .child(Self::provenance_badge(
                     p,
-                    "HOST GIT",
+                    if checkpoint.is_some() {
+                        "CHECKPOINT"
+                    } else {
+                        "HOST GIT"
+                    },
                     source_text.to_owned(),
                 ))
                 .child(button(
@@ -1126,6 +1172,9 @@ impl Workbench {
         if view.files.is_empty() {
             if view.note.is_none() {
                 let empty_msg = match active_scope {
+                    ReviewScope::Uncommitted if checkpoint.is_some() => {
+                        "No changes since this checkpoint."
+                    }
                     ReviewScope::Uncommitted => "Working tree is clean against HEAD.",
                     ReviewScope::Branch => {
                         "No committed differences between HEAD and the base branch."
@@ -1139,7 +1188,7 @@ impl Workbench {
         }
 
         let scope_key = match active_scope {
-            ReviewScope::Uncommitted => "git:uncommitted".to_owned(),
+            ReviewScope::Uncommitted => working_tree_note_key(checkpoint.map(String::as_str)),
             ReviewScope::Branch => format!(
                 "git:branch:{}",
                 view.resolved_base.as_deref().unwrap_or("default")
@@ -1151,6 +1200,7 @@ impl Workbench {
             ReviewScope::Turn => unreachable!(),
         };
         let scope_tag = match active_scope {
+            ReviewScope::Uncommitted if checkpoint.is_some() => "Checkpoint".to_owned(),
             ReviewScope::Uncommitted => "Uncommitted".to_owned(),
             ReviewScope::Branch => format!(
                 "Branch {}...{}",

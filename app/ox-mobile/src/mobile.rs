@@ -1788,10 +1788,26 @@ impl Mobile {
             return Ok(());
         };
         let mut sends = store.unconfirmed_sends();
-        sends.retain(|s| s.thread != entry.thread || s.text != entry.text);
-        sends.push(entry);
+        sends.retain(|s| {
+            if s.thread != entry.thread {
+                return true;
+            }
+            let prior = s
+                .outbox
+                .as_ref()
+                .map(|o| o.prompt.id.as_str())
+                .unwrap_or_default();
+            match action {
+                Action::QueuePrompt(_, p) => prior != p.id,
+                _ => !prior.is_empty() || s.text != entry.text,
+            }
+        });
         let mut drafts = store.unsent_drafts();
-        drafts.retain(|(o, _)| o.as_deref() != owner);
+        if !matches!(action,Action::QueuePrompt(_,p) if p.text!=store.draft(owner) || p.contexts!=store.contexts(owner) || p.attachments!=store.draft_images(owner))
+        {
+            drafts.retain(|(o, _)| o.as_deref() != owner);
+        }
+        sends.push(entry);
         storage.flush();
         storage.write_before_send(scope, drafts, store.applied_restores(), sends)
     }
@@ -4899,6 +4915,17 @@ impl Mobile {
         {
             self.recovery.transport_closed(Instant::now());
         }
+        let continued = self.store_mut().and_then(Store::take_continued);
+        if self.screen == Screen::TurnReview {
+            if let Some((scope, session)) = continued {
+                self.open_catalog_row(scope, session, window, cx);
+            } else if was_opening
+                && let Some(selected) = self.store().and_then(Store::selected).map(str::to_owned)
+                && Some(&selected) != old_selection.as_ref()
+            {
+                self.open_thread(selected, window, cx);
+            }
+        }
         if let Some(reply) = handoff_reply {
             self.finish_handoff(reply, window, cx);
         }
@@ -6051,8 +6078,13 @@ impl Mobile {
     }
     fn submit_as(&mut self, queue: bool, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(target_os = "android")]
-        if self.android_composing {
-            return;
+        {
+            let input = self.composer.clone();
+            self.keep_composing_text(&input, window, cx);
+            if self.android_composing {
+                input.update(cx, |state, cx| state.unmark_text(window, cx));
+                self.android_composing = false;
+            }
         }
         if self.attachment_on_its_way() {
             return;
@@ -6152,6 +6184,9 @@ impl Mobile {
             }
             None => Action::Submit(owner),
         };
+        self.dispatch_submission(action, window, cx);
+    }
+    fn dispatch_submission(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(error) = self.persist_outbox(&action) {
             if let Some(store) = self.store_mut() {
                 store.clear_prepared();
@@ -9127,6 +9162,11 @@ impl Mobile {
                     .is_some_and(|s| s.composer_layer_open(self.owner())),
             home_actions: self.screen == Screen::Projects && self.overview.more_open,
             project_settings: self.screen == Screen::Project && self.projects_ui.show_settings,
+            checkpoint: self.screen == Screen::TurnReview
+                && self.turn_review.as_ref().is_some_and(|s| {
+                    s.checkpoint.is_some()
+                        && (s.inspecting || s.scope == turn_review::ReviewScope::Turn)
+                }),
             review_note: self.screen == Screen::TurnReview
                 && self
                     .turn_review
@@ -9182,6 +9222,15 @@ impl Mobile {
             // Back steps out of Project Settings first, the way its Done
             // button does, so one Back never skips the project.
             Step::ProjectSettings => self.projects_ui.show_settings = false,
+            Step::Checkpoint => {
+                if let Some(s) = &mut self.turn_review {
+                    if s.inspecting {
+                        s.set_scope(turn_review::ReviewScope::Turn);
+                    } else {
+                        s.select_checkpoint(None);
+                    }
+                }
+            }
             Step::ReviewNote => {
                 self.discard_active_review_note(window, cx);
                 window.blur(cx);
@@ -14710,8 +14759,10 @@ impl Mobile {
                                 } else {
                                     "Delivery uncertain"
                                 }
+                            } else if offline {
+                                "Offline"
                             } else {
-                                if offline { "Offline" } else { "Pending" }
+                                "Pending"
                             }
                         );
                         view.child(
@@ -14770,7 +14821,17 @@ impl Mobile {
                                                 );
                                                     return;
                                                 }
-                                                app.submit_as(queued, w, cx)
+                                                if queued {
+                                                    if let Some(action) =
+                                                        app.owner().and_then(|id| {
+                                                            app.store()?.returned_queue(id)
+                                                        })
+                                                    {
+                                                        app.dispatch_submission(action, w, cx);
+                                                    }
+                                                } else {
+                                                    app.submit_as(false, w, cx);
+                                                }
                                             }),
                                         ),
                                     )
@@ -17622,6 +17683,7 @@ impl Mobile {
             turn_review::ReviewScope::Turn
         };
         if supports_git_scopes {
+            let inspecting = self.turn_review.as_ref().unwrap().inspecting;
             let binding_for_scope = self.turn_review.as_ref().unwrap().binding.clone();
             let scope_chips =
                 turn_review::ReviewScope::ALL
@@ -17629,7 +17691,7 @@ impl Mobile {
                     .map(|(scope, chip_id, label)| {
                         let b = binding_for_scope.clone();
                         button(chip_id, label)
-                            .selected(active_scope == scope)
+                            .selected(!inspecting && active_scope == scope)
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                                 if !b.is_current(app.scope.as_ref(), app.owner(), &app.origin) {
@@ -17656,6 +17718,15 @@ impl Mobile {
             view = view.child(div().flex().flex_wrap().gap_2().children(scope_chips));
         }
 
+        if let Some(notice) = self.store().and_then(Store::notice) {
+            view = view.child(arcade::banner(
+                palette,
+                Tone::Warning,
+                "HOST",
+                notice.to_owned(),
+                cx,
+            ));
+        }
         if active_scope == turn_review::ReviewScope::Turn
             && let Some(store) = self.store()
         {
@@ -17666,7 +17737,8 @@ impl Mobile {
                 let turn = points[at].0.clone();
                 cx.listener(move |app: &mut Self, _: &gpui::ClickEvent, _, cx| {
                     if let Some(st) = &mut app.turn_review {
-                        st.checkpoint = Some(turn.clone());
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        st.select_checkpoint(Some(turn.clone()));
                     }
                     cx.notify();
                 })
@@ -17679,34 +17751,115 @@ impl Mobile {
                 let action = |op| {
                     let req = Action::Checkpoint(thread.clone(), turn.clone(), op);
                     cx.listener(move |app: &mut Self, _: &gpui::ClickEvent, w, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        if let Some(st) = &mut app.turn_review {
+                            st.restore_target = match &req {
+                                Action::Checkpoint(
+                                    owner,
+                                    turn,
+                                    Op::Restore {
+                                        allow_shared: false,
+                                    },
+                                ) => Some((owner.clone(), turn.clone())),
+                                _ => None,
+                            };
+                        }
                         app.action(req.clone(), w, cx);
                     })
                 };
                 let allow_shared = self.allow_shared_checkout_rewind;
-                view=view.child(column().gap_2()
-                    .child(arcade::status_pill(palette,Tone::Muted,format!("CHECKPOINT {} / {}",i+1,points.len()),cx))
-                    .child(div().min_w_0().truncate().child(summary.clone()))
-                    .child(div().flex().flex_wrap().gap_2()
-                    .when(i+1<points.len(),|row|row.child(button("older-checkpoint","Older").on_click(pick(i+1))))
-                    .when(i>0,|row|row.child(button("newer-checkpoint","Newer").on_click(pick(i-1))))
-                    .child(button("close-checkpoint","Close").on_click(cx.listener(|app,_,_,cx|{if let Some(s)=&mut app.turn_review{s.checkpoint=None;}cx.notify();}))))
-                    .child(button("inspect-checkpoint","Inspect before turn").on_click(cx.listener(|app,_,_,cx|{
-                        if let Some(st)=&mut app.turn_review{
-                            st.set_scope(turn_review::ReviewScope::Uncommitted);
-                            st.inspecting=true;
-                            let owner=st.binding.thread.clone();
-                            if let Some(req)=st.git_diff_request() && let Some(s)=app.store_mut(){let _=s.request_git_diff(Some(owner),req);}
-                        }
-                        cx.notify();
-                    })))
-                    .child(button("fork-checkpoint","Fork into worktree").on_click(action(Op::Fork)))
-                    .child(arcade::banner(palette,Tone::Warning,"REWIND",if allow_shared{"Shared restore enabled. Other sessions can lose edits."}else{"Continue in a new thread. Restore stops if another session shares this checkout."},cx))
-                    .child(button("rewind-chat","Conversation only").on_click(action(Op::Conversation)))
-                    .child(button("rewind-files","Conversation + restore files").danger().on_click(action(Op::Restore{allow_shared}))));
-                if !allow_shared
-                    && store.notice().is_some_and(|n| {
-                        n.contains(ox_desk_core::host_protocol::SHARED_CHECKOUT_WARNING)
+                let safety = turn.starts_with("safety-");
+                let controls = div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .when(i + 1 < points.len(), |row| {
+                        row.child(button("older-checkpoint", "Older").on_click(pick(i + 1)))
                     })
+                    .when(i > 0, |row| {
+                        row.child(button("newer-checkpoint", "Newer").on_click(pick(i - 1)))
+                    })
+                    .child(button("close-checkpoint", "Hide").on_click(cx.listener(
+                        |app, _, _, cx| {
+                            if let Some(s) = &mut app.turn_review {
+                                s.select_checkpoint(None);
+                            }
+                            cx.notify();
+                        },
+                    )));
+                let inspect = button(
+                    "inspect-checkpoint",
+                    if safety {
+                        "Inspect files"
+                    } else {
+                        "Inspect before turn"
+                    },
+                )
+                .on_click(cx.listener(|app, _, _, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    if let Some(st) = &mut app.turn_review {
+                        st.set_scope(turn_review::ReviewScope::Uncommitted);
+                        st.inspecting = true;
+                        let owner = st.binding.thread.clone();
+                        if let Some(req) = st.git_diff_request()
+                            && let Some(s) = app.store_mut()
+                        {
+                            let _ = s.request_git_diff(Some(owner), req);
+                        }
+                    }
+                    cx.notify();
+                }));
+                let warning = if allow_shared {
+                    "Shared restore enabled. Other sessions can lose edits."
+                } else if safety {
+                    "Restore files without changing the conversation."
+                } else {
+                    "Continue in a new thread. Restore stops if another session shares this checkout."
+                };
+                let restore = if safety {
+                    "Restore files"
+                } else {
+                    "Conversation + restore files"
+                };
+                let card = arcade::card(palette)
+                    .gap_2()
+                    .child(arcade::status_pill(
+                        palette,
+                        Tone::Muted,
+                        format!("CHECKPOINT {} / {}", i + 1, points.len()),
+                        cx,
+                    ))
+                    .child(div().min_w_0().truncate().child(summary.clone()))
+                    .child(controls)
+                    .child(inspect)
+                    .when(!safety, |card| {
+                        card.child(
+                            button("fork-checkpoint", "Fork into worktree")
+                                .on_click(action(Op::Fork)),
+                        )
+                    })
+                    .child(arcade::banner(
+                        palette,
+                        Tone::Warning,
+                        "REWIND",
+                        warning,
+                        cx,
+                    ))
+                    .when(!safety, |card| {
+                        card.child(
+                            button("rewind-chat", "Conversation only")
+                                .on_click(action(Op::Conversation)),
+                        )
+                    })
+                    .child(
+                        button("rewind-files", restore)
+                            .danger()
+                            .on_click(action(Op::Restore { allow_shared })),
+                    );
+                view = view.child(card);
+                if !allow_shared
+                    && st.restore_target.as_ref() == Some(&(thread.clone(), turn.clone()))
+                    && store.shared_restore_refused()
                 {
                     view = view.child(
                         button("confirm-shared-restore", "Restore shared files once")
@@ -18251,6 +18404,9 @@ impl Mobile {
             .map(|v| v.source_label.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or(match active_scope {
+                turn_review::ReviewScope::Uncommitted if state.inspecting => {
+                    "Checkpoint · working tree"
+                }
                 turn_review::ReviewScope::Uncommitted => "Host Git · working tree vs HEAD",
                 turn_review::ReviewScope::Branch => "Host Git · three-dot merge-base diff",
                 turn_review::ReviewScope::Workers => "Host Git · linked worker results",
@@ -18273,7 +18429,16 @@ impl Mobile {
                         .flex_wrap()
                         .items_center()
                         .gap_2()
-                        .child(arcade::status_pill(palette, Tone::Accent, "HOST GIT", cx))
+                        .child(arcade::status_pill(
+                            palette,
+                            Tone::Accent,
+                            if state.inspecting {
+                                "CHECKPOINT"
+                            } else {
+                                "HOST GIT"
+                            },
+                            cx,
+                        ))
                         .child(
                             div()
                                 .text_xs()
@@ -18468,6 +18633,9 @@ impl Mobile {
         if diff_view.files.is_empty() {
             if diff_view.note.is_none() {
                 let empty_msg = match active_scope {
+                    turn_review::ReviewScope::Uncommitted if state.inspecting => {
+                        "No changes since this checkpoint."
+                    }
                     turn_review::ReviewScope::Uncommitted => "Working tree is clean against HEAD.",
                     turn_review::ReviewScope::Branch => {
                         "No committed differences between HEAD and the base branch."
@@ -18487,6 +18655,7 @@ impl Mobile {
         }
 
         let scope_tag = match active_scope {
+            turn_review::ReviewScope::Uncommitted if state.inspecting => "Checkpoint".to_owned(),
             turn_review::ReviewScope::Uncommitted => "Uncommitted".to_owned(),
             turn_review::ReviewScope::Branch => format!(
                 "Branch {}...{}",

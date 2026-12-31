@@ -95,6 +95,31 @@ impl Ownership {
         })
     }
 
+    // A scoped subscription cannot see the peer's other routes. Share one
+    // advisory lock per project and engine, released automatically on exit.
+    fn occupancy(&self, project: &Path, slot: Slot) -> io::Result<File> {
+        let path = self.path(&("active-project", project, slot))?;
+        File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+    }
+    pub fn occupy(&self, project: &Path, slot: Slot) -> io::Result<File> {
+        let file = self.occupancy(project, slot)?;
+        file.lock_shared()?;
+        Ok(file)
+    }
+    pub fn peer_active(&self, project: &Path, slot: Slot) -> bool {
+        let other = match slot {
+            Slot::Primary => Slot::Secondary,
+            Slot::Secondary => Slot::Primary,
+        };
+        self.occupancy(project, other)
+            .is_ok_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+    }
+
     pub fn ensure_writer(&self, scope: &Scope, thread: &str, slot: Slot) -> io::Result<()> {
         // Without a second engine every conversation is the primary's, and a new
         // second engine starts only conversations routed to it.

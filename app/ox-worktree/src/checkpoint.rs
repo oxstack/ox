@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy)]
 pub struct Checkout<'a> {
     pub root: &'a Path,
     pub index: &'a Path,
@@ -113,6 +114,7 @@ impl Checkout<'_> {
         let tree = self.git(&["write-tree"])?;
         let oid = self.git(&[
             "commit-tree",
+            "--no-gpg-sign",
             &tree,
             "-p",
             &head,
@@ -123,7 +125,21 @@ impl Checkout<'_> {
     }
     /// The private index contains the current snapshot, including untracked files.
     /// Only touch paths in the delta. Never replace an ignored file.
-    pub fn restore(&self, current: &str, target: &str) -> io::Result<()> {
+    pub fn restore(&self, current: &str, target: &str, safety_ref: &str) -> io::Result<()> {
+        let fresh = || Self {
+            deadline: Instant::now() + Duration::from_secs(5),
+            ..*self
+        };
+        let git = fresh();
+        git.restore_inner(current, target, &fresh)
+            .map_err(|e| io::Error::other(format!("{e}. Safety snapshot: {safety_ref}")))
+    }
+    fn restore_inner(
+        &self,
+        current: &str,
+        target: &str,
+        fresh: &impl Fn() -> Self,
+    ) -> io::Result<()> {
         self.verify_root()?;
         let changes = self.git(&[
             "diff",
@@ -145,11 +161,29 @@ impl Checkout<'_> {
             }
             paths.push(name);
         }
-        for chunk in paths.chunks(32) {
-            let mut args = vec!["restore", "--worktree", "--source", target, "--"];
-            args.extend_from_slice(chunk);
-            self.git(&args)?;
+        for (i, chunk) in paths.chunks(32).enumerate() {
+            if let Err(error) = self.write_paths(target, chunk) {
+                // Git can write part of the failing chunk. Reverse the delta
+                // against the target index so additions are removed as well.
+                let rollback = fresh();
+                let mut failed = rollback.git(&["read-tree", target]).is_err();
+                for changed in paths.chunks(32).take(i + 1) {
+                    failed |= rollback.write_paths(current, changed).is_err();
+                }
+                let outcome = if failed {
+                    "Rollback incomplete"
+                } else {
+                    "Rolled back to the safety snapshot"
+                };
+                return Err(io::Error::other(format!("{error}. {outcome}")));
+            }
         }
+        Ok(())
+    }
+    fn write_paths(&self, target: &str, paths: &[&str]) -> io::Result<()> {
+        let mut args = vec!["restore", "--worktree", "--source", target, "--"];
+        args.extend_from_slice(paths);
+        self.git(&args)?;
         Ok(())
     }
 }

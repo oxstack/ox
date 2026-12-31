@@ -1596,6 +1596,60 @@ fn disconnecting_secondary_releases_in_flight_processes_and_fleet_replies() {
 }
 
 #[test]
+fn checkpoint_routing_waits_for_owner_hello_and_sees_other_routes() {
+    use super::{
+        bridge::{Route as Destination, route},
+        views::Views,
+    };
+    use ox_desk_core::actions::Action;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let pool = pool(&root, Some(backend(&root.join("s"), Slot::Secondary)));
+    let backend = pool.current().unwrap();
+    let scope = scope(&root);
+    pool.owners
+        .bind(&scope, "native", "t", Slot::Secondary)
+        .unwrap();
+    let mut views = Views::new();
+    let mut req = Client::Act {
+        id: "r".into(),
+        scope: scope.clone(),
+        approval: None,
+        action: Action::Checkpoint(
+            "t".into(),
+            "a".into(),
+            wire::CheckpointOperation::Restore {
+                allow_shared: false,
+            },
+        ),
+    };
+    for (b, connected) in [
+        (None, false),
+        (Some(&*backend), false),
+        (Some(&*backend), true),
+    ] {
+        let Destination::Refuse(frame) = route(&pool, b, connected, &mut views, &mut req).unwrap()
+        else {
+            panic!()
+        };
+        assert!(matches!(*frame,Server::Error{message,..} if message.contains("reconnecting")));
+    }
+    views.set_engine_capabilities(true, &[wire::TURN_CHECKPOINTS.into()]);
+    let active = pool.owners.occupy(&scope.project, Slot::Primary).unwrap();
+    let Destination::Refuse(frame) =
+        route(&pool, Some(&backend), true, &mut views, &mut req).unwrap()
+    else {
+        panic!()
+    };
+    assert!(matches!(*frame,Server::Error{message,..} if message==wire::SHARED_CHECKOUT_WARNING));
+    drop(active);
+    assert!(matches!(
+        route(&pool, Some(&backend), true, &mut views, &mut req).unwrap(),
+        Destination::Remote
+    ));
+}
+
+#[test]
 fn mixed_generation_git_diff_scopes_tracks_per_owner_capability_and_refuses_unsupported_engine() {
     use ox_desk_core::actions::Action;
     use ox_desk_core::host_protocol::{GIT_DIFF_SCOPES_CAPABILITY, GitDiffScope};

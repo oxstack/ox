@@ -1162,8 +1162,8 @@ static __weak OXComposer *composer;
 }
 
 - (void)send {
-    // Dictation and IMEs own marked text until UIKit commits the final edit.
-    if (_send.enabled && !_editor.markedTextRange) {
+    // Only an explicit send accepts the current IME or dictation result.
+    if (_send.enabled) {
         ox_ios_haptic(0);
         [self acceptPendingInput];
         NSString *text = _editor.text;
