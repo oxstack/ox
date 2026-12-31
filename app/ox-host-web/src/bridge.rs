@@ -6,6 +6,7 @@ use axum::extract::ws::{Message, WebSocket};
 use ox_desk_core::{
     actions::Action,
     host_protocol::{Client, Scope, Server, history_stream, history_stream::BLOCK_BYTES},
+    mentions::{valid_queue_edit, valid_uploads},
     runtime::Route,
 };
 use serde::Serialize;
@@ -109,38 +110,6 @@ async fn host_output(
 pub(crate) const MAX_CLIENT_MESSAGE_BYTES: usize =
     ox_desk_core::mentions::MAX_UPLOAD_BYTES.div_ceil(3) * 4 + 1024 * 1024;
 
-/// Bytes an attachment from this device decodes to, when it may be sent at all.
-fn upload_size(image: &ox_desk_core::mentions::ImageInput) -> Option<usize> {
-    use ox_desk_core::mentions::{ImageInput, upload_bytes, valid_upload_name};
-    match image {
-        ImageInput::Document { name, data } if valid_upload_name(name) => upload_bytes(data),
-        ImageInput::Clipboard(mime, data) => {
-            if !matches!(
-                mime.as_str(),
-                "image/png" | "image/jpeg" | "image/webp" | "image/gif"
-            ) {
-                return None;
-            }
-            upload_bytes(data.strip_prefix(&format!("data:{mime};base64,"))?)
-        }
-        // Local paths refer to files on the host, so only the host may name them.
-        ImageInput::File(_) | ImageInput::Document { .. } => None,
-    }
-}
-
-// Attach only bytes supplied by this device, within the composer's own limits,
-// so a client never selects more than the transport and the host both accept.
-fn valid_uploads(images: &[ox_desk_core::mentions::ImageInput]) -> bool {
-    use ox_desk_core::mentions::{MAX_UPLOAD_BYTES, MAX_UPLOAD_FILES};
-    !images.is_empty()
-        && images.len() <= MAX_UPLOAD_FILES
-        && images
-            .iter()
-            .try_fold(0usize, |total, image| {
-                total.checked_add(upload_size(image)?)
-            })
-            .is_some_and(|total| total <= MAX_UPLOAD_BYTES)
-}
 /// Why the bridge does not forward a project edit, for the client that sent one.
 pub(crate) const EDIT_PROJECT_SIGNED: &str = "Project edits change host settings, so they need a signed settings request. Update this app, then try again.";
 
@@ -358,6 +327,12 @@ impl Access {
             Action::Mention(_, Some(query)) if query.len() > 512 => {
                 "That mention search is too long. Shorten it and try again.".into()
             }
+            Action::QueuePrompt(_, p) if !p.valid_from_device() => {
+                "Check the follow-up's attachments, context and message length.".into()
+            }
+            Action::EditQueuedPrompt(_, id, text) if !valid_queue_edit(id, text) => {
+                "Check the follow-up's identifier and message length.".into()
+            }
             Action::SendImages(_, text, images) => {
                 if text.len() > 128 * 1024 {
                     "This message is too long to send with attachments. Shorten it and try again."
@@ -568,7 +543,14 @@ impl Access {
                     | Action::Stop(_)
                     | Action::EndSession(_)
                     | Action::ForceEndSession(_)
+                    | Action::ReorderQueuedPrompt(..)
+                    | Action::PromoteQueuedPrompt(..)
+                    | Action::RemoveQueuedPrompt(..)
                     | Action::SendText(..) => approval.is_none(),
+                    Action::QueuePrompt(_, p) => approval.is_none() && p.valid_from_device(),
+                    Action::EditQueuedPrompt(_, id, text) => {
+                        approval.is_none() && valid_queue_edit(id, text)
+                    }
                     Action::DismissNotice => approval.is_none(),
                     Action::NewDraft
                     | Action::PaletteMore
@@ -1281,6 +1263,51 @@ mod tests {
             data: "YQ==".into(),
         };
         let refused = [
+            act(
+                Action::QueuePrompt(
+                    "t".into(),
+                    ox_desk_core::mentions::QueuedPrompt {
+                        id: "q".into(),
+                        attachments: vec![ox_desk_core::mentions::ImageInput::File(
+                            "/host/private".into(),
+                        )],
+                        ..Default::default()
+                    },
+                ),
+                None,
+            ),
+            act(
+                Action::QueuePrompt(
+                    "t".into(),
+                    ox_desk_core::mentions::QueuedPrompt {
+                        id: "q".into(),
+                        text: "x".repeat(128 * 1024 + 1),
+                        ..Default::default()
+                    },
+                ),
+                None,
+            ),
+            act(
+                Action::EditQueuedPrompt("t".into(), "q".into(), "x".repeat(128 * 1024 + 1)),
+                None,
+            ),
+            act(
+                Action::QueuePrompt(
+                    "t".into(),
+                    ox_desk_core::mentions::QueuedPrompt {
+                        id: "q".into(),
+                        contexts: vec![
+                            ox_desk_core::mentions::ComposerContext::MessageQuote {
+                                role: "user".into(),
+                                excerpt: "x".into()
+                            };
+                            17
+                        ],
+                        ..Default::default()
+                    },
+                ),
+                None,
+            ),
             act(
                 Action::SendImages(None, "".into(), vec![document("../notes.pdf")]),
                 None,

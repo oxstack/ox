@@ -311,6 +311,9 @@ fn close_if_ended(result: &io::Result<Operator>, closing: &AtomicBool) {
 }
 
 impl Terminal {
+    pub(crate) fn composer_excerpt(&self) -> Option<String> {
+        self.display.composer_excerpt(self.grid.as_ref()?)
+    }
     pub(crate) fn new_session(
         client: PairedClient,
         scope: Scope,

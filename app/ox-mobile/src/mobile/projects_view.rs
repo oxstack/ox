@@ -1334,7 +1334,7 @@ impl Mobile {
         {
             self.start_thread_in = None;
             self.carry_draft = None;
-            self.creating = true;
+            self.begin_new_draft();
             self.navigate(Screen::Conversation, window, cx);
             self.refresh_conversation(window, cx);
         } else {

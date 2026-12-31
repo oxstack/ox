@@ -472,13 +472,33 @@ impl Store {
         }
         caps
     }
+    // Only the editable text and identity travel back to subscribers. A pasted
+    // document or a long diff must not be re-encoded on every state change.
+    pub fn queue_detail(
+        queues: &std::collections::BTreeMap<String, Vec<crate::mentions::QueuedPrompt>>,
+    ) -> std::collections::BTreeMap<&str, Vec<Value>> {
+        queues
+            .iter()
+            .map(|(thread, queue)| {
+                (
+                    thread.as_str(),
+                    queue
+                        .iter()
+                        .map(|p| {
+                            json!({"id":p.id,"text":p.text,"preview":p.preview(),"created_at":p.created_at})
+                        })
+                        .collect(),
+                )
+            })
+            .collect()
+    }
     fn host_detail_without_commands(&self) -> Value {
         let closed = match self.state() {
             Connection::Closed(e) => Some(e),
             _ => None,
         };
         json!({"provider":self.profile.provider,"selected":self.selected(),"error":closed,"notice":self.notice(),
-           "starting_default":self.host_start,
+           "prompt_queue":Self::queue_detail(&self.prompt_queues),"starting_default":self.host_start,
            "next_access":self.next_access(),"applied_draft_access":self.applied_access(None),"default_options":self.options(None),"schema":self.has_command_schema(),"loading_commands":self.commands_loading(),
            "commands":null,"usage":self.usage,"archived":self.archived_threads(),"mention":self.mention,
            "palette_query":self.palette_query(),"palette_more":self.palette_has_more(),"palette_error":self.palette_search_error(),"palette_rows":self.palette_rows(),
@@ -554,7 +574,10 @@ impl Store {
         let id = r.id.as_str();
         let t = self.transcript(id);
         let running = t.is_some_and(|t| t.active_turn().is_some());
-        let mut caps = vec!["open".to_owned()];
+        let mut caps = vec![
+            "open".to_owned(),
+            crate::host_protocol::PROMPT_QUEUE_CAPABILITY.into(),
+        ];
         let status = {
             if self.can_send(Some(id)) {
                 caps.push(if running { "steer" } else { "send" }.into());

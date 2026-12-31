@@ -39,6 +39,8 @@ pub(crate) fn starts_work(action: &Action) -> bool {
         action,
         Action::Submit(_)
             | Action::SendText(..)
+            | Action::QueuePrompt(..)
+            | Action::PromoteQueuedPrompt(..)
             | Action::SendImages(..)
             | Action::StartWorker(_)
             | Action::StartHandoff(_)

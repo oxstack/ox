@@ -81,6 +81,7 @@ pub(super) struct Saved {
     /// Monotonic generation bumped on every non-empty snapshot so an in-flight
     /// background deletion from an earlier generation cannot mask a newer draft.
     generation: std::cell::Cell<u64>,
+    stash_pending: std::cell::Cell<bool>,
     /// Stores the `generation` for which on-disk deletion succeeded (or an
     /// empty file was loaded). Updated only after deletion succeeds.
     empty_at: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -99,6 +100,7 @@ impl Saved {
             identity,
             path,
             generation: std::cell::Cell::new(1),
+            stash_pending: std::cell::Cell::new(false),
             empty_at: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
@@ -141,7 +143,14 @@ impl Saved {
             Some((self.path.clone(), Some(saved), generation))
         }
     }
+    fn stash(&self, store: &Store) -> ox_desk_core::mentions::PromptStash {
+        let mut stash = ox_desk_core::mentions::PromptStash::default();
+        stash.set_identity(&self.identity);
+        stash.replace(&self.scope, store.stash_entries());
+        stash
+    }
     fn save(&self, store: &Store) -> io::Result<()> {
+        self.stash(store).save(&self.path.with_extension("stash"))?;
         let Some((path, drafts, generation)) = self.snapshot(store) else {
             return Ok(());
         };
@@ -156,6 +165,13 @@ impl Saved {
         }
     }
     fn save_background(&self, store: &Store) {
+        let path = self.path.with_extension("stash");
+        let stash = self.stash(store);
+        // A write may still be waiting in the same batch when Clear is clicked.
+        let pending = self.stash_pending.replace(!stash.is_empty());
+        if !stash.is_empty() || pending || path.exists() {
+            crate::workspace_state::save_stash(path, stash);
+        }
         if let Some((path, drafts, generation)) = self.snapshot(store) {
             let on_removed = drafts
                 .is_none()

@@ -31,7 +31,12 @@ pub fn target(action: &Action) -> Target<'_> {
     use Action::*;
     match action {
         OpenCatalogRow(row) | ConfirmAliasAndResume(row) => Target::Conversation(&row.id),
-        SelectThread(id)
+        QueuePrompt(id, _)
+        | EditQueuedPrompt(id, ..)
+        | ReorderQueuedPrompt(id, ..)
+        | PromoteQueuedPrompt(id, _)
+        | RemoveQueuedPrompt(id, _)
+        | SelectThread(id)
         | GenerateTitle(id)
         | ArchiveThread(id)
         | ForkThread(id)

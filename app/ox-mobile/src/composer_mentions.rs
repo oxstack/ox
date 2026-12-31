@@ -23,6 +23,7 @@ pub(crate) struct Active {
 /// One row of a host answer, bound to the query it answered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Match {
+    pub(crate) badge: &'static str,
     /// The host-projected project-relative path, shown and inserted as text.
     pub(crate) path: String,
     /// The exact query this row answers.
@@ -53,6 +54,7 @@ pub(crate) fn matches(active: &Active, paths: &[PathBuf], limit: usize) -> Vec<M
         .filter_map(|path| path.to_str())
         .take(limit)
         .map(|path| Match {
+            badge: "FILE",
             path: path.to_owned(),
             query: active.query.clone(),
         })

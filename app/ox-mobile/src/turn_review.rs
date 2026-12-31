@@ -8,7 +8,7 @@ use ox_desk_core::{
     transcript::{item::FileChange, review::Reviews},
 };
 use sha2::{Digest as _, Sha256};
-use std::{collections::VecDeque, fmt::Write as _, sync::Arc};
+use std::{collections::VecDeque, sync::Arc};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -464,9 +464,12 @@ impl State {
         } else {
             self.range_anchor = Some(row);
             self.active_range = page.visible_range(row, row).or_else(|| {
+                let src = page.lines.get(single.rows.start).and_then(|l| l.source);
                 Some(VisibleRange {
                     rows: single.rows.clone(),
                     hunk: 0,
+                    start_line: src,
+                    end_line: src,
                     text: single.text,
                     label: format!("row {}", single.rows.start + 1),
                     partial: single.partial,
@@ -526,22 +529,26 @@ impl State {
         expected_key: &ReviewNoteKey,
         patches: &[&FileChange],
         page: &Page,
-    ) -> Option<Vec<VisibleRange>> {
+    ) -> Option<Vec<(usize, VisibleRange)>> {
         if self.note_key.as_ref() != Some(expected_key)
             || compute_patch_stamp(patches) != expected_key.patch_stamp
         {
             return None;
         }
+        let current_offset = self.open.as_ref().map_or(0, |o| o.offset);
         let mut out = Vec::with_capacity(self.staged_ranges.len() + 1);
         for staged in &self.staged_ranges {
             if !range_matches_patches(staged, patches) {
                 return None;
             }
-            out.push(staged.range.clone());
+            out.push((staged.page_offset, staged.range.clone()));
         }
         if let Some(active) = self.active_range_on(page) {
-            if !out.contains(&active) {
-                out.push(active);
+            if !out
+                .iter()
+                .any(|(off, r)| *off == current_offset && *r == active)
+            {
+                out.push((current_offset, active));
             }
         } else if self.active_range.is_some() {
             // An active range existed on this state, so failing `active_range_on(page)`
@@ -550,17 +557,54 @@ impl State {
         } else if out.is_empty()
             && let Some(line) = self.selected_line(page)
         {
-            out.push(VisibleRange {
-                rows: line.rows.clone(),
-                hunk: 0,
-                text: line.text.clone(),
-                label: format!("row {}", line.rows.start + 1),
-                partial: line.partial,
-            });
+            let src = page.lines.get(line.rows.start).and_then(|l| l.source);
+            out.push((
+                current_offset,
+                VisibleRange {
+                    rows: line.rows.clone(),
+                    hunk: 0,
+                    start_line: src,
+                    end_line: src,
+                    text: line.text.clone(),
+                    label: format!("row {}", line.rows.start + 1),
+                    partial: line.partial,
+                },
+            ));
         }
         Some(out)
     }
 
+    pub(crate) fn context(
+        &self,
+        path: &str,
+        offset: usize,
+        page: &Page,
+    ) -> Option<ox_desk_core::mentions::ComposerContext> {
+        let (rows, excerpt) = if let Some(line) = self.selected_line(page) {
+            (line.rows.clone(), line.text.clone())
+        } else {
+            (0..page.lines.len(), page.plain()?)
+        };
+        // A mixed hunk refers to the new file. Deletion-only selections
+        // refer to the old file, whose coordinates can be much larger.
+        let lines = &page.lines[rows.clone()];
+        let deleted = lines
+            .iter()
+            .all(|line| line.kind == file_change::Kind::Removed || line.source.is_none());
+        let mut numbers = lines
+            .iter()
+            .filter(|line| deleted || line.kind != file_change::Kind::Removed)
+            .filter_map(|line| line.source);
+        let first = numbers.next();
+        let last = numbers.next_back().or(first);
+        Some(ox_desk_core::mentions::ComposerContext::DiffRange {
+            path: path.into(),
+            start_line: first.unwrap_or(offset + rows.start + 1),
+            end_line: last.unwrap_or(offset + rows.end),
+            excerpt,
+            note: first.is_none().then(|| "Visible patch rows".into()),
+        })
+    }
     pub(crate) fn selected_line(&self, page: &Page) -> Option<&VisibleLine> {
         let LineSelection::Selected(line) = &self.line_selection else {
             return None;
@@ -614,76 +658,92 @@ impl State {
     }
 }
 
-/// Format one or more selected Mobile diff ranges plus an optional review note into the composer draft.
-pub(crate) fn format_review_note(
-    mut draft: String,
+/// Build `ComposerContext::DiffRange` composer context chips from one or more
+/// validated Mobile diff ranges, optional scope tag, and optional review note.
+pub(crate) fn review_contexts(
     path: &str,
     scope_tag: Option<&str>,
-    ranges: &[VisibleRange],
+    ranges: &[(usize, VisibleRange)],
     note: &str,
-) -> String {
-    if ranges.is_empty() {
-        return draft;
-    }
-    if !draft.is_empty() && !draft.ends_with("\n\n") {
-        if !draft.ends_with('\n') {
-            draft.push('\n');
-        }
-        draft.push('\n');
+    available_slots: usize,
+) -> Vec<ox_desk_core::mentions::ComposerContext> {
+    if ranges.is_empty() || available_slots == 0 {
+        return Vec::new();
     }
     let trimmed_note = note.trim();
-    let scope_suffix = scope_tag
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| format!(" [{s}]"))
-        .unwrap_or_default();
-    if ranges.len() == 1 {
-        let r = &ranges[0];
-        let fence = fence_for(&r.text);
-        let _ = writeln!(
-            draft,
-            "Review note for {path:?}{scope_suffix} ({})",
-            r.label
-        );
-        let _ = writeln!(draft, "{fence}diff");
-        draft.push_str(&r.text);
-        if !draft.ends_with('\n') {
-            draft.push('\n');
+    let scope_prefix = scope_tag.map(str::trim).filter(|s| !s.is_empty());
+    let total = ranges.len();
+    let format_meta = |range_desc: String| -> String {
+        let mut meta = match scope_prefix {
+            Some(tag) => format!("[{tag}] {range_desc}"),
+            None => range_desc,
+        };
+        if !trimmed_note.is_empty() {
+            meta.push_str(" — ");
+            meta.push_str(trimmed_note);
         }
-        let _ = writeln!(draft, "{fence}");
-    } else {
-        let _ = writeln!(
-            draft,
-            "Review note for {path:?}{scope_suffix} ({} ranges)",
-            ranges.len()
-        );
-        for (idx, r) in ranges.iter().enumerate() {
-            let fence = fence_for(&r.text);
-            let _ = writeln!(draft, "Range {} ({}):", idx + 1, r.label);
-            let _ = writeln!(draft, "{fence}diff");
-            draft.push_str(&r.text);
-            if !draft.ends_with('\n') {
-                draft.push('\n');
-            }
-            let _ = writeln!(draft, "{fence}");
-        }
-    }
-    if !trimmed_note.is_empty() {
-        let _ = writeln!(draft, "{trimmed_note}");
-    }
-    draft.push('\n');
-    draft
-}
+        meta
+    };
+    let coords = |(offset, r): &(usize, VisibleRange)| -> (usize, usize) {
+        let start = r.start_line.unwrap_or(offset + r.rows.start + 1);
+        let end = r.end_line.unwrap_or(offset + r.rows.end);
+        (start, end)
+    };
 
-fn fence_for(excerpt: &str) -> String {
-    "`".repeat(
-        excerpt
-            .split(|c| c != '`')
-            .map(str::len)
+    let individual_count = if total <= available_slots {
+        total
+    } else {
+        available_slots.saturating_sub(1)
+    };
+    let mut out = Vec::with_capacity(total.min(available_slots));
+    for (idx, item) in ranges.iter().take(individual_count).enumerate() {
+        let (start_line, end_line) = coords(item);
+        let range_desc = if total > 1 {
+            format!("Range {}/{total} ({})", idx + 1, item.1.label)
+        } else {
+            item.1.label.clone()
+        };
+        out.push(ox_desk_core::mentions::ComposerContext::DiffRange {
+            path: path.into(),
+            start_line,
+            end_line,
+            excerpt: item.1.text.clone(),
+            note: Some(format_meta(range_desc)),
+        });
+    }
+    if individual_count < total {
+        let tail = &ranges[individual_count..];
+        let start_line = tail.iter().map(|it| coords(it).0).min().unwrap_or(1);
+        let end_line = tail
+            .iter()
+            .map(|it| coords(it).1)
             .max()
-            .unwrap_or_default()
-            .saturating_add(1)
-            .max(3),
-    )
+            .unwrap_or(start_line);
+        let mut combined_excerpt = String::new();
+        let mut labels = Vec::with_capacity(tail.len());
+        for (offset, (_, r)) in tail.iter().enumerate() {
+            if offset > 0 {
+                if !combined_excerpt.ends_with('\n') {
+                    combined_excerpt.push('\n');
+                }
+                combined_excerpt.push_str("...\n");
+            }
+            combined_excerpt.push_str(&r.text);
+            labels.push(format!(
+                "Range {}/{total} ({})",
+                individual_count + offset + 1,
+                r.label
+            ));
+        }
+        out.push(ox_desk_core::mentions::ComposerContext::DiffRange {
+            path: path.into(),
+            start_line,
+            end_line,
+            excerpt: combined_excerpt,
+            note: Some(format_meta(labels.join("; "))),
+        });
+    }
+    out
 }
 
 #[derive(Clone)]
@@ -1009,6 +1069,30 @@ mod tests {
     }
 
     #[test]
+    fn selected_patch_rows_follow_hunks_across_pages() {
+        let mut state = State::new(binding());
+        let diff = "@@ -40,2 +90,2 @@\n context\n-old\n+new\n@@ -180 +210 @@\n+more";
+        let fc = FileChange::new("src/a.rs", diff);
+        let key = state
+            .note_key_for("host-1", "src/a.rs", &[&fc], None, None)
+            .unwrap();
+        state.toggle("src/a.rs");
+        state.toggle_line_selection(key);
+        let page = file_change::page([diff], 2, PAGE_LINES);
+        for (row, number) in [(0, 41), (1, 91), (3, 210)] {
+            state.select_line(page.visible_line(row).unwrap());
+            let Some(ox_desk_core::mentions::ComposerContext::DiffRange {
+                start_line,
+                end_line,
+                ..
+            }) = state.context("src/a.rs", 2, &page)
+            else {
+                panic!()
+            };
+            assert_eq!((start_line, end_line), (number, number));
+        }
+    }
+    #[test]
     fn selection_requires_its_mode_current_page_bytes_and_open_file() {
         let mut state = State::new(binding());
         let fc = FileChange::new("src/a.rs", "+before\n-next\n");
@@ -1025,6 +1109,10 @@ mod tests {
         state.toggle_line_selection(key);
         state.select_line(line.clone());
         assert_eq!(state.selected_line(&original), Some(&line));
+        assert_eq!(
+            state.context("src/a.rs", 0, &original).unwrap().excerpt(),
+            "+before"
+        );
         assert!(state.selected_line(&changed).is_none());
         state.record_copy(CopyKind::Line, true);
         assert!(state.copied(CopyKind::Line));
@@ -1234,24 +1322,28 @@ mod tests {
         state.select_row_on_page(&page, 7);
         let combined = state.validated_ranges(&key, &patches, &page).unwrap();
         assert_eq!(combined.len(), 2);
-        let formatted = format_review_note(
-            "Existing draft".into(),
+        let chips = review_contexts(
             "src/a.rs",
             Some("Branch origin/main...HEAD"),
             &combined,
             "Verify error path on mobile.",
+            ox_desk_core::mentions::MAX_QUEUE_DEPTH,
         );
+        assert_eq!(chips.len(), 2);
+        let formatted = ox_desk_core::mentions::attributed("Existing draft", &chips);
+        assert!(formatted.contains("Existing draft\n\n### Diff · src/a.rs:10-10"));
+        assert!(formatted.contains("### Diff · src/a.rs:30-31"));
         assert!(
             formatted
-                .contains("Review note for \"src/a.rs\" [Branch origin/main...HEAD] (2 ranges)")
+                .contains("[Branch origin/main...HEAD] Range 1/2 (before line 10, after line 10)")
         );
-        assert!(formatted.contains("before line 10, after line 10"));
-        assert!(formatted.contains("after lines 30-31"));
+        assert!(formatted.contains("[Branch origin/main...HEAD] Range 2/2 (after lines 30-31)"));
         assert!(formatted.contains("Verify error path on mobile."));
     }
 
     #[test]
     fn review_notes_bind_to_exact_identity_revalidate_across_pages_and_reject_refreshed_patches() {
+        use std::fmt::Write as _;
         let mut state = State::new(binding());
         state.set_scope(ReviewScope::Uncommitted);
 

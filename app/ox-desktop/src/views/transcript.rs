@@ -105,8 +105,10 @@ fn copy_message_control(
 ) -> impl IntoElement + use<> {
     let copied = crate::kit::copied_recently(&tools::message_copy_key(owner, key));
     let (owner, key) = (owner.to_owned(), key.clone());
+    let target = owner.clone();
+    let quote_key = key.clone();
     // Its place is kept, so pointing at a message moves nothing.
-    div()
+    row()
         .flex_shrink_0()
         .when(!copied, |control| {
             control
@@ -114,6 +116,39 @@ fn copy_message_control(
                 .group_hover(MESSAGE_GROUP, |s| s.opacity(1.))
                 .in_focus(|s| s.opacity(1.))
         })
+        .child(crate::kit::toolbar_button(
+            p,
+            ("quote", index),
+            "Quote in composer",
+            true,
+            cx.listener(move |s, _, _, cx| {
+                if let Some(store) = &mut s.store
+                    && let Some(entry) = store.transcript(&target).and_then(|t| t.entry(&quote_key))
+                {
+                    let role = if matches!(
+                        entry.item,
+                        ox_desk_core::transcript::item::Item::UserMessage { .. }
+                    ) {
+                        "User"
+                    } else {
+                        "Agent"
+                    };
+                    let excerpt = tools::entry_text(entry).into_owned();
+                    if excerpt.trim().is_empty() {
+                        return;
+                    }
+                    store.contexts_mut(Some(&target)).push(
+                        ox_desk_core::mentions::ComposerContext::MessageQuote {
+                            role: role.into(),
+                            excerpt,
+                        },
+                    );
+                    s.schedule_draft_save(cx);
+                    s.focus_editor_for = Some(Some(target.clone()));
+                    cx.notify();
+                }
+            }),
+        ))
         .child(
             crate::kit::icon(
                 p,

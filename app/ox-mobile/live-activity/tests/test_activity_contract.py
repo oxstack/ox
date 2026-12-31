@@ -660,8 +660,11 @@ class SessionPreviewWiringTests(unittest.TestCase):
         branch = self.mobile[start:end]
         self.assertLess(
             branch.index("self.stop_live_activity();"),
-            branch.index("self.creating = true;"),
+            branch.index("self.begin_new_draft();"),
         )
+        helper_start = self.mobile.index("fn begin_new_draft(&mut self)")
+        helper = self.mobile[helper_start : helper_start + 400]
+        self.assertIn("self.creating = true;", helper)
         self.assertNotIn("sync_live_activity", branch)
 
 

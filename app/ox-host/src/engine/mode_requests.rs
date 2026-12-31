@@ -63,6 +63,39 @@ impl Engine {
         key: String,
         error: Option<String>,
     ) -> io::Result<()> {
+        // Approval and delivery share the original promotion key, including
+        // retries from a replacement client and withdrawals after policy changes.
+        if let Some(live) = self.running.get_mut(scope)
+            && let Some(input) = live.awaiting_input.get_mut(&key)
+            && let Some((thread, _)) = &input.promotion
+        {
+            if let Some(message) = &error {
+                let input = live.awaiting_input.remove(&key).unwrap();
+                live.finish_promotion(
+                    &mut self.ledger,
+                    input.promotion.unwrap(),
+                    &PromotionResult::Rejected(message.clone()),
+                )?;
+                let frame = Server::Error {
+                    id: Some(key.clone()),
+                    message: message.clone(),
+                };
+                self.receipts.insert(
+                    scope.clone(),
+                    key,
+                    live.generation,
+                    input.digest,
+                    frame.clone(),
+                );
+                self.action_journal.observe(scope, &frame)?;
+                return self.reply(input.client, frame);
+            }
+            if !scope.route.runtime.api_only() {
+                live.store.track_promotion(thread);
+                input.native_thread = Some(thread.clone());
+            }
+            return Ok(());
+        }
         let frame = match error {
             Some(message) => Server::Error {
                 id: Some(key.clone()),
@@ -367,6 +400,10 @@ impl Engine {
                     live.store.opencode_forget_key();
                 }
                 if result.is_ok()
+                    && !self
+                        .running
+                        .get(scope)
+                        .is_some_and(|live| live.awaiting_input.contains_key(&key))
                     && matches!(
                         scope.route.runtime,
                         Runtime::Antigravity | Runtime::OpenCode | Runtime::Oxa

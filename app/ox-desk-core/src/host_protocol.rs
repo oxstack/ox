@@ -42,6 +42,8 @@ pub const OXA_VERSION: u32 = 10;
 /// `Action::ReadItems`. Version 12 sends scope and timeline details as merge patches
 /// ([`patch`]). Keep that baseline even as optional features are added.
 pub const MIN_VERSION: u32 = MERGE_PATCH_VERSION;
+/// Advertised both at hello and on the subscribed scope of the owning engine.
+pub const PROMPT_QUEUE_CAPABILITY: &str = "prompt_queue";
 /// Version 13 adds an optional client declaration after the host hello.
 pub const CLIENT_CAPABILITIES_VERSION: u32 = 13;
 pub const CLIENT_CAPABILITIES: &str = "client_capabilities";

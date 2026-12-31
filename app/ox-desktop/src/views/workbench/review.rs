@@ -12,7 +12,7 @@ use crate::{
     },
 };
 use gpui::{prelude::FluentBuilder, *};
-use gpui_component::{ActiveTheme, input::InputState, input::RopeExt, menu::PopupMenu};
+use gpui_component::{ActiveTheme, input::InputState, menu::PopupMenu};
 use ox_desk_core::{
     actions::Action,
     host_protocol::{GitDiffFile, GitDiffScope},
@@ -2008,7 +2008,6 @@ impl Workbench {
             .map(|ed| ed.read(cx).value().to_string())
             .unwrap_or_default();
         let owner = Some(key.0.clone());
-        let current_draft = store.draft(owner.as_deref());
         let effective_tag = if self.review.scope == ReviewScope::Turn
             && note_text.trim().is_empty()
             && excerpts.len() == 1
@@ -2017,29 +2016,15 @@ impl Workbench {
         } else {
             scope_tag
         };
-        let draft = patch::format_review_note(
-            current_draft.to_owned(),
-            path_label,
-            effective_tag,
-            excerpts,
-            &note_text,
-        );
-        // Preserve editor tokens and make the insertion undoable. The existing draft action
-        // also covers an unmounted editor.
-        if let Some(editor) = self.editors.get(&owner)
-            && editor.read(cx).value().as_ref() == current_draft
-        {
-            let position = editor
-                .read(cx)
-                .text()
-                .offset_to_position(current_draft.len());
-            let insertion = draft[current_draft.len()..].to_owned();
-            editor.update(cx, |input, cx| {
-                if input.marked_text_range(window, cx).is_none() {
-                    input.set_cursor_position(position, window, cx);
-                    input.insert(insertion, window, cx);
-                }
-            });
+        if let Some(store) = &mut self.store {
+            let contexts = store.contexts_mut(owner.as_deref());
+            let available = ox_desk_core::mentions::MAX_QUEUE_DEPTH.saturating_sub(contexts.len());
+            let staged =
+                patch::review_contexts(path_label, effective_tag, excerpts, &note_text, available);
+            if !staged.is_empty() {
+                contexts.extend(staged);
+                self.schedule_draft_save(cx);
+            }
         }
         self.clear_review_note(window, cx);
         // Narrow layouts show the review instead of the composer.
@@ -2048,6 +2033,6 @@ impl Workbench {
             self.review_layout_changed(cx);
         }
         self.focus_editor_for = Some(owner.clone());
-        self.action(cx, Action::DraftEdit(owner, draft));
+        cx.notify();
     }
 }

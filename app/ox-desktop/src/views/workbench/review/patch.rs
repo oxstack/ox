@@ -1,7 +1,6 @@
 //! Bound layout work even for generated single-line patches. Copy uses the original data.
 use ox_desk_core::transcript::item::FileChange;
 use std::{
-    fmt::Write,
     ops::Range,
     sync::{Arc, Weak},
 };
@@ -375,6 +374,8 @@ impl Selection {
 
 #[derive(Clone)]
 pub(super) struct Excerpt {
+    start_line: usize,
+    end_line: usize,
     pub label: String,
     file: usize,
     source: Arc<str>,
@@ -410,108 +411,97 @@ impl Excerpt {
             })
     }
 
-    pub fn append_to(&self, mut draft: String, path: &str) -> String {
-        if !draft.is_empty() && !draft.ends_with("\n\n") {
-            if !draft.ends_with('\n') {
-                draft.push('\n');
-            }
-            draft.push('\n');
+    pub fn context(&self, path: &str) -> ox_desk_core::mentions::ComposerContext {
+        ox_desk_core::mentions::ComposerContext::DiffRange {
+            path: path.into(),
+            start_line: self.start_line,
+            end_line: self.end_line,
+            excerpt: self.source[self.bytes.clone()].into(),
+            note: Some(self.label.clone()),
         }
-        let excerpt = &self.source[self.bytes.clone()];
-        // A wrapped row can start with a fence in the middle of its original line.
-        let fence = "`".repeat(
-            excerpt
-                .split(|c| c != '`')
-                .map(str::len)
-                .max()
-                .unwrap_or_default()
-                .saturating_add(1)
-                .max(3),
-        );
-        let _ = writeln!(draft, "Review context for {path:?} ({})", self.label);
-        let _ = writeln!(draft, "{fence}diff");
-        draft.push_str(excerpt);
-        if !draft.ends_with('\n') {
-            draft.push('\n');
-        }
-        let _ = writeln!(draft, "{fence}\n");
-        draft
     }
 }
 
-/// Format one or more hunk/line-range excerpts plus an optional operator review note
-/// into a clean, attributed Markdown block ready for the conversation composer.
-pub(super) fn format_review_note(
-    mut draft: String,
+/// Build `ComposerContext::DiffRange` composer context chips from one or more
+/// staged hunk/line-range excerpts, optional diff scope tag, and optional review note.
+pub(super) fn review_contexts(
     path: &str,
     scope_tag: Option<&str>,
     excerpts: &[Excerpt],
     note: &str,
-) -> String {
+    available_slots: usize,
+) -> Vec<ox_desk_core::mentions::ComposerContext> {
+    if excerpts.is_empty() || available_slots == 0 {
+        return Vec::new();
+    }
     let trimmed_note = note.trim();
-    if excerpts.len() == 1 && trimmed_note.is_empty() && scope_tag.is_none() {
-        return excerpts[0].append_to(draft, path);
+    let scope_prefix = scope_tag.map(str::trim).filter(|s| !s.is_empty());
+    if excerpts.len() == 1 && trimmed_note.is_empty() && scope_prefix.is_none() {
+        return vec![excerpts[0].context(path)];
     }
-    if !draft.is_empty() && !draft.ends_with("\n\n") {
-        if !draft.ends_with('\n') {
-            draft.push('\n');
-        }
-        draft.push('\n');
-    }
-    let scope_suffix = scope_tag
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| format!(" [{s}]"))
-        .unwrap_or_default();
-    if excerpts.len() == 1 {
-        let excerpt = &excerpts[0];
-        let body = excerpt.snippet();
-        let fence = fence_for(body);
-        let _ = writeln!(
-            draft,
-            "Review note for {path:?}{scope_suffix} ({})",
-            excerpt.label
-        );
-        let _ = writeln!(draft, "{fence}diff");
-        draft.push_str(body);
-        if !draft.ends_with('\n') {
-            draft.push('\n');
-        }
-        let _ = writeln!(draft, "{fence}");
-    } else {
-        let _ = writeln!(
-            draft,
-            "Review note for {path:?}{scope_suffix} ({} ranges)",
-            excerpts.len()
-        );
-        for (idx, excerpt) in excerpts.iter().enumerate() {
-            let body = excerpt.snippet();
-            let fence = fence_for(body);
-            let _ = writeln!(draft, "Range {} ({}):", idx + 1, excerpt.label);
-            let _ = writeln!(draft, "{fence}diff");
-            draft.push_str(body);
-            if !draft.ends_with('\n') {
-                draft.push('\n');
-            }
-            let _ = writeln!(draft, "{fence}");
-        }
-    }
-    if !trimmed_note.is_empty() {
-        let _ = writeln!(draft, "{trimmed_note}");
-    }
-    draft.push('\n');
-    draft
-}
 
-fn fence_for(excerpt: &str) -> String {
-    "`".repeat(
-        excerpt
-            .split(|c| c != '`')
-            .map(str::len)
-            .max()
-            .unwrap_or_default()
-            .saturating_add(1)
-            .max(3),
-    )
+    let total = excerpts.len();
+    let format_meta = |range_desc: String| -> String {
+        let mut meta = match scope_prefix {
+            Some(tag) => format!("[{tag}] {range_desc}"),
+            None => range_desc,
+        };
+        if !trimmed_note.is_empty() {
+            meta.push_str(" — ");
+            meta.push_str(trimmed_note);
+        }
+        meta
+    };
+
+    let individual_count = if total <= available_slots {
+        total
+    } else {
+        available_slots.saturating_sub(1)
+    };
+    let mut out = Vec::with_capacity(total.min(available_slots));
+    for (idx, excerpt) in excerpts.iter().take(individual_count).enumerate() {
+        let range_desc = if total > 1 {
+            format!("Range {}/{total} ({})", idx + 1, excerpt.label)
+        } else {
+            excerpt.label.clone()
+        };
+        out.push(ox_desk_core::mentions::ComposerContext::DiffRange {
+            path: path.into(),
+            start_line: excerpt.start_line,
+            end_line: excerpt.end_line,
+            excerpt: excerpt.snippet().into(),
+            note: Some(format_meta(range_desc)),
+        });
+    }
+    if individual_count < total {
+        let tail = &excerpts[individual_count..];
+        let start_line = tail.iter().map(|e| e.start_line).min().unwrap_or(1);
+        let end_line = tail.iter().map(|e| e.end_line).max().unwrap_or(start_line);
+        let mut combined_excerpt = String::new();
+        let mut labels = Vec::with_capacity(tail.len());
+        for (offset, excerpt) in tail.iter().enumerate() {
+            if offset > 0 {
+                if !combined_excerpt.ends_with('\n') {
+                    combined_excerpt.push('\n');
+                }
+                combined_excerpt.push_str("...\n");
+            }
+            combined_excerpt.push_str(excerpt.snippet());
+            labels.push(format!(
+                "Range {}/{total} ({})",
+                individual_count + offset + 1,
+                excerpt.label
+            ));
+        }
+        out.push(ox_desk_core::mentions::ComposerContext::DiffRange {
+            path: path.into(),
+            start_line,
+            end_line,
+            excerpt: combined_excerpt,
+            note: Some(format_meta(labels.join("; "))),
+        });
+    }
+    out
 }
 
 impl Selection {
@@ -581,6 +571,8 @@ impl Selection {
             label.push_str(" (partial line)");
         }
         Some(Excerpt {
+            start_line: after.0.or(before.0)?,
+            end_line: after.1.or(before.1)?,
             label,
             file: self.anchor.file,
             source: self.source.clone(),
@@ -613,8 +605,11 @@ mod tests {
         let excerpt = range.excerpt(&patches, &page.lines).unwrap();
         assert_eq!(excerpt.label, "before line 7, after lines 11–12");
         assert_eq!(
-            excerpt.append_to("Check the timeout".into(), "src/cache.rs"),
-            "Check the timeout\n\nReview context for \"src/cache.rs\" (before line 7, after lines 11–12)\n```diff\n-old\n+new\n+tail\n```\n\n"
+            ox_desk_core::mentions::attributed(
+                "Check the timeout",
+                &[excerpt.context("src/cache.rs")]
+            ),
+            "Check the timeout\n\n### Diff · src/cache.rs:11-12\n\n```diff\n-old\n+new\n+tail\n```\n\nNote: before line 7, after lines 11–12"
         );
         let replacement = self::file("@@ -6 +10 @@\n-old\n+different\n");
         let replacement_patches = [&replacement];
@@ -704,7 +699,7 @@ mod tests {
         let line = page.lines[2].location.as_ref().unwrap();
         let selection = Selection::select(None, line.source(&patches).clone(), line.clone());
         let excerpt = selection.excerpt(&patches, &page.lines).unwrap();
-        let text = excerpt.append_to(String::new(), "src/cache.rs");
+        let text = ox_desk_core::mentions::attributed("", &[excerpt.context("src/cache.rs")]);
         assert_eq!(excerpt.label, "after line 4 (partial line)");
         assert!(text.contains(&format!("\n{}diff\n{}\n", "`".repeat(30), "`".repeat(29))));
         assert_eq!(page.lines[3].location.as_ref().unwrap().label(), "+5");
@@ -762,19 +757,19 @@ mod tests {
             .unwrap()
             .excerpt(&patches, &p.lines)
             .unwrap();
-        let formatted = format_review_note(
-            String::new(),
+        let chips = review_contexts(
             "src/lib.rs",
             Some("Branch main...feat/review"),
             &[h1, h2],
             "Guard the error return on both helpers.",
+            ox_desk_core::mentions::MAX_QUEUE_DEPTH,
         );
-        assert!(
-            formatted
-                .contains("Review note for \"src/lib.rs\" [Branch main...feat/review] (2 ranges)")
-        );
-        assert!(formatted.contains("Range 1 ("));
-        assert!(formatted.contains("Range 2 ("));
+        assert_eq!(chips.len(), 2);
+        let formatted = ox_desk_core::mentions::attributed("", &chips);
+        assert!(formatted.contains("### Diff · src/lib.rs:1-3"));
+        assert!(formatted.contains("### Diff · src/lib.rs:10-12"));
+        assert!(formatted.contains("[Branch main...feat/review] Range 1/2 ("));
+        assert!(formatted.contains("[Branch main...feat/review] Range 2/2 ("));
         assert!(formatted.contains("Guard the error return on both helpers."));
     }
 }

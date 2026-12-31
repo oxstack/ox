@@ -1,5 +1,6 @@
 //! Apply events only to the process generation and billing route that delivered them.
 use super::*;
+use crate::store::{Promotion, PromotionResult};
 use crate::{slash::Capabilities, store::routes_thread::ModelInfo, transcript::DeltaTarget};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -29,6 +30,21 @@ impl EventState {
     }
 }
 impl Store {
+    pub(in crate::store) fn claude_pending_message(&self, owner: &str) -> Option<String> {
+        let process = self.claude().sessions.get(owner)?;
+        process
+            .first
+            .as_ref()
+            .map(|(id, _)| id.clone())
+            .or_else(|| {
+                process
+                    .events
+                    .awaiting_echo
+                    .last()
+                    .map(|(id, _, _)| id.clone())
+            })
+    }
+
     pub(in crate::store) fn claude_event(&mut self, update: Update) -> io::Result<()> {
         let Update {
             owner,
@@ -259,6 +275,18 @@ impl Store {
 
     pub(super) fn restore_claude_input(&mut self, owner: &str, p: &mut Process) {
         let mut unsent = p.events.take_awaiting_echo();
+        let promoted = matches!(self.promotions.get(owner), Some(Promotion::Claude(_)));
+        if let Some(Promotion::Claude(message)) = self.promotions.get(owner) {
+            let outcome = if p.first.as_ref().is_some_and(|(id, _)| id == message) {
+                p.first = None;
+                PromotionResult::Rejected("Claude stopped before sending the follow-up.".into())
+            } else {
+                unsent.retain(|(id, _, _)| id != message);
+                PromotionResult::Unknown
+            };
+            self.promotions
+                .insert(owner.into(), Promotion::Finished(outcome));
+        }
         if let Some((id, text)) = p.first.take() {
             let images = std::mem::take(&mut p.first_images);
             unsent.push((id, text, images));
@@ -272,7 +300,7 @@ impl Store {
                 .resume_efforts
                 .insert(owner.into(), effort);
         }
-        if !unsent.is_empty() {
+        if promoted || !unsent.is_empty() {
             self.ended_threads.insert(owner.into());
             if p.started_new {
                 self.unsaved_claude_drafts.insert(owner.into());
@@ -564,6 +592,11 @@ impl Store {
                 let display = self.claude_display(owner, scope);
                 let is_user = matches!(item, Item::UserMessage { .. });
                 if display == owner && is_user {
+                    if matches!(self.promotions.get(owner),Some(Promotion::Claude(message)) if message == &id)
+                    {
+                        self.promotions
+                            .insert(owner.into(), Promotion::Finished(PromotionResult::Accepted));
+                    }
                     let process = self.claude_mut().sessions.get_mut(owner).unwrap();
                     process
                         .events
@@ -1111,6 +1144,17 @@ impl Store {
                         self.worker_notice_receipts
                             .push(crate::store::WorkerNoticeReceipt::Rejected(notice));
                         cancelled.retain(|(id, _, _)| id != &uuid);
+                    }
+                    if let Some(Promotion::Claude(message)) = self.promotions.get(owner)
+                        && cancelled.iter().any(|(id, _, _)| id == message)
+                    {
+                        cancelled.retain(|(id, _, _)| id != message);
+                        self.promotions.insert(
+                            owner.into(),
+                            Promotion::Finished(PromotionResult::Rejected(
+                                "Claude cancelled the follow-up.".into(),
+                            )),
+                        );
                     }
                     self.restore_claude_drafts(owner, cancelled);
                 }

@@ -1028,7 +1028,24 @@ fn decode_owned(reader: impl io::Read) -> io::Result<(Owned, GateAwareMarkers)> 
     Ok((serde_json::from_value(json)?, gate_aware))
 }
 
+// Keep payloads outside ownership-v1 so a rolled-back host rewriting that
+// file cannot erase them. Only queue mutations rewrite the attachment bytes.
+pub(crate) const QUEUES: &str = "prompt-queues-v1.json";
+type Prompts = Vec<ox_desk_core::mentions::QueuedPrompt>;
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct SavedQueue {
+    scope: Scope,
+    thread: String,
+    prompts: Prompts,
+    // Written before dispatch. After an interrupted send, require an explicit
+    // decision instead of replaying a possibly accepted input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sending: Option<String>,
+}
+
 pub(crate) struct Ledger {
+    queues: Vec<SavedQueue>,
     failed: bool,
     path: PathBuf,
     sidecar: RoutineGatesSidecar,
@@ -1055,7 +1072,13 @@ impl Ledger {
             Err(e) if e.kind() == io::ErrorKind::NotFound => RoutineGatesSidecar::default(),
             Err(e) => return Err(e),
         };
+        let queues = match File::open(dir.join(QUEUES)) {
+            Ok(file) => serde_json::from_reader(BufReader::new(file))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
         Ok(Self {
+            queues,
             path,
             sidecar,
             data,
@@ -1064,6 +1087,73 @@ impl Ledger {
             simulated_crash_after_writes: None,
         })
     }
+    pub(crate) fn queue(&self, scope: &Scope, thread: &str) -> Option<&SavedQueue> {
+        self.queues
+            .iter()
+            .find(|q| &q.scope == scope && q.thread == thread)
+    }
+
+    pub(crate) fn restore_queues(&self, scope: &Scope) -> (BTreeMap<String, Prompts>, bool) {
+        let mut uncertain = false;
+        let queues = self
+            .queues
+            .iter()
+            .filter(|q| &q.scope == scope)
+            .map(|q| {
+                uncertain |= q.sending.is_some();
+                (q.thread.clone(), q.prompts.clone())
+            })
+            .collect();
+        (queues, uncertain)
+    }
+
+    pub(crate) fn save_queue(
+        &mut self,
+        scope: &Scope,
+        thread: &str,
+        prompts: &[ox_desk_core::mentions::QueuedPrompt],
+        sending: Option<String>,
+    ) -> io::Result<()> {
+        let mut queues = self.queues.clone();
+        queues.retain(|q| &q.scope != scope || q.thread != thread);
+        if !prompts.is_empty() {
+            queues.push(SavedQueue {
+                scope: scope.clone(),
+                thread: thread.into(),
+                prompts: prompts.to_vec(),
+                sending,
+            });
+        }
+        self.write_queues(queues)
+    }
+
+    pub(crate) fn merged_queues(&self, other: &Self) -> io::Result<Vec<SavedQueue>> {
+        let mut merged = self.queues.clone();
+        for queue in &other.queues {
+            match self.queue(&queue.scope, &queue.thread) {
+                None => merged.push(queue.clone()),
+                Some(ours) if ours == queue => (),
+                Some(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "Both releases hold different follow-ups for the same session.",
+                    ));
+                }
+            }
+        }
+        Ok(merged)
+    }
+
+    pub(crate) fn write_queues(&mut self, queues: Vec<SavedQueue>) -> io::Result<()> {
+        if self.queues != queues {
+            let path = self.path.with_file_name(QUEUES);
+            write_private(&path, &serde_json::to_vec(&queues)?)
+                .inspect_err(|_| self.failed = true)?;
+            self.queues = queues;
+        }
+        Ok(())
+    }
+
     pub(crate) fn failed(&self) -> bool {
         self.failed
     }
@@ -1274,6 +1364,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()?;
     fs::rename(tmp, path)?;
     Ok(())
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic(path, bytes)?;
+    sync_dir(path.parent().expect("state directory"))
 }
 
 #[cfg(test)]

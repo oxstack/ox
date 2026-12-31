@@ -1,6 +1,7 @@
 //! Reviewed actions and screen updates exchanged on the operator WebSocket.
 pub use ox_terminal_grid::{
-    CellWidth, ClientTheme, CursorShape, Grid, Position, Row, Selection, Underline, smart_case,
+    CellWidth, ClientTheme, CursorShape, Grid, Position, PromptMark, Row, Selection, Underline,
+    smart_case,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

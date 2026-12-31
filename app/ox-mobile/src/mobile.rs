@@ -339,7 +339,7 @@ impl SuggestionRow {
     fn label(&self) -> &str {
         match self {
             Self::Command(command) => &command.label,
-            Self::File(_) => "File",
+            Self::File(file) => file.badge,
         }
     }
 
@@ -347,7 +347,7 @@ impl SuggestionRow {
     fn accessibility_label(&self) -> String {
         match self {
             Self::Command(command) => format!("{}, {}", command.command, command.label),
-            Self::File(file) => format!("Insert file {}", file.path),
+            Self::File(file) => format!("Insert {} {}", file.badge, file.path),
         }
     }
 }
@@ -516,6 +516,7 @@ pub(crate) struct Mobile {
     confirm_host_removal: preferences::ConfirmHostRemoval,
     // Read on the event loop. Android must call Java from the native stack.
     phone_motion_allowed: Option<bool>,
+    queue_next: bool,
     enter_key: EnterKey,
     enter_key_back: Screen,
     conversation_back: Screen,
@@ -1166,6 +1167,7 @@ impl Mobile {
             reduce_motion,
             confirm_host_removal,
             phone_motion_allowed,
+            queue_next: preferences::queue_next(),
             enter_key,
             enter_key_back: Screen::Pair,
             conversation_back: Screen::Sessions,
@@ -1689,6 +1691,7 @@ impl Mobile {
         let drafts = session.store.unsent_drafts();
         let restored = session.store.applied_restores();
         let unconfirmed = session.store.unconfirmed_sends();
+        storage.stash(scope, &session.store);
         storage.replace_scope(scope.clone(), drafts, restored, unconfirmed);
     }
 
@@ -1727,6 +1730,7 @@ impl Mobile {
             return;
         };
         let (drafts, restored, unconfirmed) = storage.restore(scope);
+        storage.restore_stash(scope, store);
         for draft in drafts {
             if store.draft(draft.thread()).is_empty() {
                 store.edit(draft.thread(), draft.text().to_owned());
@@ -1765,6 +1769,12 @@ impl Mobile {
         storage.flush();
     }
 
+    fn begin_new_draft(&mut self) {
+        self.creating = true;
+        if let Some(store) = self.store_mut() {
+            store.reset_composer_layers();
+        }
+    }
     pub(crate) fn owner(&self) -> Option<&str> {
         if self.creating {
             None
@@ -2381,9 +2391,9 @@ impl Mobile {
                     .and_then(|id| self.store()?.transcript(id))
                     .is_some_and(|transcript| transcript.active_turn().is_some());
                 let text = self.store().map_or("", |store| store.draft(id));
-                let attachments = self
-                    .store()
-                    .is_some_and(|store| !store.draft_images(id).is_empty());
+                let attachments = self.store().is_some_and(|store| {
+                    !store.draft_images(id).is_empty() || !store.contexts(id).is_empty()
+                });
                 (true, true, self.can_submit(), running, attachments, text)
             }
             ComposerOwner::Probe => (true, false, false, false, false, self.probe_text.as_str()),
@@ -2428,6 +2438,17 @@ impl Mobile {
                 terminal,
                 can_submit,
                 running,
+                editing: !terminal
+                    && self
+                        .store()
+                        .is_some_and(|s| s.editing_prompt(self.owner()).is_some()),
+                can_attach_file: matches!(self.composer_owner, ComposerOwner::Conversation(..))
+                    && self
+                        .store()
+                        .is_some_and(|s| s.replica_can_attach_file(self.owner())),
+                queue_next: self
+                    .store()
+                    .is_some_and(|s| s.prefers_queue(self.owner(), self.queue_next)),
                 enter_sends: conversation && self.enter_key == EnterKey::Send,
                 attachments,
                 can_attach,
@@ -2521,9 +2542,11 @@ impl Mobile {
             }
             NativeAction::Submit(text) if self.screen == Screen::Conversation => {
                 let has_input = !text.trim().is_empty()
-                    || self
-                        .store()
-                        .is_some_and(|store| !store.draft_images(self.owner()).is_empty());
+                    || self.store().is_some_and(|store| {
+                        !store.draft_images(self.owner()).is_empty()
+                            || !store.contexts(self.owner()).is_empty()
+                            || store.editing_prompt(self.owner()).is_some()
+                    });
                 self.edit_conversation(text);
                 self.clear_mention_search();
                 self.composer_caret = None;
@@ -2540,6 +2563,18 @@ impl Mobile {
             }
             NativeAction::Attach(source) if self.screen == Screen::Conversation => {
                 self.pick_image(source, window, cx);
+            }
+            NativeAction::PasteText(text) if self.screen == Screen::Conversation => {
+                if !self.paste_document(&text, cx) {
+                    let owner = self.owner().map(str::to_owned);
+                    if let Some(store) = self.store_mut() {
+                        store.edit(
+                            owner.as_deref(),
+                            format!("{}{text}", store.draft(owner.as_deref())),
+                        );
+                    }
+                }
+                self.schedule_draft_save(window, cx);
             }
             NativeAction::PasteImage(image) if self.screen == Screen::Conversation => {
                 self.paste_image(image, cx);
@@ -4595,11 +4630,11 @@ impl Mobile {
                     app.creating = false;
                     app.navigate(Screen::Conversation, window, cx);
                 } else if pending_report.is_some() {
-                    app.creating = true;
+                    app.begin_new_draft();
                     app.navigate(Screen::Conversation, window, cx);
                 } else if start_thread && !from_tap {
                     // "New thread" made this folder for one new conversation.
-                    app.creating = true;
+                    app.begin_new_draft();
                     // The text on screen wins over a draft this route cached.
                     if let Some(text) = app.carry_draft.take().and_then(|moving| {
                         crate::new_thread_route::draft_plan(&moving.text).destination
@@ -5608,7 +5643,9 @@ impl Mobile {
     fn can_compose_turn(&self) -> bool {
         let owner = self.owner();
         self.store().is_some_and(|store| {
-            store.can_send(owner) && !store.sending(owner) && store.state() == &Connection::Ready
+            (store.can_send(owner) || owner.is_some_and(|id| store.can_queue(id)))
+                && !store.sending(owner)
+                && store.state() == &Connection::Ready
         })
     }
 
@@ -5656,7 +5693,7 @@ impl Mobile {
         if !commands.is_empty() {
             return commands.into_iter().map(SuggestionRow::Command).collect();
         }
-        if self.is_composer_command(text) || !self.can_mention() {
+        if self.is_composer_command(text) {
             return Vec::new();
         }
         let Some(active) = cursor.and_then(|cursor| composer_mentions::active(text, cursor)) else {
@@ -5669,10 +5706,34 @@ impl Mobile {
             return Vec::new();
         };
         let (paths, _) = store.mention_matches(self.owner(), &active.query);
-        composer_mentions::matches(&active, paths, composer_mentions::ROW_LIMIT)
-            .into_iter()
-            .map(SuggestionRow::File)
-            .collect()
+        let mut rows = composer_mentions::matches(&active, paths, composer_mentions::ROW_LIMIT);
+        let mut offset = rows.len().min(1);
+        let refs = store.references(
+            self.owner(),
+            &active.query,
+            self.hosts.iter().filter_map(|h| h.name.as_deref()),
+        );
+        for kind in ["HOST", "MODEL", "THREAD"] {
+            for (i, (path, badge)) in refs
+                .iter()
+                .filter(|(_, badge)| *badge == kind)
+                .take(composer_mentions::ROW_LIMIT)
+                .enumerate()
+            {
+                let row = composer_mentions::Match {
+                    path: path.clone(),
+                    badge,
+                    query: active.query.clone(),
+                };
+                if i == 0 {
+                    rows.insert(offset, row);
+                    offset += 1;
+                } else {
+                    rows.push(row);
+                }
+            }
+        }
+        rows.into_iter().map(SuggestionRow::File).collect()
     }
 
     /// Keep the word an Android keyboard is composing in the draft. The editor
@@ -5813,7 +5874,7 @@ impl Mobile {
                         composer_mentions::mention_row(text, caret?, &file.query, &file.path)?;
                     Some(ios_composer::Suggestion {
                         command: file.path,
-                        label: "File".into(),
+                        label: file.badge.into(),
                         insert: row.text,
                         mention: Some(ios_composer::Mention {
                             caret: row.caret,
@@ -5888,6 +5949,14 @@ impl Mobile {
         if !paths
             .iter()
             .any(|path| path.to_str() == Some(file.path.as_str()))
+            && !store
+                .references(
+                    owner.as_deref(),
+                    &file.query,
+                    self.hosts.iter().filter_map(|h| h.name.as_deref()),
+                )
+                .iter()
+                .any(|(path, badge)| *path == file.path && *badge == file.badge)
         {
             return;
         }
@@ -5916,20 +5985,57 @@ impl Mobile {
         cx.notify();
     }
 
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn add_context(
+        &mut self,
+        context: ox_desk_core::mentions::ComposerContext,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = self.owner().map(str::to_owned);
+        if let Some(store) = self.store_mut() {
+            store.contexts_mut(owner.as_deref()).push(context);
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            cx.notify();
+        }
+    }
+    fn paste_document(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        let owner = self.owner().map(str::to_owned);
+        let Some(store) = self.store_mut() else {
+            return false;
+        };
+        match store.attach_pasted_document(owner.as_deref(), text) {
+            Ok(false) => return false,
+            Ok(true) => cx.notify(),
+            Err(error) => self.failure(error, cx),
+        }
+        true
+    }
+    fn submit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.submit_as(self.queue_next, w, cx);
+    }
+    fn submit_as(&mut self, queue: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.attachment_on_its_way() {
             return;
         }
         self.image_picker.invalidate();
         let owner = self.owner().map(str::to_owned);
         let Some(store) = self.store() else { return };
+        if let Some(edit) = store.editing_prompt(owner.as_deref()) {
+            let tool = ox_desk_core::mentions::ComposerTool::Save(edit.to_owned());
+            if let Some(action) = self
+                .store_mut()
+                .and_then(|s| s.use_tool(owner.as_deref(), tool))
+            {
+                self.action(action, window, cx);
+            }
+            return;
+        }
         let draft = store.draft(owner.as_deref());
         use ox_desk_core::slash::Action as Command;
         let action = match store.parse_command(owner.as_deref(), draft) {
             Some(Command::New) => {
                 self.interrupt_tap();
                 self.stop_live_activity();
-                self.creating = true;
+                self.begin_new_draft();
                 if let Some(store) = self.store_mut() {
                     store.edit(owner.as_deref(), String::new());
                 }
@@ -5953,6 +6059,19 @@ impl Mobile {
             Some(_) => {
                 self.persist_send(owner.as_deref());
                 Action::ExecuteCommand(owner)
+            }
+            None if owner
+                .as_deref()
+                .is_some_and(|id| store.can_queue(id) && (queue || !store.can_steer(id))) =>
+            {
+                if let Some(warning) = owner.as_deref().and_then(|id| store.queue_warning(id)) {
+                    self.failure(io::Error::other(warning), cx);
+                    return;
+                }
+                let Some(action) = owner.as_deref().and_then(|id| store.queue_action(id)) else {
+                    return;
+                };
+                action
             }
             None => {
                 self.persist_send(owner.as_deref());
@@ -7020,7 +7139,7 @@ impl Mobile {
             // A YOLO-style ask for a session that does not exist yet is
             // addressed by its scope alone; it lives on the new-conversation
             // owner, so no thread is selected.
-            self.creating = true;
+            self.begin_new_draft();
         }
         self.navigate(Screen::Conversation, window, cx);
         // The rendered store must still hold the same live token and owner.
@@ -7883,6 +8002,40 @@ impl Render for Mobile {
                 .clone()
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             Screen::FindTranscript => self.find_transcript_screen(cx).into_any_element(),
+            Screen::Terminal if self.host_terminal_back == Screen::Conversation => column()
+                .size_full()
+                .child(
+                    button("terminal-add-output", "Add to composer")
+                        .min_h(px(arcade::TOUCH_TARGET))
+                        .on_click(cx.listener(|app, _, w, cx| {
+                            if let Some(excerpt) = app
+                                .host_terminal
+                                .as_ref()
+                                .and_then(|t| t.read(cx).composer_excerpt())
+                            {
+                                app.add_context(
+                                    ox_desk_core::mentions::ComposerContext::TerminalExcerpt {
+                                        command: None,
+                                        excerpt,
+                                        exit_code: None,
+                                    },
+                                    cx,
+                                );
+                                app.navigate(Screen::Conversation, w, cx);
+                            } else {
+                                app.error =
+                                    Some("Select terminal text or finish a command first.".into());
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .children(self.host_terminal.clone()),
+                )
+                .into_any_element(),
             Screen::Terminal => self
                 .host_terminal
                 .clone()
@@ -8884,6 +9037,10 @@ impl Mobile {
             access_picker: conversation && self.access_picker.belongs_to(self.owner()),
             file_preview: conversation && self.file_preview.is_open(),
             conversation_tools: conversation && self.conversation_tools_open,
+            composer: conversation
+                && self
+                    .store()
+                    .is_some_and(|s| s.composer_layer_open(self.owner())),
             home_actions: self.screen == Screen::Projects && self.overview.more_open,
             project_settings: self.screen == Screen::Project && self.projects_ui.show_settings,
             review_note: self.screen == Screen::TurnReview
@@ -8929,6 +9086,14 @@ impl Mobile {
             Step::AccessPicker => self.access_picker.close(),
             Step::FilePreview => self.close_file_preview(cx),
             Step::ConversationTools => self.conversation_tools_open = false,
+            Step::Composer => {
+                let owner = self.owner().map(str::to_owned);
+                if let Some(store) = self.store_mut() {
+                    store.dismiss_composer_layer(owner.as_deref());
+                }
+                self.flush_drafts();
+                self.refresh_conversation(window, cx);
+            }
             Step::HomeActions => self.overview.more_open = false,
             // Back steps out of Project Settings first, the way its Done
             // button does, so one Back never skips the project.
@@ -10797,7 +10962,7 @@ impl Mobile {
                     .disabled(self.recovery.refused())
                     .on_click(window.listener_for(entity, |app, _, window, cx| {
                         app.interrupt_tap();
-                        app.creating = true;
+                        app.begin_new_draft();
                         app.navigate(Screen::Conversation, window, cx);
                         app.refresh_conversation(window, cx);
                     })),
@@ -12073,6 +12238,25 @@ impl Mobile {
             .child(appearance_row)
             .child(motion_card)
             .child(enter_key_row)
+            .child(Self::settings_switch(
+                "queue-default",
+                "Queue next during a turn",
+                if self.queue_next {
+                    "Queue next · Tap Steer to send immediately."
+                } else {
+                    "Steer now · Tap Queue to wait for completion."
+                },
+                self.queue_next,
+                false,
+                palette,
+                cx.listener(|app, _: &bool, _, cx| {
+                    match preferences::save_queue_next(!app.queue_next) {
+                        Ok(()) => app.queue_next = !app.queue_next,
+                        Err(e) => app.error = Some(e.to_string()),
+                    }
+                    cx.notify();
+                }),
+            ))
             .child(self.terminal_settings(palette, cx))
             .child(worktree_card)
             .child(security_controls)
@@ -13820,7 +14004,12 @@ impl Mobile {
         let running = transcript.is_some_and(|transcript| transcript.active_turn().is_some());
         #[cfg(target_os = "android")]
         let has_input = store.is_some_and(|store| {
-            native_transcript::has_draft_input(store.draft(owner), store.draft_images(owner).len())
+            !store.contexts(owner).is_empty()
+                || store.editing_prompt(owner).is_some()
+                || native_transcript::has_draft_input(
+                    store.draft(owner),
+                    store.draft_images(owner).len(),
+                )
         });
         #[cfg(target_os = "android")]
         let can_send = self.can_submit() && has_input;
@@ -14394,6 +14583,111 @@ impl Mobile {
             .when_some(self.ask().filter(|_| !inline_review), |view, ask| {
                 view.child(self.approval(ask, window, cx))
             })
+            .when(!inline_terminal, |view| {
+                let tools = store.map(|s| s.tools(owner, true)).unwrap_or_default();
+                let alternate = owner.is_some_and(|id| {
+                    store.is_some_and(|s| {
+                        s.can_queue(id)
+                            && s.editing_prompt(owner).is_none()
+                            && s.can_steer(id)
+                            && !s.sending(owner)
+                            && (!s.draft(owner).trim().is_empty()
+                                || !s.contexts(owner).is_empty()
+                                || !s.draft_images(owner).is_empty())
+                            && s.parse_command(owner, s.draft(owner)).is_none()
+                    })
+                });
+                view.when(!tools.is_empty() || alternate, |view| {
+                    view.child(
+                        column()
+                            .id("composer-tools")
+                            .max_h(px(144.))
+                            .overflow_y_scroll()
+                            .children(tools.into_iter().enumerate().map(|(i, r)| {
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .when_some(r.preview, |line, text| {
+                                        line.child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .when(!r.expanded, |line| line.truncate())
+                                                .text_sm()
+                                                .text_color(rgb(palette.fg))
+                                                .child(text),
+                                        )
+                                    })
+                                    .children(r.actions.into_iter().enumerate().map(
+                                        |(j, (label, tool))| {
+                                            let target = owner.map(str::to_owned);
+                                            let danger =
+                                                matches!(label.as_str(), "Remove" | "Clear");
+                                            let remove = match &tool {
+                                                ox_desk_core::mentions::ComposerTool::Remove(
+                                                    index,
+                                                ) => store
+                                                    .and_then(|s| s.contexts(owner).get(*index))
+                                                    .map(|c| format!("Remove {}", c.label())),
+                                                _ => None,
+                                            };
+                                            button(
+                                                SharedString::from(format!("prompt-tool-{i}-{j}")),
+                                                label,
+                                            )
+                                            .when(danger, |b| b.danger())
+                                            .when_some(remove, |b, spoken| {
+                                                b.min_w(px(arcade::TOUCH_TARGET))
+                                                    .accessibility_label(spoken)
+                                            })
+                                            .min_h(px(arcade::TOUCH_TARGET))
+                                            .on_click(
+                                                cx.listener(move |app, _, w, cx| {
+                                                    if target.as_deref() != app.owner() {
+                                                        return;
+                                                    }
+                                                    arcade::haptics::trigger(
+                                                        arcade::haptics::Haptic::Light,
+                                                    );
+                                                    if let Some(action) =
+                                                        app.store_mut().and_then(|s| {
+                                                            s.use_tool(
+                                                                target.as_deref(),
+                                                                tool.clone(),
+                                                            )
+                                                        })
+                                                    {
+                                                        app.action(action, w, cx);
+                                                    }
+                                                    app.flush_drafts();
+                                                    app.refresh_conversation(w, cx);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        },
+                                    ))
+                            }))
+                            .when(alternate, |line| {
+                                line.child(
+                                    button(
+                                        "alternate-send",
+                                        if self.queue_next {
+                                            "Steer now"
+                                        } else {
+                                            "Queue next"
+                                        },
+                                    )
+                                    .min_h(px(arcade::TOUCH_TARGET))
+                                    .on_click(cx.listener(
+                                        |app, _, w, cx| app.submit_as(!app.queue_next, w, cx),
+                                    )),
+                                )
+                            }),
+                    )
+                })
+            })
             .children({
                 let controls: Vec<AnyElement> = self
                     .attachment_controls(cx)
@@ -14434,7 +14728,10 @@ impl Mobile {
                                 .capture_action(cx.listener(
                                     |app, _: &gpui_component::input::Paste, _, cx| {
                                         // The editor pastes text and ignores an image.
-                                        if app.paste_image(cx) {
+                                        if Self::read_clipboard(cx)
+                                            .is_some_and(|text| app.paste_document(&text, cx))
+                                            || app.paste_image(cx)
+                                        {
                                             cx.stop_propagation();
                                             // Only a paste the editor handles closes its menu.
                                             app.composer
@@ -14501,7 +14798,22 @@ impl Mobile {
                                 .when(!running || has_input, |row| {
                                     row.child(
                                         self.primary_action(
-                                            button("send", if running { "Steer" } else { "Send" }),
+                                            button(
+                                                "send",
+                                                if store.is_some_and(|s| {
+                                                    s.editing_prompt(owner).is_some()
+                                                }) {
+                                                    "Save"
+                                                } else if store.is_some_and(|s| {
+                                                    s.prefers_queue(owner, self.queue_next)
+                                                }) {
+                                                    "Queue"
+                                                } else if running {
+                                                    "Steer"
+                                                } else {
+                                                    "Send"
+                                                },
+                                            ),
                                             palette,
                                         )
                                         .disabled(!can_send)
@@ -15679,6 +15991,22 @@ impl Mobile {
             .or_else(|| self.scope.as_ref().map(|scope| scope.project.clone()))
             .unwrap_or_default();
         let link_app = entity.downgrade();
+        let quote = |role: String, text: String| {
+            let entity = entity.downgrade();
+            button(("quote", index), "Quote in composer")
+                .min_h(px(arcade::TOUCH_TARGET))
+                .on_click(move |_, _, cx| {
+                    let _ = entity.update(cx, |app, cx| {
+                        app.add_context(
+                            ox_desk_core::mentions::ComposerContext::MessageQuote {
+                                role: role.clone(),
+                                excerpt: text.clone(),
+                            },
+                            cx,
+                        )
+                    });
+                })
+        };
         let still_arriving =
             index + 1 == transcript.len() && transcript.active_turn() == Some(key.turn.as_str());
         let Item::FileChange { status, changes } = &entry.item else {
@@ -15709,8 +16037,11 @@ impl Mobile {
                             None => ("YOU".to_owned(), text, None),
                         }
                     };
-                    let copy = self
-                        .copy_part(
+                    let copy = div()
+                        .flex()
+                        .flex_wrap()
+                        .child(quote(label.clone(), text.clone()))
+                        .child(self.copy_part(
                             key,
                             CopyPart::Message,
                             "Copy",
@@ -15718,7 +16049,7 @@ impl Mobile {
                             entity,
                             window,
                             cx,
-                        )
+                        ))
                         .into_any_element();
                     div()
                         .py(px(6.))
@@ -15747,15 +16078,19 @@ impl Mobile {
                     // not worth copying, so neither gets a button.
                     let copy =
                         (!is_update && !still_arriving && !text.trim().is_empty()).then(|| {
-                            conversation_rows::copy_footer(self.copy_part(
-                                key,
-                                CopyPart::Message,
-                                "Copy",
-                                text.len(),
-                                entity,
-                                window,
-                                cx,
-                            ))
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .child(quote("Agent".into(), text.to_string()))
+                                .child(self.copy_part(
+                                    key,
+                                    CopyPart::Message,
+                                    "Copy",
+                                    text.len(),
+                                    entity,
+                                    window,
+                                    cx,
+                                ))
                         });
                     column()
                         .w_full()
@@ -16809,16 +17144,26 @@ impl Mobile {
                 .unwrap_or_default()
         };
         let owner = expected_key.thread.clone();
-        let current_draft = self
-            .store()
-            .map_or(String::new(), |s| s.draft(Some(&owner)).to_owned());
-        let next_draft =
-            turn_review::format_review_note(current_draft, path, scope_tag, &ranges, &note_text);
+        let effective_tag = if self
+            .turn_review
+            .as_ref()
+            .is_some_and(|st| st.scope == turn_review::ReviewScope::Turn)
+            && note_text.trim().is_empty()
+            && ranges.len() == 1
+        {
+            None
+        } else {
+            scope_tag
+        };
         if let Some(store) = self.store_mut() {
-            store.edit(Some(&owner), next_draft);
+            let contexts = store.contexts_mut(Some(&owner));
+            let available = ox_desk_core::mentions::MAX_QUEUE_DEPTH.saturating_sub(contexts.len());
+            let staged =
+                turn_review::review_contexts(path, effective_tag, &ranges, &note_text, available);
+            if !staged.is_empty() {
+                contexts.extend(staged);
+            }
         }
-        #[cfg(target_os = "android")]
-        self.sync_android_draft(window, cx);
         self.discard_active_review_note(window, cx);
         self.schedule_draft_save(window, cx);
         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
@@ -16940,7 +17285,7 @@ impl Mobile {
             let summary = if combined.is_empty() {
                 "Choose a start and end line in a hunk.".to_owned()
             } else if combined.len() == 1 {
-                format!("{path} · {}", combined[0].label)
+                format!("{path} · {}", combined[0].1.label)
             } else {
                 format!("{path} · {} ranges selected", combined.len())
             };
@@ -17428,6 +17773,23 @@ impl Mobile {
                     .map(|(pairing, client)| {
                         state.copy_target(path, offset, pairing, client.local_pairing_id())
                     });
+            let add = copy_target.clone().map(|target| {
+                let path = path.to_owned();
+                button(
+                    SharedString::from(format!("review-add-{index}-{offset}")),
+                    "Add to composer",
+                )
+                .min_h(px(arcade::TOUCH_TARGET))
+                .on_click(cx.listener(move |app, _, w, cx| {
+                    if let Some(page) = app.current_review_page(&target)
+                        && let Some(state) = app.turn_review.as_ref()
+                        && let Some(context) = state.context(&path, offset, &page)
+                    {
+                        app.add_context(context, cx);
+                        app.navigate(Screen::Conversation, w, cx);
+                    }
+                }))
+            });
             let copy = page.plain().zip(copy_target.clone()).map(|(text, target)| {
                 button(
                     SharedString::from(format!("review-copy-{index}-{offset}")),
@@ -17489,6 +17851,7 @@ impl Mobile {
                         .text_color(cx.theme().muted_foreground)
                         .child(format!("Page {}", offset / file_change::PAGE_LINES + 1)),
                 )
+                .children(add)
                 .children(copy)
                 .children(file_copy)
                 .children(
@@ -17997,6 +18360,30 @@ impl Mobile {
             let copy_target = pairing_and_cred
                 .as_ref()
                 .map(|(pairing, cred)| state.copy_target(path, offset, pairing, cred));
+            let add = copy_target.clone().map(|target| {
+                let path = path.to_owned();
+                let tag = scope_tag.clone();
+                button(
+                    SharedString::from(format!("git-review-add-{index}-{offset}")),
+                    "Add to composer",
+                )
+                .min_h(px(arcade::TOUCH_TARGET))
+                .on_click(cx.listener(move |app, _, w, cx| {
+                    if let Some(page) = app.current_review_page(&target)
+                        && let Some(state) = app.turn_review.as_ref()
+                        && let Some(mut context) = state.context(&path, offset, &page)
+                    {
+                        if let Some(note_slot) = context.note_mut() {
+                            *note_slot = Some(match note_slot.take() {
+                                Some(existing) => format!("[{tag}] {existing}"),
+                                None => format!("[{tag}]"),
+                            });
+                        }
+                        app.add_context(context, cx);
+                        app.navigate(Screen::Conversation, w, cx);
+                    }
+                }))
+            });
             let copy = page.plain().zip(copy_target.clone()).map(|(text, target)| {
                 button(
                     SharedString::from(format!("git-review-copy-{index}-{offset}")),
@@ -18024,6 +18411,7 @@ impl Mobile {
                         .text_color(cx.theme().muted_foreground)
                         .child(format!("Page {}", offset / file_change::PAGE_LINES + 1)),
                 )
+                .children(add)
                 .children(copy)
                 .children(
                     [

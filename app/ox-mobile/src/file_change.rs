@@ -24,6 +24,7 @@ pub(crate) enum Kind {
 pub(crate) struct Line {
     pub text: String,
     pub kind: Kind,
+    pub source: Option<usize>,
     /// The row begins a line of the patch. A row that continues a line split
     /// at [`BYTES_PER_LINE`] is `false`, so a copy can rejoin the fragments
     /// without inventing a line break inside the original line.
@@ -52,6 +53,8 @@ pub(crate) struct VisibleLine {
 pub(crate) struct VisibleRange {
     pub rows: std::ops::Range<usize>,
     pub hunk: usize,
+    pub start_line: Option<usize>,
+    pub end_line: Option<usize>,
     pub text: String,
     pub label: String,
     pub partial: bool,
@@ -135,6 +138,8 @@ impl Page {
         Some(VisibleRange {
             rows,
             hunk,
+            start_line: after.0.or(before.0),
+            end_line: after.1.or(before.1),
             text,
             label,
             partial,
@@ -190,6 +195,19 @@ pub(crate) fn has_text(diff: &str) -> bool {
     diff.bytes().any(|byte| !byte.is_ascii_whitespace())
 }
 
+fn hunk_start(header: &str) -> Option<(usize, usize)> {
+    let mut parts = header.strip_prefix("@@ -")?.split_whitespace();
+    let old = parts.next()?.split(',').next()?.parse().ok()?;
+    let new = parts
+        .next()?
+        .strip_prefix('+')?
+        .split(',')
+        .next()?
+        .parse()
+        .ok()?;
+    (parts.next()? == "@@").then_some((old, new))
+}
+
 /// At most `limit` display rows after `skip`, across the files' patches.
 /// Each raw line keeps its classification when split into display rows.
 pub(crate) fn page<'a>(
@@ -200,8 +218,31 @@ pub(crate) fn page<'a>(
     let mut lines = Vec::new();
     let mut hunk_counter = 0usize;
     for diff in patches {
+        let mut hunk_coords = None;
         let mut active_hunk: Option<(usize, HunkNumbers)> = None;
         for raw in diff.lines() {
+            let source = if raw.starts_with("@@") {
+                hunk_coords = hunk_start(raw);
+                None
+            } else if let Some((old, new)) = hunk_coords.as_mut() {
+                let number = match raw.as_bytes().first() {
+                    Some(b'-') => Some(*old),
+                    Some(b'+' | b' ') => Some(*new),
+                    _ => None,
+                };
+                if raw.starts_with(['-', ' ']) {
+                    *old = old.saturating_add(1);
+                }
+                if raw.starts_with(['+', ' ']) {
+                    *new = new.saturating_add(1);
+                }
+                if number.is_none() && !raw.starts_with('\\') {
+                    hunk_coords = None;
+                }
+                number
+            } else {
+                None
+            };
             let kind = kind(raw);
             if raw.starts_with("diff --git ") {
                 active_hunk = None;
@@ -238,6 +279,7 @@ pub(crate) fn page<'a>(
                     lines.push(Line {
                         text: rest[..end].to_owned(),
                         kind,
+                        source,
                         starts_line,
                         hunk,
                         before_line,

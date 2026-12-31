@@ -714,6 +714,32 @@ impl Workbench {
         self.focus_input(window, cx);
     }
 
+    fn add_terminal_context(&mut self, thread: &str, cx: &mut Context<Self>) {
+        let Some(panel) = self.inline_terminals.get_mut(thread) else {
+            return;
+        };
+        let Some(store) = &mut self.store else { return };
+        let text = match &panel.panel {
+            InlinePanel::Local(view) => view.read(cx).composer_excerpt(),
+            InlinePanel::Paired(view) => view.read(cx).composer_excerpt(),
+        };
+        if let Some(excerpt) = text {
+            store.contexts_mut(Some(thread)).push(
+                ox_desk_core::mentions::ComposerContext::TerminalExcerpt {
+                    command: None,
+                    excerpt,
+                    exit_code: None,
+                },
+            );
+            panel.show_composer = true;
+            self.focus_editor_for = Some(Some(thread.to_owned()));
+            self.schedule_draft_save(cx);
+        } else {
+            store.post_notice("Select output or show the last two shell prompts.");
+        }
+        cx.notify();
+    }
+
     pub(super) fn focus_inline_terminal(&self, window: &mut Window, cx: &mut App) -> bool {
         let Some(terminal) = self
             .current_inline_terminal()
@@ -786,6 +812,7 @@ impl Workbench {
         let finished = panel.finished(cx);
         let show_composer = panel.show_composer && !finished;
         let bounds = self.inline_terminal_bounds.clone();
+        let add_thread = thread.clone();
         let compose_thread = thread.clone();
         let expand_thread = thread.clone();
         let close = cx.listener(move |view, _, _, cx| {
@@ -846,6 +873,15 @@ impl Workbench {
                                 .flex_1()
                                 .truncate(),
                         )
+                        .child(crate::kit::toolbar_button(
+                            p,
+                            "terminal-add",
+                            "Add to composer",
+                            true,
+                            cx.listener(move |view, _, _, cx| {
+                                view.add_terminal_context(&add_thread, cx);
+                            }),
+                        ))
                         .when(running || show_composer, |header| {
                             header.child(button(
                                 p,

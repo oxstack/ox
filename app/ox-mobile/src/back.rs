@@ -9,6 +9,7 @@ pub(crate) struct Layers {
     pub(crate) session_actions: bool,
     pub(crate) access_picker: bool,
     pub(crate) file_preview: bool,
+    pub(crate) composer: bool,
     pub(crate) conversation_tools: bool,
     /// Home's expanded More row.
     pub(crate) home_actions: bool,
@@ -30,6 +31,7 @@ pub(crate) enum Step {
     SessionActions,
     AccessPicker,
     FilePreview,
+    Composer,
     ConversationTools,
     HomeActions,
     ProjectSettings,
@@ -49,6 +51,7 @@ pub(crate) fn next(layers: Layers, leaves_screen: bool, held: bool) -> Option<St
         (layers.access_picker, Step::AccessPicker),
         (layers.file_preview, Step::FilePreview),
         (layers.conversation_tools, Step::ConversationTools),
+        (layers.composer, Step::Composer),
         (layers.home_actions, Step::HomeActions),
         (layers.project_settings, Step::ProjectSettings),
         (layers.review_note, Step::ReviewNote),

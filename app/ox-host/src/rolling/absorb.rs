@@ -25,11 +25,14 @@ const NATIVE: [&str; 1] = ["oxa"];
 /// Whether the stopped or running engine in `other` can be taken over now.
 /// `WouldBlock` with the reason when it cannot.
 pub(crate) fn check(state: &Path, other: &Path) -> io::Result<()> {
-    if !other.join(crate::durable::LEDGER).exists() {
+    if !other.join(crate::durable::LEDGER).exists() && !other.join(crate::durable::QUEUES).exists()
+    {
         return Ok(());
     }
-    let mut ours = Ledger::open(state)?.data;
-    ours.absorb(Ledger::open(other)?.data).map_err(blocked)?;
+    let mut ours = Ledger::open(state)?;
+    let theirs = Ledger::open(other)?;
+    ours.merged_queues(&theirs)?;
+    ours.data.absorb(theirs.data).map_err(blocked)?;
     for dir in NATIVE {
         if let Some(path) = conflict(&other.join(dir), &state.join(dir))? {
             return Err(blocked(format!(
@@ -83,12 +86,14 @@ fn conflict(from: &Path, to: &Path) -> io::Result<Option<PathBuf>> {
 /// Merge the stopped engine's state in `other` into the primary's `state`.
 /// `WouldBlock` when that engine holds work another host waits on.
 pub(crate) fn merge(state: &Path, other: &Path) -> io::Result<()> {
-    if !other.join(crate::durable::LEDGER).exists() {
+    if !other.join(crate::durable::LEDGER).exists() && !other.join(crate::durable::QUEUES).exists()
+    {
         return Ok(());
     }
     check(state, other)?;
     let theirs = Ledger::open(other)?;
     let mut ours = Ledger::open(state)?;
+    let queues = ours.merged_queues(&theirs)?;
     let mut merged = ours.data.clone();
     merged.absorb(theirs.data).map_err(blocked)?;
     // Conversations' native storage first: a listed conversation always has it.
@@ -96,6 +101,7 @@ pub(crate) fn merge(state: &Path, other: &Path) -> io::Result<()> {
         copy_missing(&other.join(dir), &state.join(dir))?;
     }
     ours.change(|data| *data = merged)?;
+    ours.write_queues(queues)?;
     // A committed move whose destination was away resumes from its bundle.
     for dir in [
         "action-receipts-v1",
@@ -265,6 +271,102 @@ mod tests {
             .collect();
         found.sort();
         found
+    }
+
+    #[test]
+    fn queue_only_takeover_checks_conflicts_before_writing() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let other = state.join(SECONDARY);
+        fs::create_dir_all(&other).unwrap();
+        let route = serde_json::from_value(scope("/a")).unwrap();
+        let save = |dir: &Path, text: &str| {
+            Ledger::open(dir)
+                .unwrap()
+                .save_queue(
+                    &route,
+                    "t",
+                    &[ox_desk_core::mentions::QueuedPrompt {
+                        id: "q".into(),
+                        text: text.into(),
+                        ..Default::default()
+                    }],
+                    None,
+                )
+                .unwrap();
+        };
+        save(&other, "secondary");
+        assert!(!other.join(crate::durable::LEDGER).exists());
+        check(state, &other).unwrap();
+        merge(state, &other).unwrap();
+        let read = || {
+            Ledger::open(state).unwrap().restore_queues(&route).0["t"][0]
+                .text
+                .clone()
+        };
+        assert_eq!(read(), "secondary");
+        save(state, "primary");
+        for result in [check(state, &other), merge(state, &other)] {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        }
+        assert_eq!(read(), "primary");
+    }
+
+    #[test]
+    fn prompt_queues_survive_legacy_rewrites_and_interrupted_takeover() {
+        use ox_desk_core::mentions::QueuedPrompt;
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let other = state.join(SECONDARY);
+        let route = serde_json::from_value(scope("/a")).unwrap();
+        let legacy = |id| {
+            let mut row = session(id);
+            row["worker"] = json!(false);
+            json!({"scopes":[{"scope": scope("/a"), "sessions":[row],"pending":[]}],"reserved":4096})
+        };
+        let prompt = |id: &str| QueuedPrompt {
+            id: id.into(),
+            text: format!("for {id}"),
+            ..Default::default()
+        };
+        for (dir, thread) in [(state, "p"), (other.as_path(), "s")] {
+            ledger(dir, legacy(thread));
+            let mut db = Ledger::open(dir).unwrap();
+            assert_eq!(db.restore_queues(&route), (Default::default(), false));
+            assert_eq!(
+                serde_json::to_value(&db.data.scopes[0]).unwrap(),
+                legacy(thread)["scopes"][0]
+            );
+            db.save_queue(
+                &route,
+                thread,
+                &[prompt(thread)],
+                (thread == "s").then(|| thread.into()),
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read_to_string(dir.join(crate::durable::LEDGER)).unwrap(),
+                legacy(thread).to_string()
+            );
+            // A rolled-back host knows only the original ownership file.
+            ledger(dir, legacy(thread));
+        }
+        check(state, &other).unwrap();
+        for _ in 0..2 {
+            merge(state, &other).unwrap();
+            let (queues, uncertain) = Ledger::open(state).unwrap().restore_queues(&route);
+            assert!(uncertain);
+            assert_eq!(queues.len(), 2);
+            assert_eq!(queues["p"], [prompt("p")]);
+            assert_eq!(queues["s"], [prompt("s")]);
+        }
+        finish(state).unwrap();
+        let mut db = Ledger::open(state).unwrap();
+        db.save_queue(&route, "p", &[], None).unwrap();
+        merge(state, &other).unwrap();
+        let (queues, _) = Ledger::open(state).unwrap().restore_queues(&route);
+        assert_eq!(queues.len(), 1);
+        assert_eq!(queues["s"], [prompt("s")]);
     }
 
     #[test]
