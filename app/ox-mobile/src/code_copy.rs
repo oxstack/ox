@@ -119,6 +119,18 @@ pub(crate) fn scoped_key(
     format!("code-copy:{hash:016x}")
 }
 
+/// Quoting and copying a message share the expiry behavior, never the confirmation.
+pub(crate) fn quote_key(
+    origin: &str,
+    owner: &str,
+    key: &ox_desk_core::transcript::ItemKey,
+) -> String {
+    format!(
+        "quote:{}",
+        scoped_key(origin, owner, &key.turn, &key.item, None, "")
+    )
+}
+
 #[derive(Default)]
 struct FeedbackStore {
     entries: HashMap<String, (CopyState, Instant)>,
@@ -195,6 +207,10 @@ mod gpui_impl {
         } else {
             CopyState::Failed
         };
+        record_feedback(key, outcome, cx);
+    }
+
+    pub(crate) fn record_feedback(key: String, outcome: CopyState, cx: &mut App) {
         let now = Instant::now();
         feedback()
             .lock()
@@ -284,9 +300,26 @@ mod gpui_impl {
                 palette.error,
             ),
         };
+        quiet_action(
+            id,
+            Icon::new(icon).size(px(13.)).text_color(rgb(color)),
+            label,
+            spoken,
+            color,
+        )
+    }
+
+    pub(crate) fn quiet_action(
+        id: impl Into<gpui::ElementId>,
+        icon: impl gpui::IntoElement,
+        label: &'static str,
+        spoken: impl Into<SharedString>,
+        color: u32,
+    ) -> Button {
         Button::new(id)
             .ghost()
             .compact()
+            .flex_shrink_0()
             .min_h(px(arcade::TOUCH_TARGET))
             .min_w(px(arcade::TOUCH_TARGET))
             .px(px(8.))
@@ -298,7 +331,7 @@ mod gpui_impl {
                     .gap(px(5.))
                     .text_xs()
                     .text_color(rgb(color))
-                    .child(Icon::new(icon).size(px(13.)).text_color(rgb(color)))
+                    .child(icon)
                     .child(label),
             )
     }
@@ -371,7 +404,9 @@ mod gpui_impl {
 }
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
-pub(crate) use gpui_impl::{action_pill, copy_pill, copy_text, quiet_copy, state};
+pub(crate) use gpui_impl::{
+    action_pill, copy_pill, copy_text, quiet_action, quiet_copy, record_feedback, state,
+};
 
 #[cfg(test)]
 mod tests {
@@ -405,6 +440,32 @@ mod tests {
             base,
             scoped_key("https://a", "t1", "turn-1", "item-1", Some((24, 34)), code)
         );
+    }
+
+    #[test]
+    fn quote_feedback_is_local_to_the_message_and_independent_of_copy() {
+        let item = ox_desk_core::transcript::ItemKey {
+            turn: "turn".into(),
+            item: "item".into(),
+        };
+        let key = quote_key("host", "thread", &item);
+        let copy = scoped_key(
+            "host",
+            "thread",
+            &item.turn,
+            &item.item,
+            None,
+            crate::conversation_view::CopyPart::Message.key(),
+        );
+        let mut store = FeedbackStore::default();
+        let now = Instant::now();
+        store.record_at(key.clone(), CopyState::Copied, now);
+        assert_eq!(store.state_at(&copy, now), CopyState::Idle);
+        assert_eq!(
+            store.state_at(&quote_key("host", "other", &item), now),
+            CopyState::Idle
+        );
+        assert_eq!(store.state_at(&key, now + FEEDBACK_FOR), CopyState::Idle);
     }
 
     #[test]

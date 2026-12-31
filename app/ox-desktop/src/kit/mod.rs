@@ -181,10 +181,22 @@ pub fn toolbar_button(
     enabled: bool,
     click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Button {
+    let label = label.into();
+    toolbar_content(p, id, label.clone(), enabled, click).label(label)
+}
+
+/// A toolbar button with custom content and a spoken label.
+pub fn toolbar_content(
+    p: Palette,
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    enabled: bool,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
     let (id, label) = (id.into(), label.into());
     let button = Button::new(id.clone())
         .ghost()
-        .label(label.clone())
+        .accessibility_label(label.clone())
         .h(px(ICON_SIZE))
         .px(px(SPACE_S))
         .rounded(px(CONTROL_RADIUS))
@@ -537,6 +549,10 @@ fn copy_feedback() -> &'static Mutex<HashMap<String, Instant>> {
 
 /// Whether `key` was copied recently enough to still show "Copied ✓".
 pub fn copied_recently(key: &str) -> bool {
+    action_recently(key)
+}
+
+pub fn action_recently(key: &str) -> bool {
     copied_recently_at(key, Instant::now())
 }
 
@@ -552,6 +568,10 @@ fn copied_recently_at(key: &str, now: Instant) -> bool {
 /// [`COPIED_FOR`]. The timer refreshes every window so the label reverts even
 /// when nothing else redrew.
 pub fn mark_copied(key: impl Into<String>, cx: &mut App) {
+    mark_action(key, cx);
+}
+
+pub fn mark_action(key: impl Into<String>, cx: &mut App) {
     let key = key.into();
     let now = Instant::now();
     copy_feedback()

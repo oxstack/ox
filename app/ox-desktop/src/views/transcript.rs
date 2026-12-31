@@ -88,15 +88,20 @@ fn is_far(list: &ListState) -> bool {
     viewport > px(0.) && above_bottom(list) > viewport * FAR
 }
 
-/// Shows a message's Copy control while the pointer is over the message.
+/// Shows a message's actions while the pointer is over the message.
 const MESSAGE_GROUP: &str = "message";
 
-/// Who wrote a message, with its Copy control at the far end.
-fn byline(author: Div, copy: impl IntoElement) -> Div {
-    row().justify_between().child(author).child(copy)
+/// Who wrote a message, with its actions at the far end.
+fn byline(author: Div, actions: impl IntoElement) -> Div {
+    row()
+        .min_w_0()
+        .flex_wrap()
+        .justify_between()
+        .child(author)
+        .child(actions)
 }
 
-fn copy_message_control(
+fn message_actions(
     store: &ox_desk_core::store::Store,
     p: Palette,
     owner: &str,
@@ -104,7 +109,12 @@ fn copy_message_control(
     key: &ItemKey,
     cx: &Context<Workbench>,
 ) -> impl IntoElement + use<> {
-    let copied = crate::kit::copied_recently(&tools::message_copy_key(owner, key));
+    use ox_desk_core::cartridge::{QUOTE_PIXELS, SIDE_CHAT_PIXELS};
+    let copy_key = tools::message_copy_key(owner, key);
+    let copied = crate::kit::copied_recently(&copy_key);
+    let feedback = format!("quote:{copy_key}");
+    let quoted = crate::kit::action_recently(&feedback);
+    let ink = if quoted { p.success } else { p.muted };
     let (owner, key) = (owner.to_owned(), key.clone());
     let target = owner.clone();
     let quote_key = key.clone();
@@ -112,75 +122,100 @@ fn copy_message_control(
     let side_owner = owner.clone();
     // Its place is kept, so pointing at a message moves nothing.
     row()
-        .flex_shrink_0()
-        .when(!copied, |control| {
+        .min_w_0()
+        .flex_wrap()
+        .when(!copied && !quoted, |control| {
             control
                 .opacity(0.)
                 .group_hover(MESSAGE_GROUP, |s| s.opacity(1.))
                 .in_focus(|s| s.opacity(1.))
         })
+        .child(
+            crate::kit::toolbar_content(
+                p,
+                ("quote", index),
+                "Quote in composer",
+                true,
+                cx.listener(move |s, _, _, cx| {
+                    if let Some(store) = &mut s.store
+                        && let Some(entry) =
+                            store.transcript(&target).and_then(|t| t.entry(&quote_key))
+                    {
+                        let role = if matches!(
+                            entry.item,
+                            ox_desk_core::transcript::item::Item::UserMessage { .. }
+                        ) {
+                            "User"
+                        } else {
+                            "Agent"
+                        };
+                        let excerpt = tools::entry_text(entry).into_owned();
+                        if excerpt.trim().is_empty() {
+                            return;
+                        }
+                        store.contexts_mut(Some(&target)).push(
+                            ox_desk_core::mentions::ComposerContext::MessageQuote {
+                                role: role.into(),
+                                excerpt,
+                            },
+                        );
+                        s.schedule_draft_save(cx);
+                        s.focus_editor_for = Some(Some(target.clone()));
+                        crate::kit::mark_action(feedback.clone(), cx);
+                        cx.notify();
+                    }
+                }),
+            )
+            .tooltip("Quote in composer")
+            .child(
+                row()
+                    .gap(px(5.))
+                    .text_color(rgb(ink))
+                    .child(crate::activity::pixel_icon(
+                        QUOTE_PIXELS,
+                        if quoted { ink } else { p.accent },
+                    ))
+                    .child(if quoted { "Quoted" } else { "Quote" }),
+            ),
+        )
         .when(
             store.has_capability(&owner, ox_desk_core::host_protocol::SIDE_CHAT_CAPABILITY),
             |v| {
-                v.child(crate::kit::toolbar_button(
-                    p,
-                    ("side-message", index),
-                    "Ask in side chat",
-                    true,
-                    cx.listener(move |s, _, w, cx| {
-                        if let Some(entry) = s
-                            .store
-                            .as_ref()
-                            .and_then(|store| store.transcript(&side_owner))
-                            .and_then(|t| t.entry(&side_key))
-                        {
-                            let excerpt = tools::entry_text(entry).into_owned();
-                            s.ask_beside(
-                                ox_desk_core::side_chat::SideChatAnchor::Message {
-                                    turn_id: side_key.turn.clone(),
-                                    excerpt,
-                                },
-                                w,
-                                cx,
-                            );
-                        }
-                    }),
-                ))
+                v.child(
+                    crate::kit::toolbar_content(
+                        p,
+                        ("side-message", index),
+                        "Ask in side chat",
+                        true,
+                        cx.listener(move |s, _, w, cx| {
+                            if let Some(entry) = s
+                                .store
+                                .as_ref()
+                                .and_then(|store| store.transcript(&side_owner))
+                                .and_then(|t| t.entry(&side_key))
+                            {
+                                let excerpt = tools::entry_text(entry).into_owned();
+                                s.ask_beside(
+                                    ox_desk_core::side_chat::SideChatAnchor::Message {
+                                        turn_id: side_key.turn.clone(),
+                                        excerpt,
+                                    },
+                                    w,
+                                    cx,
+                                );
+                            }
+                        }),
+                    )
+                    .tooltip("Ask in side chat")
+                    .child(
+                        row()
+                            .gap(px(5.))
+                            .child(crate::activity::pixel_icon(SIDE_CHAT_PIXELS, p.muted))
+                            .child("Side chat"),
+                    ),
+                )
             },
         )
-        .child(crate::kit::toolbar_button(
-            p,
-            ("quote", index),
-            "Quote in composer",
-            true,
-            cx.listener(move |s, _, _, cx| {
-                if let Some(store) = &mut s.store
-                    && let Some(entry) = store.transcript(&target).and_then(|t| t.entry(&quote_key))
-                {
-                    let role = if matches!(
-                        entry.item,
-                        ox_desk_core::transcript::item::Item::UserMessage { .. }
-                    ) {
-                        "User"
-                    } else {
-                        "Agent"
-                    };
-                    let excerpt = tools::entry_text(entry).into_owned();
-                    if excerpt.trim().is_empty() {
-                        return;
-                    }
-                    store.contexts_mut(Some(&target)).push(
-                        ox_desk_core::mentions::ComposerContext::MessageQuote {
-                            role: role.into(),
-                            excerpt,
-                        },
-                    );
-                    s.schedule_draft_save(cx);
-                    s.focus_editor_for = Some(Some(target.clone()));
-                    cx.notify();
-                }
-            }),
-        ))
         .child(
             crate::kit::icon(
                 p,
@@ -198,7 +233,7 @@ fn copy_message_control(
                     }
                 }),
             )
-            .size(px(crate::kit::CHIP_HEIGHT)),
+            .size(px(crate::kit::ICON_SIZE)),
         )
 }
 
@@ -1014,7 +1049,7 @@ impl Workbench {
                                 .py_2()
                                 .child(byline(
                                     small(p, message.from_label()),
-                                    copy_message_control(store, p, id, index, key, cx),
+                                    message_actions(store, p, id, index, key, cx),
                                 ))
                                 .child(selectable::text(
                                     ("received-message", index),
@@ -1043,10 +1078,7 @@ impl Workbench {
                                 .pt(px(SPACE_L))
                                 .pb(px(SPACE_M))
                                 .gap(px(SPACE_S))
-                                .child(byline(
-                                    you,
-                                    copy_message_control(store, p, id, index, key, cx),
-                                ))
+                                .child(byline(you, message_actions(store, p, id, index, key, cx)))
                                 .children(carried)
                                 .children(rendered)
                                 .children(sent::attachments(p, index, &attached, local, cx))
@@ -1074,7 +1106,7 @@ impl Workbench {
                             .gap(px(SPACE_S))
                             .child(byline(
                                 author,
-                                copy_message_control(store, p, id, index, key, cx),
+                                message_actions(store, p, id, index, key, cx),
                             ))
                             .child(view.message(
                                 id,
@@ -1089,7 +1121,7 @@ impl Workbench {
                     Item::Plan { text } => frame
                         .child(byline(
                             small(p, "Plan"),
-                            copy_message_control(store, p, id, index, key, cx),
+                            message_actions(store, p, id, index, key, cx),
                         ))
                         .child(view.message(id, key, entry.revision, 0, text, links, cx)),
                     _ => frame,

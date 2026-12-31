@@ -366,6 +366,10 @@ pub fn cartridge(p: Palette, kind: Cartridge, vivid: bool) -> impl IntoElement {
     } else {
         crate::appearance::mix(crate::appearance::mix(color, p.muted, 60), p.nav, 35)
     };
+    pixel_icon(pattern, ink)
+}
+
+pub(crate) fn pixel_icon(pattern: [u8; 7], ink: u32) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {

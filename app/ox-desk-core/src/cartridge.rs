@@ -1,5 +1,14 @@
-//! The source icons shared by the native sidebar and the phone session list.
+//! Seven-pixel icons shared by Desktop and Mobile.
 use crate::runtime::{Route, Runtime};
+
+/// Paired closing quotation marks with stepped tails.
+pub const QUOTE_PIXELS: [u8; 7] = [
+    0b0000000, 0b1110111, 0b1110111, 0b1110111, 0b0110011, 0b1100110, 0b0000000,
+];
+
+pub const SIDE_CHAT_PIXELS: [u8; 7] = [
+    0b0111110, 0b1000001, 0b1011101, 0b1000001, 0b0111110, 0b0110000, 0b0100000,
+];
 
 pub fn cartridge_for_route(route: &Route) -> Cartridge {
     Cartridge::for_source(route.runtime, route.is_api())
