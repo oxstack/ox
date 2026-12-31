@@ -1438,6 +1438,18 @@ impl<R: tokio::io::AsyncRead + Unpin> ZeroizingLineReader<R> {
         std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 
+    fn append_zeroizing(out: &mut ox_desk_core::asks::ZeroizingBytes, chunk: &[u8]) {
+        if out.0.capacity().saturating_sub(out.0.len()) < chunk.len() {
+            let needed = out.0.len().saturating_add(chunk.len());
+            let new_cap = needed.max(out.0.capacity().saturating_mul(2)).max(256);
+            let mut grown = Vec::with_capacity(new_cap);
+            grown.extend_from_slice(&out.0);
+            Self::zeroize_slice(&mut out.0);
+            out.0 = grown;
+        }
+        out.0.extend_from_slice(chunk);
+    }
+
     /// Read the next newline-delimited frame into `out` (excluding `\n`).
     /// Returns `Ok(true)` for a complete frame within `limit`, or `Ok(false)`
     /// on clean EOF, truncated EOF, or a frame exceeding `limit`.
@@ -1464,7 +1476,7 @@ impl<R: tokio::io::AsyncRead + Unpin> ZeroizingLineReader<R> {
             let scan_len = available.len().min(remaining_budget);
             let window = &available[..scan_len];
             if let Some(nl_offset) = window.iter().position(|&b| b == b'\n') {
-                out.0.extend_from_slice(&window[..nl_offset]);
+                Self::append_zeroizing(out, &window[..nl_offset]);
                 let end = self.pos + nl_offset + 1;
                 Self::zeroize_slice(&mut self.buf.0[self.pos..end]);
                 self.pos = end;
@@ -1474,7 +1486,7 @@ impl<R: tokio::io::AsyncRead + Unpin> ZeroizingLineReader<R> {
                 }
                 return Ok(true);
             }
-            out.0.extend_from_slice(window);
+            Self::append_zeroizing(out, window);
             let end = self.pos + scan_len;
             Self::zeroize_slice(&mut self.buf.0[self.pos..end]);
             self.pos = end;
