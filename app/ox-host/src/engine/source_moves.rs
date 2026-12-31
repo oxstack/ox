@@ -172,30 +172,8 @@ impl Engine {
     }
 
     fn move_actually_packaged_queue(&self, plan: &Plan) -> bool {
-        if self.source_moves.ledger.portable_transfer(plan.id) != Some(true) {
-            return false;
-        }
-        match self.source_moves.ledger.portable_queue_packaged(plan.id) {
-            Some(packaged) => packaged,
-            None => {
-                let Some(committed_digest) =
-                    self.source_moves.ledger.committed_stage_digest(plan.id)
-                else {
-                    return false;
-                };
-                crate::move_bundle::Bundle::recover(&self.state_dir, plan)
-                    .ok()
-                    .filter(|bundle| {
-                        bundle.manifest.portable_task.is_some()
-                            && bundle.manifest.sha256().ok() == Some(committed_digest)
-                    })
-                    .and_then(|bundle| bundle.portable_task().ok().flatten())
-                    .is_some_and(|portable| {
-                        !portable.queued_prompt_items.is_empty()
-                            || !portable.queued_prompts.is_empty()
-                    })
-            }
-        }
+        self.source_moves.ledger.portable_transfer(plan.id) == Some(true)
+            && self.source_moves.ledger.portable_queue_packaged(plan.id) == Some(true)
     }
 
     pub(super) fn clear_committed_move_queue(&mut self, plan: &Plan) -> io::Result<()> {

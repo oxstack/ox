@@ -254,8 +254,16 @@ impl Upload {
             }
             state.check_move_peer(device, &binding)?;
             let expected_plan = state.expected_move_plan(device, &binding)?;
-            if offer.manifest.portable_task_has_memories {
-                state.check_move_memory_sync(device, &offer.source)?;
+            let directory = state.dir.join(DIRECTORY);
+            if offer.manifest.portable_task_has_memories
+                && let Err(err) = state.check_move_memory_sync(device, &offer.source)
+            {
+                if expected_plan.is_some()
+                    && !transfer_is_published(&directory.join(&offer.transfer))
+                {
+                    let _ = state.clear_unpublished_move_admission(device, &binding);
+                }
+                return Err(err);
             }
             let had_admission = state.has_move_admission(&offer.transfer)?;
             if expected_plan.is_some() {
@@ -263,7 +271,7 @@ impl Upload {
             }
             state.check_move_admission(device, &binding)?;
             (
-                state.dir.join(DIRECTORY),
+                directory,
                 expected_plan,
                 expected_plan.is_some() && !had_admission,
             )
@@ -280,20 +288,32 @@ impl Upload {
     }
 
     fn check(&self) -> io::Result<()> {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         state.check_move_admission(&self.device, &self.binding)?;
-        if self.offer.manifest.portable_task_has_memories {
-            state.check_move_memory_sync(&self.device, &self.offer.source)?;
+        if self.offer.manifest.portable_task_has_memories
+            && let Err(err) = state.check_move_memory_sync(&self.device, &self.offer.source)
+        {
+            self.rollback_unpublished_memory_admission_locked(&mut state, &err);
+            return Err(err);
         }
         Ok(())
     }
 
+    fn rollback_unpublished_memory_admission_locked(&self, state: &mut State, err: &io::Error) {
+        if (self.admitted_on_open || self.expected_plan.is_some())
+            && crate::move_manifest::is_memory_sharing_disabled_error(err)
+            && !transfer_is_published(&self.directory.join(&self.offer.transfer))
+        {
+            let _ = state.clear_unpublished_move_admission(&self.device, &self.binding);
+        }
+    }
+
     fn rollback_unpublished_memory_admission(&self, err: &io::Error) {
-        if self.admitted_on_open && crate::move_manifest::is_memory_sharing_disabled_error(err) {
+        if (self.admitted_on_open || self.expected_plan.is_some())
+            && crate::move_manifest::is_memory_sharing_disabled_error(err)
+        {
             let mut state = self.state.lock().unwrap();
-            if !self.directory.join(&self.offer.transfer).exists() {
-                let _ = state.clear_unpublished_move_admission(&self.device, &self.binding);
-            }
+            self.rollback_unpublished_memory_admission_locked(&mut state, err);
         }
     }
 
@@ -348,10 +368,11 @@ impl Upload {
         .await??;
         self.check()?;
         if actual_has_memories {
-            self.state
-                .lock()
-                .unwrap()
-                .check_move_memory_sync(&self.device, &self.offer.source)?;
+            let mut state = self.state.lock().unwrap();
+            if let Err(err) = state.check_move_memory_sync(&self.device, &self.offer.source) {
+                self.rollback_unpublished_memory_admission_locked(&mut state, &err);
+                return Err(err);
+            }
         }
         Ok(found.then(|| self.staged(true)))
     }
@@ -393,10 +414,7 @@ impl Upload {
             if self.offer.manifest.portable_task_has_memories
                 && let Err(err) = state.check_move_memory_sync(&self.device, &self.offer.source)
             {
-                let dest = self.directory.join(&self.offer.transfer);
-                if self.admitted_on_open && !dest.exists() {
-                    let _ = state.clear_unpublished_move_admission(&self.device, &self.binding);
-                }
+                self.rollback_unpublished_memory_admission_locked(&mut state, &err);
                 return Err(err);
             }
             let dest = self.directory.join(&self.offer.transfer);
@@ -426,7 +444,10 @@ impl Upload {
             Some(staged) => staged,
             None => {
                 self.check()?;
-                frames.request_upload().await?;
+                if let Err(err) = frames.request_upload().await {
+                    let _ = self.check();
+                    return Err(err);
+                }
                 self.receive(frames).await?
             }
         };
@@ -464,30 +485,31 @@ impl Upload {
                 if <[u8; 32]>::from(chunks.digest()) != spec.sha256 {
                     return Err(invalid("Session move file checksum differs"));
                 }
-                // Parse and verify `memories` in RAM BEFORE creating or writing any sidecar
-                // file on disk, so neither a mid-flight `may_sync_memory` revocation nor a
-                // sender lying about `portable_task_has_memories = false` can write memory
-                // payloads onto destination storage.
+                // Parse and verify `memories` strictly in RAM (rejecting duplicate `"memories"`
+                // keys or non-array/non-null types) BEFORE creating or writing any sidecar file
+                // on disk. For memory-bearing sidecars, hold the `State` mutex (serialized with
+                // grant revocation) across BOTH the live `may_sync_memory` + admission checks AND
+                // creating/writing/syncing the sidecar file so revocation cannot complete before
+                // memory bytes hit disk.
                 let actual_has_memories = sidecar_bytes_have_memories(&buf)?;
-                if actual_has_memories {
-                    self.state
-                        .lock()
-                        .unwrap()
-                        .check_move_memory_sync(&self.device, &self.offer.source)?;
-                    if !self.offer.manifest.portable_task_has_memories {
+                if actual_has_memories || self.offer.manifest.portable_task_has_memories {
+                    let mut state = self.state.lock().unwrap();
+                    state.check_move_admission(&self.device, &self.binding)?;
+                    if let Err(err) = state.check_move_memory_sync(&self.device, &self.offer.source)
+                    {
+                        self.rollback_unpublished_memory_admission_locked(&mut state, &err);
+                        return Err(err);
+                    }
+                    if actual_has_memories && !self.offer.manifest.portable_task_has_memories {
                         return Err(invalid(
                             "Session move sidecar contains memories not declared in manifest",
                         ));
                     }
+                    write_staged_sidecar(&stage.path().join(name), &buf)?;
+                } else {
+                    self.check()?;
+                    write_staged_sidecar(&stage.path().join(name), &buf)?;
                 }
-                self.check()?;
-                let mut file = OpenOptions::new()
-                    .mode(0o600)
-                    .create_new(true)
-                    .write(true)
-                    .open(stage.path().join(name))?;
-                file.write_all(&buf)?;
-                file.sync_all()?;
                 continue;
             }
             let file = OpenOptions::new()
@@ -639,19 +661,103 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+fn transfer_is_published(dest: &Path) -> bool {
+    !matches!(
+        fs::symlink_metadata(dest),
+        Err(err) if err.kind() == io::ErrorKind::NotFound
+    )
+}
+
+fn write_staged_sidecar(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .mode(0o600)
+        .create_new(true)
+        .write(true)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
 fn sidecar_bytes_have_memories(bytes: &[u8]) -> io::Result<bool> {
-    let parsed: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|_| invalid("Portable task sidecar is not valid JSON"))?;
-    let Some(obj) = parsed.as_object() else {
-        return Err(invalid("Portable task sidecar must be a JSON object"));
-    };
-    match obj.get("memories") {
-        None => Ok(false),
-        Some(serde_json::Value::Array(items)) => Ok(!items.is_empty()),
-        Some(_) => Err(invalid(
-            "Portable task sidecar memories field must be an array",
-        )),
+    struct MemoriesField(bool);
+
+    impl<'de> Deserialize<'de> for MemoriesField {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct MemoriesVisitor;
+
+            impl<'de> serde::de::Visitor<'de> for MemoriesVisitor {
+                type Value = MemoriesField;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("an array or null for portable task memories")
+                }
+
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MemoriesField(false))
+                }
+
+                fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MemoriesField(false))
+                }
+
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut has_any = false;
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                        has_any = true;
+                    }
+                    Ok(MemoriesField(has_any))
+                }
+            }
+
+            deserializer.deserialize_any(MemoriesVisitor)
+        }
     }
+
+    struct SidecarMemories(bool);
+
+    impl<'de> Deserialize<'de> for SidecarMemories {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct ObjectVisitor;
+
+            impl<'de> serde::de::Visitor<'de> for ObjectVisitor {
+                type Value = SidecarMemories;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON object for portable task sidecar")
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut seen_memories = false;
+                    let mut has_memories = false;
+                    while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                        if key == "memories" {
+                            if seen_memories {
+                                return Err(serde::de::Error::duplicate_field("memories"));
+                            }
+                            seen_memories = true;
+                            let MemoriesField(non_empty) = map.next_value::<MemoriesField>()?;
+                            has_memories = non_empty;
+                        } else {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                    Ok(SidecarMemories(has_memories))
+                }
+            }
+
+            deserializer.deserialize_map(ObjectVisitor)
+        }
+    }
+
+    serde_json::from_slice::<SidecarMemories>(bytes)
+        .map(|SidecarMemories(has_memories)| has_memories)
+        .map_err(|err| invalid(&format!("Invalid portable task sidecar JSON: {err}")))
 }
 
 fn private_directory_exists(path: &Path) -> io::Result<bool> {
@@ -1409,5 +1515,364 @@ mod tests {
         assert!(!dir_contains_bytes(f.dir.path(), SECRET_NEEDLE));
         let staged_sidecar = fs::read(staged.plan.parent().unwrap().join(PORTABLE_TASK)).unwrap();
         assert_eq!(staged_sidecar, SIDECAR_NO_MEM);
+    }
+
+    #[tokio::test]
+    async fn duplicate_memories_json_keys_and_invalid_memories_types_are_rejected_before_writing_to_disk()
+     {
+        const SECRET_NEEDLE: &[u8] = b"DUPLICATE_MEMORIES_KEY_SECRET_NEVER_ON_DISK";
+        const DUP_FIRST: &[u8] = br#"{"memories":[{"id":"m1","text":"DUPLICATE_MEMORIES_KEY_SECRET_NEVER_ON_DISK"}],"memories":[]}"#;
+        const DUP_SECOND: &[u8] = br#"{"memories":[],"memories":[{"id":"m1","text":"DUPLICATE_MEMORIES_KEY_SECRET_NEVER_ON_DISK"}]}"#;
+        const DUP_ESCAPED: &[u8] = br#"{"\u006demories":[{"id":"m1","text":"DUPLICATE_MEMORIES_KEY_SECRET_NEVER_ON_DISK"}],"memories":[]}"#;
+        const DUP_EMPTY: &[u8] = br#"{"memories":[],"memories":[]}"#;
+        const NON_ARRAY_OBJ: &[u8] =
+            br#"{"memories":{"id":"m1","text":"DUPLICATE_MEMORIES_KEY_SECRET_NEVER_ON_DISK"}}"#;
+        const NON_ARRAY_STR: &[u8] =
+            br#"{"memories":"DUPLICATE_MEMORIES_KEY_SECRET_NEVER_ON_DISK"}"#;
+        const VALID_NULL_MEM: &[u8] = br#"{"schema_version":1,"memories":null}"#;
+
+        // Direct parser checks for null, empty array, non-empty array, non-array, and duplicate keys.
+        assert!(!sidecar_bytes_have_memories(VALID_NULL_MEM).unwrap());
+        assert!(!sidecar_bytes_have_memories(br#"{"memories":[]}"#).unwrap());
+        assert!(sidecar_bytes_have_memories(br#"{"memories":[{"id":"m1"}]}"#).unwrap());
+        for bad in [
+            DUP_FIRST,
+            DUP_SECOND,
+            DUP_ESCAPED,
+            DUP_EMPTY,
+            NON_ARRAY_OBJ,
+            NON_ARRAY_STR,
+            br#"[]"#.as_slice(),
+        ] {
+            assert_eq!(
+                sidecar_bytes_have_memories(bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+
+        // End-to-end staging check: even if a sender sends `{"memories":[{...}],"memories":[]}`
+        // with `portable_task_has_memories: false` while `may_sync_memory` is false (or true),
+        // staging rejects the duplicate `"memories"` key in RAM before writing a single byte to disk!
+        let (dir, mut raw_state, _) = fixture();
+        let (device, key) = pair(&mut raw_state, SOURCE);
+        accept_moves(&mut raw_state, &device, true);
+        set_sync_memory(&mut raw_state, &device, false);
+
+        let spec = |bytes: &[u8]| FileSpec {
+            bytes: bytes.len() as u64,
+            sha256: Sha256::digest(bytes).into(),
+        };
+        let state = Arc::new(Mutex::new(raw_state));
+        let f = Fixture {
+            dir,
+            state,
+            device,
+            key,
+            offer: Offer {
+                source: SOURCE.into(),
+                target: TARGET.into(),
+                transfer: TRANSFER.into(),
+                manifest: Manifest {
+                    plan: spec(P),
+                    transcript: spec(T),
+                    checkout: spec(C),
+                    portable_task: None,
+                    portable_task_has_memories: false,
+                },
+            },
+        };
+
+        for (idx, payload) in [DUP_FIRST, DUP_SECOND, DUP_ESCAPED, NON_ARRAY_OBJ]
+            .into_iter()
+            .enumerate()
+        {
+            let transfer = format!("33333333-4444-4555-8666-77777777770{idx}");
+            {
+                let mut locked = f.state.lock().unwrap();
+                let plan = Binding::for_plan(SOURCE, TARGET, &transfer, P);
+                locked.reserve_move_plan(&f.device, &plan).unwrap();
+            }
+            let offer = Offer {
+                source: SOURCE.into(),
+                target: TARGET.into(),
+                transfer: transfer.clone(),
+                manifest: Manifest {
+                    plan: spec(P),
+                    transcript: spec(T),
+                    checkout: spec(C),
+                    portable_task: Some(spec(payload)),
+                    portable_task_has_memories: false,
+                },
+            };
+            let upload = f.open(&offer).unwrap();
+            let chunks: Vec<Chunk> = [P, T, C, payload]
+                .into_iter()
+                .map(|part| Chunk::Bytes(Bytes::from_static(part)))
+                .chain([Chunk::Finish])
+                .collect();
+            let err = receive(&upload, chunks).await.expect_err(
+                "duplicate or malformed memories key must be rejected before disk write",
+            );
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(!dir_contains_bytes(f.dir.path(), SECRET_NEEDLE));
+            assert!(!f.dir.path().join(DIRECTORY).join(&transfer).exists());
+        }
+
+        // Valid `{"memories":null}` stages cleanly when `may_sync_memory` is disabled.
+        const NULL_TRANSFER: &str = "33333333-4444-4555-8666-777777777799";
+        {
+            let mut locked = f.state.lock().unwrap();
+            let plan = Binding::for_plan(SOURCE, TARGET, NULL_TRANSFER, P);
+            locked.reserve_move_plan(&f.device, &plan).unwrap();
+        }
+        let null_offer = Offer {
+            source: SOURCE.into(),
+            target: TARGET.into(),
+            transfer: NULL_TRANSFER.into(),
+            manifest: Manifest {
+                plan: spec(P),
+                transcript: spec(T),
+                checkout: spec(C),
+                portable_task: Some(spec(VALID_NULL_MEM)),
+                portable_task_has_memories: false,
+            },
+        };
+        let null_upload = f.open(&null_offer).unwrap();
+        let null_chunks: Vec<Chunk> = [P, T, C, VALID_NULL_MEM]
+            .into_iter()
+            .map(|part| Chunk::Bytes(Bytes::from_static(part)))
+            .chain([Chunk::Finish])
+            .collect();
+        let staged = receive(&null_upload, null_chunks).await.unwrap();
+        assert_eq!(
+            fs::read(staged.plan.parent().unwrap().join(PORTABLE_TASK)).unwrap(),
+            VALID_NULL_MEM
+        );
+    }
+
+    #[tokio::test]
+    async fn revocation_before_existing_or_check_or_concurrent_sidecar_write_rolls_back_admission_and_never_writes_memories()
+     {
+        const SECRET_NEEDLE: &[u8] = b"CONCURRENT_REVOCATION_SECRET_NEVER_ON_DISK";
+        const SIDECAR_WITH_MEM: &[u8] = br#"{"schema_version":1,"objective":"Carry task","memories":[{"id":"m1","text":"CONCURRENT_REVOCATION_SECRET_NEVER_ON_DISK"}]}"#;
+        const SIDECAR_NO_MEM: &[u8] = br#"{"schema_version":1,"objective":"Carry task","memories":[],"withheld_unshared_memories":1,"memory_transfer_disabled":true}"#;
+
+        let (dir, mut raw_state, _) = fixture();
+        let (device, key) = pair(&mut raw_state, SOURCE);
+        accept_moves(&mut raw_state, &device, true);
+        let spec = |bytes: &[u8]| FileSpec {
+            bytes: bytes.len() as u64,
+            sha256: Sha256::digest(bytes).into(),
+        };
+        let state = Arc::new(Mutex::new(raw_state));
+        let f = Fixture {
+            dir,
+            state,
+            device,
+            key,
+            offer: Offer {
+                source: SOURCE.into(),
+                target: TARGET.into(),
+                transfer: TRANSFER.into(),
+                manifest: Manifest {
+                    plan: spec(P),
+                    transcript: spec(T),
+                    checkout: spec(C),
+                    portable_task: None,
+                    portable_task_has_memories: false,
+                },
+            },
+        };
+
+        let make_offers = |transfer: &str| {
+            let mem_offer = Offer {
+                source: SOURCE.into(),
+                target: TARGET.into(),
+                transfer: transfer.into(),
+                manifest: Manifest {
+                    plan: spec(P),
+                    transcript: spec(T),
+                    checkout: spec(C),
+                    portable_task: Some(spec(SIDECAR_WITH_MEM)),
+                    portable_task_has_memories: true,
+                },
+            };
+            let rebuilt_offer = Offer {
+                source: SOURCE.into(),
+                target: TARGET.into(),
+                transfer: transfer.into(),
+                manifest: Manifest {
+                    plan: spec(P),
+                    transcript: spec(T),
+                    checkout: spec(C),
+                    portable_task: Some(spec(SIDECAR_NO_MEM)),
+                    portable_task_has_memories: false,
+                },
+            };
+            (mem_offer, rebuilt_offer)
+        };
+
+        // 1. Revocation after `Upload::open` (admission) and BEFORE `existing()` / `prepare_with()`:
+        //    rolls back admission so a rebuilt memory-free manifest succeeds on the SAME transfer!
+        const T_BEFORE_EXISTING: &str = "44444444-5555-4666-8777-888888888801";
+        {
+            let mut locked = f.state.lock().unwrap();
+            set_sync_memory(&mut locked, &f.device, true);
+            let plan = Binding::for_plan(SOURCE, TARGET, T_BEFORE_EXISTING, P);
+            locked.reserve_move_plan(&f.device, &plan).unwrap();
+        }
+        let (mem_offer_1, rebuilt_offer_1) = make_offers(T_BEFORE_EXISTING);
+        let upload_1 = f.open(&mem_offer_1).unwrap();
+        {
+            let mut locked = f.state.lock().unwrap();
+            assert!(locked.has_move_admission(T_BEFORE_EXISTING).unwrap());
+            set_sync_memory(&mut locked, &f.device, false);
+        }
+        let mut never_stream = TestFrames(|| panic!("must abort in existing() before upload"));
+        let err_1 = upload_1
+            .prepare_with(&mut never_stream, |_| Ok("unreachable"))
+            .await
+            .expect_err("revocation before existing() must fail prepare_with");
+        assert_eq!(err_1.kind(), io::ErrorKind::PermissionDenied);
+        assert!(crate::move_manifest::is_memory_sharing_disabled_error(
+            &err_1
+        ));
+        assert!(
+            !f.state
+                .lock()
+                .unwrap()
+                .has_move_admission(T_BEFORE_EXISTING)
+                .unwrap(),
+            "existing() memory-policy failure must roll back unpublished admission"
+        );
+        let rebuilt_upload_1 = f
+            .open(&rebuilt_offer_1)
+            .expect("rebuilt memory-free manifest must not conflict after existing() rollback");
+        let rebuilt_chunks_1: Vec<Chunk> = [P, T, C, SIDECAR_NO_MEM]
+            .into_iter()
+            .map(|part| Chunk::Bytes(Bytes::from_static(part)))
+            .chain([Chunk::Finish])
+            .collect();
+        let staged_1 = receive(&rebuilt_upload_1, rebuilt_chunks_1).await.unwrap();
+        assert_eq!(staged_1.offer.transfer, T_BEFORE_EXISTING);
+
+        // 2. Revocation after `existing()` returned `Ok(None)` and BEFORE `check()`:
+        //    rolls back admission so a rebuilt memory-free manifest succeeds on the SAME transfer!
+        const T_BEFORE_CHECK: &str = "44444444-5555-4666-8777-888888888802";
+        {
+            let mut locked = f.state.lock().unwrap();
+            set_sync_memory(&mut locked, &f.device, true);
+            let plan = Binding::for_plan(SOURCE, TARGET, T_BEFORE_CHECK, P);
+            locked.reserve_move_plan(&f.device, &plan).unwrap();
+        }
+        let (mem_offer_2, rebuilt_offer_2) = make_offers(T_BEFORE_CHECK);
+        let upload_2 = f.open(&mem_offer_2).unwrap();
+        assert!(upload_2.existing().await.unwrap().is_none());
+        {
+            let mut locked = f.state.lock().unwrap();
+            assert!(locked.has_move_admission(T_BEFORE_CHECK).unwrap());
+            set_sync_memory(&mut locked, &f.device, false);
+        }
+        let err_2 = upload_2
+            .check()
+            .expect_err("revocation before check() must fail");
+        assert_eq!(err_2.kind(), io::ErrorKind::PermissionDenied);
+        assert!(crate::move_manifest::is_memory_sharing_disabled_error(
+            &err_2
+        ));
+        assert!(
+            !f.state
+                .lock()
+                .unwrap()
+                .has_move_admission(T_BEFORE_CHECK)
+                .unwrap(),
+            "check() memory-policy failure must roll back unpublished admission"
+        );
+        let rebuilt_upload_2 = f
+            .open(&rebuilt_offer_2)
+            .expect("rebuilt memory-free manifest must not conflict after check() rollback");
+        let rebuilt_chunks_2: Vec<Chunk> = [P, T, C, SIDECAR_NO_MEM]
+            .into_iter()
+            .map(|part| Chunk::Bytes(Bytes::from_static(part)))
+            .chain([Chunk::Finish])
+            .collect();
+        let staged_2 = receive(&rebuilt_upload_2, rebuilt_chunks_2).await.unwrap();
+        assert_eq!(staged_2.offer.transfer, T_BEFORE_CHECK);
+
+        // 3. Concurrent revocation serialized with the final sidecar check+write under the
+        //    `State` mutex: revoker holds `State` lock right as the sidecar chunk finishes
+        //    buffering in RAM, revokes `may_sync_memory`, and verifies `stage()` sees the
+        //    revocation under the lock without writing a single memory byte to disk!
+        const T_CONCURRENT_WRITE: &str = "44444444-5555-4666-8777-888888888803";
+        {
+            let mut locked = f.state.lock().unwrap();
+            set_sync_memory(&mut locked, &f.device, true);
+            let plan = Binding::for_plan(SOURCE, TARGET, T_CONCURRENT_WRITE, P);
+            locked.reserve_move_plan(&f.device, &plan).unwrap();
+        }
+        let (mem_offer_3, rebuilt_offer_3) = make_offers(T_CONCURRENT_WRITE);
+        let upload_3 = f.open(&mem_offer_3).unwrap();
+
+        let (at_sidecar_tx, at_sidecar_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (lock_held_tx, lock_held_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let state_for_thread = f.state.clone();
+        let device_for_thread = f.device.clone();
+        let root_for_thread = f.dir.path().to_path_buf();
+        let revoker = std::thread::spawn(move || {
+            at_sidecar_rx.recv().unwrap();
+            let mut locked = state_for_thread.lock().unwrap();
+            lock_held_tx.send(()).unwrap();
+            // Give `stage()` time to finish SHA-256 + JSON parsing in RAM and contend on `state.lock()`.
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            assert!(
+                !dir_contains_bytes(&root_for_thread, SECRET_NEEDLE),
+                "sidecar must never be written before acquiring State lock"
+            );
+            set_sync_memory(&mut locked, &device_for_thread, false);
+        });
+
+        let mut items_3 = [P, T, C, SIDECAR_WITH_MEM]
+            .into_iter()
+            .map(|part| Chunk::Bytes(Bytes::from_static(part)))
+            .chain([Chunk::Finish]);
+        let mut idx_3 = 0usize;
+        let mut frames_3 = TestFrames(move || {
+            let chunk = items_3.next().unwrap();
+            idx_3 += 1;
+            if idx_3 == 4 {
+                at_sidecar_tx.send(()).unwrap();
+                lock_held_rx.recv().unwrap();
+            }
+            Ok(chunk)
+        });
+        let err_3 = upload_3
+            .receive(&mut frames_3)
+            .await
+            .expect_err("concurrent revocation under State lock must block sidecar write");
+        revoker.join().unwrap();
+        assert_eq!(err_3.kind(), io::ErrorKind::PermissionDenied);
+        assert!(crate::move_manifest::is_memory_sharing_disabled_error(
+            &err_3
+        ));
+        assert!(!dir_contains_bytes(f.dir.path(), SECRET_NEEDLE));
+        assert!(
+            !f.dir
+                .path()
+                .join(DIRECTORY)
+                .join(T_CONCURRENT_WRITE)
+                .exists()
+        );
+
+        let rebuilt_upload_3 = f
+            .open(&rebuilt_offer_3)
+            .expect("rebuilt memory-free manifest must succeed after concurrent revocation");
+        let rebuilt_chunks_3: Vec<Chunk> = [P, T, C, SIDECAR_NO_MEM]
+            .into_iter()
+            .map(|part| Chunk::Bytes(Bytes::from_static(part)))
+            .chain([Chunk::Finish])
+            .collect();
+        let staged_3 = receive(&rebuilt_upload_3, rebuilt_chunks_3).await.unwrap();
+        assert_eq!(staged_3.offer.transfer, T_CONCURRENT_WRITE);
+        assert!(!dir_contains_bytes(f.dir.path(), SECRET_NEEDLE));
     }
 }

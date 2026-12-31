@@ -331,13 +331,6 @@ impl Ledger {
         self.persist_data(next)
     }
 
-    pub(crate) fn committed_stage_digest(&self, id: Uuid) -> Option<[u8; 32]> {
-        self.data
-            .moves
-            .get(&id)
-            .and_then(|r| r.phase.stage().map(|s| s.digest))
-    }
-
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_portable_transfer(&mut self, id: Uuid, enabled: bool) -> io::Result<()> {
         self.set_portable_negotiation(id, enabled, enabled)

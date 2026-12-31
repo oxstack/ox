@@ -17441,6 +17441,158 @@ mod tests {
                     "startup reconciliation must NOT clear source queue when queue was not packaged (cap={cap_and_legacy_manifest:?})"
                 );
             }
+
+            // 4. Missing `portable_queue_packaged: None` MUST preserve the source prompt queue
+            //    even when `portable_transfer == Some(true)` AND an outgoing bundle containing
+            //    non-empty `queued_prompt_items` and matching manifest SHA-256 exists on disk!
+            {
+                let root = tempfile::tempdir().unwrap();
+                let project = move_checkout(root.path());
+                let state = root.path().canonicalize().unwrap();
+                let scope = Scope {
+                    project,
+                    route: Runtime::OpenCode.route(Some("fixture/model".into())),
+                };
+                let thread = "lead-missing-queue-packaged";
+                let (plan, commit) = {
+                    let (mut engine, _commands, _mailbox) = opencode_route(&state, &scope);
+                    let plan = move_plan(&engine, &scope, thread);
+                    let timeline = Timeline {
+                        items: vec![ox_desk_core::host_protocol::TimelineItem {
+                            id: "u1".into(),
+                            turn: "t1".into(),
+                            role: "user".into(),
+                            text: "Preserve queue without Some(true)".into(),
+                            revision: 1,
+                            detail: Value::Null,
+                        }],
+                        detail: json!({"ready": true}),
+                        ..Default::default()
+                    };
+                    let presentation = Presentation {
+                        title: "Missing packaged flag guard".into(),
+                        updated_at: 1_760_000_200,
+                        last_result: None,
+                        model_provider: "fixture".into(),
+                    };
+                    let bundle = Bundle::capture_with_extras(
+                        &state,
+                        &plan,
+                        presentation,
+                        &timeline,
+                        MoveSidecarExtras {
+                            host_dir: state.clone(),
+                            queued_prompts: Some(vec![q1.clone(), q2.clone()]),
+                            allow_memory_transfer: false,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        bundle
+                            .portable_task()
+                            .unwrap()
+                            .unwrap()
+                            .queued_prompt_items
+                            .len(),
+                        2
+                    );
+                    let wire_manifest = bundle.manifest_for_peer(true);
+                    let digest = wire_manifest.sha256().unwrap();
+
+                    engine
+                        .ledger
+                        .save_queue(&scope, thread, &[q1.clone(), q2.clone()], None)
+                        .unwrap();
+                    engine
+                        .source_moves
+                        .ledger
+                        .prepare_source_with_negotiation(
+                            &plan,
+                            PortableNegotiation {
+                                sidecar: true,
+                                memory: false,
+                            },
+                        )
+                        .unwrap();
+                    engine
+                        .source_moves
+                        .ledger
+                        .bind_source_manifest_with_queue(
+                            &plan,
+                            ArchivePin {
+                                manifest: digest,
+                                transcript: wire_manifest.transcript.sha256,
+                            },
+                            true,
+                        )
+                        .unwrap();
+                    let prepared = Prepared {
+                        plan: plan.clone(),
+                        stage: Stage {
+                            digest,
+                            native: "dst-missing-flag".into(),
+                        },
+                    };
+                    engine
+                        .source_moves
+                        .ledger
+                        .fence_source(plan.target_host, &prepared, None)
+                        .unwrap();
+                    engine.source_moves.ledger.writer_released(&plan).unwrap();
+                    let commit = engine.source_moves.ledger.commit_source(&plan).unwrap();
+                    (plan, commit)
+                };
+
+                // Strip `portable_queue_packaged` from persisted `session-moves-v1.json` so it
+                // reloads as `None` while `portable_transfer` remains `Some(true)` and the
+                // outgoing bundle on disk still holds `queued_prompt_items`.
+                let ledger_path = state.join("session-moves-v1.json");
+                let mut raw_ledger: Value =
+                    serde_json::from_slice(&std::fs::read(&ledger_path).unwrap()).unwrap();
+                let move_entry = raw_ledger["moves"]
+                    .get_mut(plan.id.to_string())
+                    .expect("persisted move record")
+                    .as_object_mut()
+                    .unwrap();
+                assert_eq!(move_entry.get("portable_transfer"), Some(&json!(true)));
+                assert!(move_entry.remove("portable_queue_packaged").is_some());
+                std::fs::write(&ledger_path, serde_json::to_vec(&raw_ledger).unwrap()).unwrap();
+
+                let (tx, _mb) = std::sync::mpsc::sync_channel(16);
+                let mut reopened = Engine::open(config(&state), &state, tx).unwrap();
+                assert_eq!(
+                    reopened.source_moves.ledger.portable_transfer(plan.id),
+                    Some(true)
+                );
+                assert_eq!(
+                    reopened
+                        .source_moves
+                        .ledger
+                        .portable_queue_packaged(plan.id),
+                    None
+                );
+                assert!(
+                    Bundle::recover(&state, &plan).is_ok(),
+                    "outgoing bundle with queued prompts must still exist on disk"
+                );
+                assert_eq!(
+                    reopened.ledger.restore_queues(&scope).0[thread],
+                    vec![q1.clone(), q2.clone()],
+                    "startup reconciliation must preserve source queue when portable_queue_packaged is None"
+                );
+
+                let _ = reopened.committed_move(&plan).unwrap();
+                reopened
+                    .confirm_move(plan.target_host, &crate::move_ledger::Activated { commit })
+                    .unwrap();
+                assert!(!reopened.source_moves.ledger.source_queue_cleared(plan.id));
+                assert_eq!(
+                    reopened.ledger.restore_queues(&scope).0[thread],
+                    vec![q1.clone(), q2.clone()],
+                    "committed_move and confirm_move must preserve source queue when portable_queue_packaged is None"
+                );
+            }
         }
 
         #[test]
