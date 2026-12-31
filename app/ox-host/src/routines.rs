@@ -102,11 +102,6 @@ impl Routines {
                     .into(),
             );
         }
-        if definition.steps.is_empty()
-            && let Some(old) = old
-        {
-            definition.steps.clone_from(&old.steps);
-        }
         definition.steps = definition.ordered_steps()?;
         let needs_gate_authority = requires_gate_command_authority(&definition, old);
         let verified_authorizer = if needs_gate_authority {
@@ -356,12 +351,13 @@ pub(crate) fn preserve_legacy_omissions(
     definition: &mut RoutineDefinition,
     old: Option<&RoutineDefinition>,
     client_supports_gates: bool,
+    client_supports_steps: bool,
 ) {
     let Some(old) = old else {
         return;
     };
     // Resolve omitted steps before checking the caller's route and access ceilings.
-    if definition.steps.is_empty() {
+    if !client_supports_steps && definition.steps.is_empty() {
         definition.steps.clone_from(&old.steps);
     }
     if client_supports_gates {
@@ -679,6 +675,18 @@ mod tests {
         d.steps[1] = step("right", &[]);
         assert!(d.ordered_steps().is_err());
         d.steps[1] = step("left", &[]);
+        let mut invalid = d.clone();
+        invalid.steps[1].host = Some("bad host".into());
+        assert!(invalid.ordered_steps().is_err());
+        invalid.steps[1].host = None;
+        invalid.steps[1].placement = Some("-option".into());
+        assert!(invalid.ordered_steps().is_err());
+        invalid.steps[1].placement = None;
+        invalid.steps[1].instructions = "x".repeat(65537);
+        assert!(invalid.ordered_steps().is_err());
+        invalid.steps[1].instructions = "test".into();
+        invalid.steps[0].name = "x".repeat(129);
+        assert!(invalid.ordered_steps().is_err());
         d.steps[1].gate_command = Some("true".into());
         assert!(
             ledger
@@ -722,10 +730,15 @@ mod tests {
             .unwrap()
             .values_mut()
         {
+            def.as_object_mut().unwrap().remove("steps_aware_revision");
             def.as_object_mut().unwrap().remove("steps");
         }
         let run = &mut json["routines"]["runs"][0];
         run.as_object_mut().unwrap().remove("step_sensitivity");
+        run["definition"]
+            .as_object_mut()
+            .unwrap()
+            .remove("steps_aware_revision");
         run["definition"].as_object_mut().unwrap().remove("steps");
         run["run"].as_object_mut().unwrap().remove("step_results");
         std::fs::write(file, serde_json::to_vec(&json).unwrap()).unwrap();
@@ -744,6 +757,79 @@ mod tests {
         );
         assert_eq!(restored.data.routines.runs[0].run.step_results.len(), 2);
         assert!(restored.data.routines.runs[0].check_step_inputs().is_err());
+    }
+    #[test]
+    fn legacy_step_edit_invalidates_authority_and_capable_clear_survives_pruning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = &tmp.path().join("state");
+        ox_host_service::private_directory(dir).unwrap();
+        let mut ledger = Ledger::open(dir).unwrap();
+        let mut d = definition("legacy");
+        d.steps.push(RoutineStep {
+            name: "check".into(),
+            instructions: "run".into(),
+            route: None,
+            access: None,
+            host: None,
+            placement: None,
+            after: vec![],
+            gate_command: Some("true".into()),
+        });
+        ledger
+            .change(|data| {
+                let id = data.routines.save(d, "host", "local-operator", 1).unwrap();
+                let def = data.routines.definitions[&id].clone();
+                assert!(def.gate_authorized_by.is_some());
+                data.routines.claim(def, "once".into(), 1, None).unwrap();
+            })
+            .unwrap();
+        let file = dir.join(crate::durable::LEDGER);
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let def = raw["routines"]["definitions"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .next()
+            .unwrap();
+        def.as_object_mut().unwrap().remove("steps");
+        def.as_object_mut().unwrap().remove("steps_aware_revision");
+        def["revision"] = 2.into();
+        def["folder"] = "/legacy-edit".into();
+        std::fs::write(file, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let mut ledger = Ledger::open(dir).unwrap();
+        let old = ledger
+            .data
+            .routines
+            .definitions
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        assert!(old.has_step_gate());
+        assert_eq!(old.gate_authorized_by, None);
+        let mut clear = old.clone();
+        clear.steps.clear();
+        preserve_legacy_omissions(&mut clear, Some(&old), true, true);
+        ledger
+            .change(|data| {
+                data.routines
+                    .save(clear, "host", "local-operator", 3)
+                    .unwrap();
+            })
+            .unwrap();
+        let mut ledger = Ledger::open(dir).unwrap();
+        assert!(ledger.data.routines.definitions[&old.id].steps.is_empty());
+        ledger
+            .change(|data| {
+                data.routines = Default::default();
+            })
+            .unwrap();
+        assert!(
+            crate::engine::review_guide::read_records(&dir.join(crate::durable::STEPS))
+                .unwrap()
+                .is_empty()
+        );
     }
     #[test]
     fn legacy_clients_can_decode_routines_when_an_interval_exists() {

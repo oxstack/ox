@@ -86,6 +86,16 @@ impl Workbench {
     ) -> bool {
         if let Some(store) = self.store.as_mut()
             && let Some(id) = store.selected().map(str::to_owned)
+            && store
+                .review_tools(&id)
+                .is_some_and(|t| t.boards.panel.is_some())
+        {
+            store.review_tools_mut(&id).boards.panel = None;
+            cx.notify();
+            return true;
+        }
+        if let Some(store) = self.store.as_mut()
+            && let Some(id) = store.selected().map(str::to_owned)
             && store.review_tools(&id).is_some_and(|t| t.anchor.is_some())
         {
             store.review_command(

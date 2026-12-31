@@ -408,24 +408,25 @@ pub(crate) const ROUTINE_GATES_SIDECAR: &str = "routine-gates-v1.json";
 /// Older releases (`ff7978a4`) ignore unknown fields when reading `ownership-v1.json` and
 /// strip them on rewrite, letting `Ledger::open` distinguish gate-aware commits from
 /// legacy rewrites without ever writing uncommitted revisions ahead of `ownership-v1.json`.
+const STEPS_AWARE_REVISION_FIELD: &str = "steps_aware_revision";
 const GATE_AWARE_REVISION_FIELD: &str = "gate_aware_revision";
 
 #[derive(Clone, Debug, Default)]
-struct GateAwareMarkers {
+struct RevisionMarkers {
     definitions: BTreeMap<String, u64>,
     revisions: BTreeMap<String, BTreeMap<usize, u64>>,
     runs: BTreeMap<usize, u64>,
 }
 
-impl GateAwareMarkers {
-    fn capture(json: &Value) -> Self {
+impl RevisionMarkers {
+    fn capture(json: &Value, field: &str) -> Self {
         let mut markers = Self::default();
         if let Some(defs) = json
             .pointer("/routines/definitions")
             .and_then(Value::as_object)
         {
             for (id, val) in defs {
-                if let Some(rev) = val.get(GATE_AWARE_REVISION_FIELD).and_then(Value::as_u64) {
+                if let Some(rev) = val.get(field).and_then(Value::as_u64) {
                     markers.definitions.insert(id.clone(), rev);
                 }
             }
@@ -438,9 +439,7 @@ impl GateAwareMarkers {
                 if let Some(arr) = val.as_array() {
                     let mut by_idx = BTreeMap::new();
                     for (idx, item) in arr.iter().enumerate() {
-                        if let Some(rev) =
-                            item.get(GATE_AWARE_REVISION_FIELD).and_then(Value::as_u64)
-                        {
+                        if let Some(rev) = item.get(field).and_then(Value::as_u64) {
                             by_idx.insert(idx, rev);
                         }
                     }
@@ -454,7 +453,7 @@ impl GateAwareMarkers {
             for (idx, entry) in runs.iter().enumerate() {
                 if let Some(rev) = entry
                     .get("definition")
-                    .and_then(|def| def.get(GATE_AWARE_REVISION_FIELD))
+                    .and_then(|def| def.get(field))
                     .and_then(Value::as_u64)
                 {
                     markers.runs.insert(idx, rev);
@@ -464,7 +463,7 @@ impl GateAwareMarkers {
         markers
     }
 
-    fn definition_is_gate_aware(
+    fn definition_is_aware(
         &self,
         routine_id: &str,
         def: &ox_desk_core::routines::RoutineDefinition,
@@ -472,7 +471,7 @@ impl GateAwareMarkers {
         self.definitions.get(routine_id) == Some(&def.revision)
     }
 
-    fn revision_is_gate_aware(
+    fn revision_is_aware(
         &self,
         routine_id: &str,
         idx: usize,
@@ -484,7 +483,7 @@ impl GateAwareMarkers {
             == Some(&def.revision)
     }
 
-    fn run_definition_is_gate_aware(
+    fn run_definition_is_aware(
         &self,
         idx: usize,
         def: &ox_desk_core::routines::RoutineDefinition,
@@ -735,13 +734,13 @@ impl RoutineGatesSidecar {
         Self { definitions, runs }
     }
 
-    fn restore(self, data: &mut Owned, gate_aware: &GateAwareMarkers) {
+    fn restore(self, data: &mut Owned, gate_aware: &RevisionMarkers) {
         use crate::routines::PreflightPhase;
         use ox_desk_core::routines::RoutineStatus;
 
         for (routine_id, by_rev) in self.definitions {
             if let Some(def) = data.routines.definitions.get_mut(&routine_id)
-                && !gate_aware.definition_is_gate_aware(&routine_id, def)
+                && !gate_aware.definition_is_aware(&routine_id, def)
                 && RevisionGateRecord::has_default_gates(def)
                 && let Some(rec) = Self::resolve_legacy_revision(&by_rev, def.revision)
             {
@@ -749,7 +748,7 @@ impl RoutineGatesSidecar {
             }
             if let Some(revs) = data.routines.revisions.get_mut(&routine_id) {
                 for (idx, rev) in revs.iter_mut().enumerate() {
-                    if !gate_aware.revision_is_gate_aware(&routine_id, idx, rev)
+                    if !gate_aware.revision_is_aware(&routine_id, idx, rev)
                         && RevisionGateRecord::has_default_gates(rev)
                         && let Some(rec) = Self::resolve_legacy_revision(&by_rev, rev.revision)
                     {
@@ -761,7 +760,7 @@ impl RoutineGatesSidecar {
                 let entry_routine_id = execution_routine_id(entry);
                 let entry_rev = execution_revision(entry);
                 if entry_routine_id == routine_id
-                    && !gate_aware.run_definition_is_gate_aware(run_idx, &entry.definition)
+                    && !gate_aware.run_definition_is_aware(run_idx, &entry.definition)
                     && RevisionGateRecord::has_default_gates(&entry.definition)
                     && let Some(rec) = Self::resolve_legacy_revision(&by_rev, entry_rev)
                 {
@@ -780,7 +779,7 @@ impl RoutineGatesSidecar {
             else {
                 continue;
             };
-            if !gate_aware.run_definition_is_gate_aware(run_idx, &entry.definition)
+            if !gate_aware.run_definition_is_aware(run_idx, &entry.definition)
                 && RevisionGateRecord::has_default_gates(&entry.definition)
                 && let Some(def_rec) = &rec.definition
             {
@@ -997,6 +996,7 @@ fn encode_owned(data: &Owned) -> io::Result<Vec<u8>> {
     {
         for (id, def) in &data.routines.definitions {
             if let Some(def_obj) = defs.get_mut(id).and_then(Value::as_object_mut) {
+                def_obj.insert(STEPS_AWARE_REVISION_FIELD.into(), Value::from(def.revision));
                 def_obj.insert(GATE_AWARE_REVISION_FIELD.into(), Value::from(def.revision));
             }
         }
@@ -1009,6 +1009,8 @@ fn encode_owned(data: &Owned) -> io::Result<Vec<u8>> {
             if let Some(arr) = revs_map.get_mut(id).and_then(Value::as_array_mut) {
                 for (rev, raw_rev) in revs.iter().zip(arr.iter_mut()) {
                     if let Some(rev_obj) = raw_rev.as_object_mut() {
+                        rev_obj
+                            .insert(STEPS_AWARE_REVISION_FIELD.into(), Value::from(rev.revision));
                         rev_obj.insert(GATE_AWARE_REVISION_FIELD.into(), Value::from(rev.revision));
                     }
                 }
@@ -1021,6 +1023,10 @@ fn encode_owned(data: &Owned) -> io::Result<Vec<u8>> {
     {
         for (entry, raw) in data.routines.runs.iter().zip(runs.iter_mut()) {
             if let Some(def_obj) = raw.get_mut("definition").and_then(Value::as_object_mut) {
+                def_obj.insert(
+                    STEPS_AWARE_REVISION_FIELD.into(),
+                    Value::from(entry.definition.revision),
+                );
                 def_obj.insert(
                     GATE_AWARE_REVISION_FIELD.into(),
                     Value::from(entry.definition.revision),
@@ -1048,7 +1054,7 @@ fn encode_owned(data: &Owned) -> io::Result<Vec<u8>> {
     Ok(serde_json::to_vec(&json)?)
 }
 
-fn decode_owned(reader: impl io::Read) -> io::Result<(Owned, GateAwareMarkers)> {
+fn decode_owned(reader: impl io::Read) -> io::Result<(Owned, RevisionMarkers, RevisionMarkers)> {
     let mut json: Value = serde_json::from_reader(reader)?;
     if let Some(extra) = json
         .as_object_mut()
@@ -1056,8 +1062,9 @@ fn decode_owned(reader: impl io::Read) -> io::Result<(Owned, GateAwareMarkers)> 
     {
         serde_json::from_value::<AntigravityRecords>(extra)?.restore(&mut json)?;
     }
-    let gate_aware = GateAwareMarkers::capture(&json);
-    Ok((serde_json::from_value(json)?, gate_aware))
+    let gate_aware = RevisionMarkers::capture(&json, GATE_AWARE_REVISION_FIELD);
+    let steps = RevisionMarkers::capture(&json, STEPS_AWARE_REVISION_FIELD);
+    Ok((serde_json::from_value(json)?, gate_aware, steps))
 }
 
 // Keep payloads outside ownership-v1 so a rolled-back host rewriting that
@@ -1088,11 +1095,13 @@ pub(crate) struct Ledger {
 impl Ledger {
     pub(crate) fn open(dir: &Path) -> io::Result<Self> {
         let path = dir.join(LEDGER);
-        let (mut data, gate_aware) = match File::open(&path) {
+        let (mut data, gate_aware, steps) = match File::open(&path) {
             Ok(f) => decode_owned(BufReader::new(f))?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                (Owned::default(), GateAwareMarkers::default())
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (
+                Owned::default(),
+                RevisionMarkers::default(),
+                RevisionMarkers::default(),
+            ),
             Err(e) => return Err(e),
         };
         let sidecar = match File::open(dir.join(ROUTINE_GATES_SIDECAR)) {
@@ -1104,7 +1113,7 @@ impl Ledger {
             Err(e) if e.kind() == io::ErrorKind::NotFound => RoutineGatesSidecar::default(),
             Err(e) => return Err(e),
         };
-        restore_steps(dir, &mut data)?;
+        restore_steps(dir, &mut data, &steps)?;
         let queues = match File::open(dir.join(QUEUES)) {
             Ok(file) => serde_json::from_reader(BufReader::new(file))?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
@@ -1375,7 +1384,7 @@ impl Ledger {
     }
 }
 
-fn sync_dir(state_dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(state_dir: &Path) -> io::Result<()> {
     // fsync is defined for directory descriptors on supported local filesystems.
     // Rust may use Darwin F_FULLFSYNC for File::sync_all, intended for regular files.
     let dir = File::open(state_dir)?;
@@ -1406,18 +1415,30 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 pub(crate) const STEPS: &str = "routine-steps-v1.json";
+fn step_context(d: &ox_desk_core::routines::RoutineDefinition) -> Value {
+    serde_json::json!({"folder":d.folder,"checkout":d.checkout,"schedule":d.schedule,"event":d.event,"enabled":d.enabled,"archived":d.archived,"gate_timeout_seconds":d.gate_timeout_seconds})
+}
 fn save_steps(dir: &Path, data: &Owned) -> io::Result<()> {
     let mut saves = std::collections::BTreeMap::new();
-    for def in data
+    // Retain empty revisions as clear markers while older step revisions exist.
+    let pipelines: std::collections::HashSet<_> = data
         .routines
         .definitions
         .values()
         .chain(data.routines.revisions.values().flatten())
         .filter(|d| !d.steps.is_empty())
+        .map(|d| &d.id)
+        .collect();
+    for def in data
+        .routines
+        .definitions
+        .values()
+        .chain(data.routines.revisions.values().flatten())
+        .filter(|d| pipelines.contains(&d.id))
     {
         saves.insert(
             format!("def:{}:{}", def.id, def.revision),
-            serde_json::json!({"steps":def.steps,"authority":def.gate_authorized_by}),
+            serde_json::json!({"steps":def.steps,"context":step_context(def)}),
         );
     }
     for e in data
@@ -1430,57 +1451,82 @@ fn save_steps(dir: &Path, data: &Owned) -> io::Result<()> {
             format!("run:{}", e.run.id),
             serde_json::json!({
             "steps":e.definition.steps, "results":e.run.step_results,
-            "authority":e.definition.gate_authorized_by, "job":e.step_job,
+            "context":step_context(&e.definition), "job":e.step_job,
             "sensitivity":e.step_sensitivity,
             }),
         );
     }
-    if saves.is_empty() {
-        return Ok(());
-    }
     let path = dir.join(STEPS);
     let old = crate::engine::review_guide::read_records(&path)?;
-    saves.retain(|k, v| old.get(k).is_none_or(|r| r["value"] != *v));
-    if saves.is_empty() {
+    let known = |k: &str| k.starts_with("def:") || k.starts_with("run:");
+    if saves
+        .iter()
+        .all(|(k, v)| old.get(k).is_some_and(|r| r["value"] == *v))
+        && old.keys().all(|k| !known(k) || saves.contains_key(k))
+    {
         return Ok(());
     }
     crate::engine::review_guide::update(&path, |entries| {
+        entries.retain(|k, _| !known(k) || saves.contains_key(k));
         for (key, v) in saves {
             let row = entries.entry(key).or_insert_with(|| serde_json::json!({}));
-            row["updated"] = crate::engine::fleet::now().into();
-            row["value"] = v;
+            if row["value"] != v {
+                row["updated"] = crate::engine::fleet::now().into();
+                row["value"] = v;
+            }
         }
     })
 }
-fn restore_steps(dir: &Path, data: &mut Owned) -> io::Result<()> {
+fn restore_steps(dir: &Path, data: &mut Owned, aware: &RevisionMarkers) -> io::Result<()> {
     let rows = crate::engine::review_guide::read_records(&dir.join(STEPS))?;
-    let restore = |def: &mut ox_desk_core::routines::RoutineDefinition,
-                   row: &serde_json::Value|
-     -> io::Result<()> {
-        def.steps = serde_json::from_value(row["steps"].clone())?;
-        def.gate_authorized_by = serde_json::from_value(row["authority"].clone())?;
-        Ok(())
-    };
-    for d in data
-        .routines
-        .definitions
-        .values_mut()
-        .chain(data.routines.revisions.values_mut().flatten())
-    {
-        if d.steps.is_empty()
-            && let Some(row) = rows.get(&format!("def:{}:{}", d.id, d.revision))
+    let mut defs: BTreeMap<&str, BTreeMap<u64, &Value>> = BTreeMap::new();
+    for (key, row) in &rows {
+        if let Some((id, rev)) = key.strip_prefix("def:").and_then(|k| k.rsplit_once(':'))
+            && let Ok(rev) = rev.parse()
         {
-            restore(d, &row["value"])?
+            defs.entry(id).or_default().insert(rev, &row["value"]);
         }
     }
-    for e in &mut data.routines.runs {
-        if e.definition.steps.is_empty()
-            && let Some(row) = rows.get(&format!("run:{}", e.run.id))
-        {
-            restore(&mut e.definition, &row["value"])?;
-            e.run.step_results = serde_json::from_value(row["value"]["results"].clone())?;
-            e.step_job = serde_json::from_value(row["value"]["job"].clone())?;
-            if let Some(levels) = row["value"].get("sensitivity") {
+    let restore = |def: &mut ox_desk_core::routines::RoutineDefinition,
+                   run: Option<&Value>|
+     -> io::Result<()> {
+        let prior = defs
+            .get(def.id.as_str())
+            .and_then(|map| map.range(..=def.revision).next_back());
+        if let Some(row) = run.or_else(|| prior.map(|(_, v)| *v)) {
+            if def.steps.is_empty() {
+                def.steps = serde_json::from_value(row["steps"].clone())?;
+            }
+            // Only the gate ledger may restore authority. An older editor could
+            // change a trigger or directory without seeing executable steps.
+            if def.has_step_gate() && row["context"] != step_context(def) {
+                def.gate_authorized_by = None;
+            }
+        }
+        Ok(())
+    };
+    for (id, d) in &mut data.routines.definitions {
+        if !aware.definition_is_aware(id, d) {
+            restore(d, None)?;
+        }
+    }
+    for (id, revs) in &mut data.routines.revisions {
+        for (idx, d) in revs.iter_mut().enumerate() {
+            if !aware.revision_is_aware(id, idx, d) {
+                restore(d, None)?;
+            }
+        }
+    }
+    for (idx, e) in data.routines.runs.iter_mut().enumerate() {
+        if aware.run_definition_is_aware(idx, &e.definition) {
+            continue;
+        }
+        let row = rows.get(&format!("run:{}", e.run.id)).map(|r| &r["value"]);
+        restore(&mut e.definition, row)?;
+        if let Some(row) = row {
+            e.run.step_results = serde_json::from_value(row["results"].clone())?;
+            e.step_job = serde_json::from_value(row["job"].clone())?;
+            if let Some(levels) = row.get("sensitivity") {
                 e.step_sensitivity = serde_json::from_value(levels.clone())?;
             }
         }

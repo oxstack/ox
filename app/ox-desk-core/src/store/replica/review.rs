@@ -6,6 +6,7 @@ use crate::{host_protocol::GitDiffScope, review_guide::*, side_chat::*};
 pub struct ReviewTools {
     pub boards: crate::fleet::BoardState,
     pending_board: Option<String>,
+    board_mutations: std::collections::BTreeSet<String>,
     pub guide: Option<ReviewGuide>,
     pub chat: Option<SideChatSession>,
     pub step: usize,
@@ -20,6 +21,10 @@ pub struct ReviewTools {
 }
 impl ReviewTools {
     pub(super) fn disconnected(&mut self) {
+        if !self.board_mutations.is_empty() {
+            self.board_mutations.clear();
+            self.boards.error = Some("Connection lost. Check the host before retrying.".into());
+        }
         for id in [
             self.pending_board.clone(),
             self.pending_chat.clone(),
@@ -50,10 +55,14 @@ impl ReviewTools {
     }
     pub(super) fn receive(&mut self, id: &str, result: ReviewResult) {
         match result {
-            ReviewResult::Fleet(runs, hosts) if self.pending_board.as_deref() == Some(id) => {
+            ReviewResult::Fleet(runs, hosts)
+                if self.board_mutations.remove(id) || self.pending_board.as_deref() == Some(id) =>
+            {
                 self.boards.runs = runs;
                 self.boards.hosts = hosts;
-                self.pending_board = None;
+                if self.pending_board.as_deref() == Some(id) {
+                    self.pending_board = None;
+                }
             }
             ReviewResult::Evidence(b) if self.pending_board.as_deref() == Some(id) => {
                 self.boards.evidence = Some(*b);
@@ -71,6 +80,9 @@ impl ReviewTools {
         }
     }
     pub(super) fn fail(&mut self, id: &str, error: &str) {
+        if self.board_mutations.remove(id) {
+            self.boards.error = Some(error.into());
+        }
         if self.pending_board.as_deref() == Some(id) {
             self.boards.error = Some(error.into());
             self.pending_board = None;
@@ -121,6 +133,12 @@ impl Store {
         }
         choices
     }
+    pub fn back_to_fleet(&mut self, owner: &str) {
+        let b = &mut self.review_tools_mut(owner).boards;
+        b.panel = Some(crate::fleet::Panel::Fleet);
+        b.candidate = None;
+        self.refresh_board(owner);
+    }
     pub fn candidate_evidence(&mut self, owner: &str, run: String, node: String) {
         let b = &mut self.review_tools_mut(owner).boards;
         b.candidate = Some((run, node));
@@ -130,9 +148,6 @@ impl Store {
     }
     pub fn refresh_board(&mut self, owner: &str) {
         let t = self.review_tools_mut(owner);
-        if t.pending_board.is_some() {
-            return;
-        }
         match t.boards.panel {
             Some(crate::fleet::Panel::Fleet) => {
                 self.fleet_command(owner, crate::fleet::FleetAction::List);
@@ -175,8 +190,13 @@ impl Store {
                     t.boards.paths.clear();
                     t.boards.run_id = None;
                 }
-                t.pending_board = Some(id);
-                t.boards.error = None;
+                if matches!(&action,Action::Fleet(_,op) if !matches!(**op,crate::fleet::FleetAction::List|crate::fleet::FleetAction::Evidence{..}))
+                {
+                    t.board_mutations.insert(id);
+                    t.boards.error = None;
+                } else {
+                    t.pending_board = Some(id);
+                }
             }
             Action::GenerateReviewGuide(_, request) => {
                 t.step = 0;
@@ -336,4 +356,17 @@ impl Store {
             self.review_tools_mut(thread).guide.as_mut().unwrap().stale = true
         }
     }
+}
+
+#[test]
+fn fleet_conflict_survives_a_later_board_refresh() {
+    let mut t = ReviewTools {
+        pending_board: Some("refresh".into()),
+        ..Default::default()
+    };
+    t.board_mutations.insert("apply".into());
+    t.fail("apply", "Conflict");
+    t.receive("refresh", ReviewResult::Fleet(vec![], vec![]));
+    assert_eq!(t.boards.error.as_deref(), Some("Conflict"));
+    assert!(t.board_mutations.is_empty() && t.pending_board.is_none());
 }

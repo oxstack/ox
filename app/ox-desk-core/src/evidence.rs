@@ -114,26 +114,26 @@ impl EvidenceBoard {
             let fact = self
                 .facts
                 .iter()
-                .rev()
                 .filter(|f| !f.stale && !f.command.is_empty())
-                .filter(|f| {
+                .filter_map(|f| {
                     let cmd = statement.trim_start_matches(['-', ' ', '`']);
-                    let Some(suffix) = cmd.strip_prefix(&f.command) else {
-                        return false;
-                    };
+                    let suffix = cmd.strip_prefix(&f.command)?;
                     let verdict = suffix
                         .trim_start_matches(['`', ' ', ':'])
                         .to_ascii_lowercase();
-                    ["passed", "failed", "succeeded"].iter().any(|word| {
-                        verdict
-                            .strip_prefix(word)
-                            .is_some_and(|rest| rest.trim_matches(['.', '!', ' ']).is_empty())
-                    })
+                    ["passed", "failed", "succeeded"]
+                        .iter()
+                        .any(|word| {
+                            verdict
+                                .strip_prefix(word)
+                                .is_some_and(|rest| rest.trim_matches(['.', '!', ' ']).is_empty())
+                        })
+                        .then_some((f, verdict.starts_with("failed")))
                 })
-                .max_by_key(|f| f.recorded_at);
+                .max_by_key(|(f, _)| f.recorded_at);
             let status = match fact {
                 None => ClaimStatus::Unverified,
-                Some(f) if (f.exit_code == 0) != lower.contains("failed") => {
+                Some((f, claimed_failed)) if (f.exit_code == 0) != claimed_failed => {
                     ClaimStatus::VerifiedByFact
                 }
                 _ => ClaimStatus::Contradicted,
@@ -143,7 +143,7 @@ impl EvidenceBoard {
                 source_turn_id: turn.into(),
                 route: self.scope.route.clone(),
                 statement,
-                matched_fact_id: fact.map(|f| f.id.clone()),
+                matched_fact_id: fact.map(|(f, _)| f.id.clone()),
                 status,
                 recorded_at: time,
             })
@@ -161,6 +161,13 @@ impl ClaimStatus {
     }
 }
 impl EvidenceFact {
+    pub fn duration_label(&self) -> String {
+        if self.duration_ms == 0 {
+            String::new()
+        } else {
+            format!(" / {} ms", self.duration_ms)
+        }
+    }
     pub fn counts(&self) -> String {
         let n = |v: Option<u32>| v.map_or_else(|| "-".into(), |v| v.to_string());
         format!("{} passed / {} failed", n(self.passed), n(self.failed))

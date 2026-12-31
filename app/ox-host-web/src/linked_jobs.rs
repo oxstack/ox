@@ -35,6 +35,8 @@ pub enum Operation {
         /// Sent only when the target host advertised `routine_gates` in inventory.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         routine_gates: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        multi_stage_routines: bool,
         /// True when a terminal agent's launch permission on the sending host was unverified.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unverified_level: bool,

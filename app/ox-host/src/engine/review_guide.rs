@@ -53,6 +53,9 @@ pub(crate) fn read_records(path: &Path) -> io::Result<Records> {
     let mut records: Records = serde_json::from_slice(&bytes)?;
     for record in records.values_mut() {
         if !record.is_object() {
+            if path.ends_with(super::fleet::FILE) {
+                continue;
+            }
             return Err(io::Error::other("Invalid review record"));
         }
         for kind in ["Chat", "Guide"] {
@@ -66,10 +69,7 @@ pub(crate) fn read_records(path: &Path) -> io::Result<Records> {
 }
 
 pub(crate) fn update(path: &Path, edit: impl FnOnce(&mut Records)) -> io::Result<()> {
-    use std::{
-        fs::{File, OpenOptions},
-        os::unix::fs::OpenOptionsExt,
-    };
+    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
     let dir = path.parent().unwrap();
     ox_host_service::private_directory(dir)?;
     let lock = OpenOptions::new()
@@ -90,15 +90,37 @@ pub(crate) fn update(path: &Path, edit: impl FnOnce(&mut Records)) -> io::Result
         Some(crate::durable::STEPS) => usize::MAX,
         _ => limit("OX_REVIEW_GUIDE_SESSIONS", 64),
     };
+    let mut expired = vec![];
     if records.len() > cap {
+        // Leave future Fleet records opaque and outside this release's quota.
+        let mut known = records.len();
+        let fleet = path.ends_with(super::fleet::FILE);
         let mut order: Vec<_> = records
             .iter()
-            .filter(|(_, v)| v["active"] != true)
+            .filter(|(k, v)| {
+                if fleet {
+                    match serde_json::from_value::<ox_desk_core::fleet::FleetRun>(v["run"].clone())
+                    {
+                        Ok(run) if run.id.as_str() == k.as_str() => return !run.status.active(),
+                        _ => {
+                            known -= 1;
+                            return false;
+                        }
+                    }
+                }
+                v["active"] != true
+            })
             .map(|(k, v)| (v["updated"].as_u64(), k.clone()))
             .collect();
         order.sort_unstable();
-        for (_, key) in order.into_iter().take(records.len() - cap) {
-            records.remove(&key);
+        for (_, key) in order.into_iter().take(known.saturating_sub(cap)) {
+            if let Some(row) = records.remove(&key)
+                && fleet
+                && let Ok(run) =
+                    serde_json::from_value::<ox_desk_core::fleet::FleetRun>(row["run"].clone())
+            {
+                expired.push(run);
+            }
         }
     }
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
@@ -108,7 +130,12 @@ pub(crate) fn update(path: &Path, edit: impl FnOnce(&mut Records)) -> io::Result
     }
     file.as_file().sync_all()?;
     file.persist(path)?;
-    File::open(dir)?.sync_all()
+    crate::durable::sync_dir(dir)?;
+    drop(lock);
+    for run in expired {
+        super::fleet::retire_refs(&run, &Default::default());
+    }
+    Ok(())
 }
 
 pub(crate) fn absorb(dir: &Path, other: &Path) -> io::Result<()> {
@@ -126,12 +153,16 @@ pub(crate) fn absorb_files(dir: &Path, other: &Path, names: &[&str]) -> io::Resu
                 if incoming["updated"].as_u64() > current["updated"].as_u64() {
                     std::mem::swap(current, &mut incoming);
                 }
-                for (k, v) in incoming.as_object().unwrap() {
-                    current
-                        .as_object_mut()
-                        .unwrap()
-                        .entry(k)
-                        .or_insert_with(|| v.clone());
+                if *name == super::evidence::FILE {
+                    super::evidence::absorb(current, &incoming);
+                }
+                let (Some(incoming), Some(current)) =
+                    (incoming.as_object(), current.as_object_mut())
+                else {
+                    continue;
+                };
+                for (k, v) in incoming {
+                    current.entry(k).or_insert_with(|| v.clone());
                 }
             }
         })?;
@@ -208,7 +239,6 @@ impl Engine {
                 {
                     crate::action_journal::Admission::Accepted(_) => self.board_action(
                         client,
-                        &id,
                         &scope,
                         &owner,
                         Action::Fleet(
@@ -217,7 +247,7 @@ impl Engine {
                         ),
                     )?,
                     crate::action_journal::Admission::New => {
-                        let outcome = self.board_action(client, &id, &scope, &owner, action);
+                        let outcome = self.board_action(client, &scope, &owner, action);
                         let reply = match &outcome {
                             Ok(_) => Server::Ack { id: receipt },
                             Err(e) => Server::Error {
@@ -230,7 +260,7 @@ impl Engine {
                     }
                 }
             } else {
-                self.board_action(client, &id, &scope, &owner, action)?
+                self.board_action(client, &scope, &owner, action)?
             };
             return self.reply(
                 client,

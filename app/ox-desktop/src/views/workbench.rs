@@ -3389,7 +3389,7 @@ impl Workbench {
             .text_color(rgb(p.fg))
             .child(header_bar)
             .children(detail_move_panel.map(|panel| panel.flex_shrink_0()))
-            .child(if let Some(board) = self.board_panel(cx) {
+            .child(if let Some(board) = self.board_panel(window, cx) {
                 board
             } else {
                 split.into_any_element()

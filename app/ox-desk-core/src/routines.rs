@@ -740,6 +740,12 @@ impl RoutineDefinition {
         self.steps.iter().any(|s| s.gate_command.is_some())
     }
     pub fn ordered_steps(&self) -> Result<Vec<RoutineStep>, String> {
+        let cap = crate::review_guide::limit("OX_ROUTINE_MAX_STEPS", 32);
+        if self.steps.len() > cap {
+            return Err(format!(
+                "Too many routine steps (OX_ROUTINE_MAX_STEPS={cap})"
+            ));
+        }
         let mut names = std::collections::BTreeSet::new();
         for step in &self.steps {
             if step.name.trim().is_empty()
@@ -751,7 +757,9 @@ impl RoutineDefinition {
                     step.name
                 ));
             }
-            if step.instructions.trim().is_empty()
+            if step.name.len() > 128
+                || step.instructions.len() > 64 * 1024
+                || step.instructions.trim().is_empty()
                 || step.instructions.contains('\0')
                 || step.name.chars().any(char::is_control)
                 || step
@@ -763,7 +771,7 @@ impl RoutineDefinition {
                     .host
                     .iter()
                     .chain(&step.placement)
-                    .any(|s| s.trim().is_empty())
+                    .any(|s| !crate::side_chat::valid_model(s))
             {
                 return Err(format!(
                     "Invalid instructions, gate or placement for step {}",

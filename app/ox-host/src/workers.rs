@@ -173,6 +173,12 @@ pub(crate) enum Caller {
         launch: String,
     },
     External(ExternalCaller),
+    Routine {
+        project: std::path::PathBuf,
+        level: Level,
+        launch: String,
+        runtime: Runtime,
+    },
     Operator {
         scope: Scope,
         parent: String,
@@ -587,6 +593,14 @@ pub(crate) fn parent_ref(caller: &Caller, session: Option<String>) -> ParentRef 
             session: None,
             runtime: stamp.parent.runtime,
         },
+        Caller::Routine {
+            project, runtime, ..
+        } => ParentRef {
+            project: project.clone(),
+            runtime: Some(*runtime),
+            session: None,
+            scope: None,
+        },
         Caller::External(c) => ParentRef {
             project: c.project.clone(),
             scope: None,
@@ -600,6 +614,7 @@ pub(crate) fn launch_identity(caller: &Caller) -> String {
     match caller {
         Caller::Hosted { launch, .. } => launch_digest("helper", launch),
         Caller::Linked { stamp, .. } => format!("link:{}", stamp.device),
+        Caller::Routine { launch, .. } => launch_digest("routine", launch),
         Caller::External(c) => launch_digest("terminal", &c.launch),
         Caller::Operator { device, .. } => format!("operator:{device}"),
     }

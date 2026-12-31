@@ -9,7 +9,7 @@ specific reason it stays elsewhere.
 
 In the Desktop workbench header or the phone's conversation tools, open
 **Run on…**. Select at least two host, route and model combinations. Enter
-a prompt and run it across the fleet or choose **Explore alternatives**.
+a prompt and choose **Fan out** or **Explore alternatives**.
 Each worker starts from the same Git checkpoint, including eligible dirty
 and untracked files. Checkpoint exclusions and paired checkout policy apply.
 Inspect a candidate, send steering text, cancel it or open its local session.
@@ -25,7 +25,11 @@ After an interrupted run, inspect workers before launching replacements.
 actions, routine gates and supported command execution events contribute
 facts. A changed Git tree marks older evidence stale on refresh. Claims
 without a matching command remain unverified. Evidence is advisory and
-never gates sends, pushes or application of a candidate.
+never gates sends, pushes or application of a candidate. Commands and claims
+first seen in history are stale. Outside a Git checkout the host compares
+file metadata. By default the host keeps 512 facts per workspace and per
+board, and 256 claims per board. Adjust `OX_EVIDENCE_MAX_FACTS` and
+`OX_EVIDENCE_MAX_CLAIMS` on the host, or use 0 for unlimited retention.
 
 Use `ox routine create` or `ox routine edit` with JSON or TOML on stdin.
 For example, append these tables to a TOML routine definition.

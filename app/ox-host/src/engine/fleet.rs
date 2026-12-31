@@ -19,8 +19,11 @@ pub(super) struct Fleet {
     next: Instant,
 }
 impl Fleet {
-    fn record(&mut self, run: FleetRun) {
+    pub(super) fn record(&mut self, run: FleetRun) {
         self.runs.insert(run.id.clone(), run);
+        self.trim();
+    }
+    fn trim(&mut self) {
         let cap = ox_desk_core::review_guide::limit("OX_FLEET_RUNS_MAX", 64);
         while self.runs.len() > cap {
             let Some(key) = self
@@ -43,8 +46,17 @@ impl Fleet {
     }
     pub(super) fn open(dir: &Path) -> io::Result<Self> {
         let mut runs = BTreeMap::new();
+        let mut retired = Vec::new();
         for (key, value) in read_records(&dir.join(FILE))? {
-            let mut run: FleetRun = serde_json::from_value(value["run"].clone())?;
+            let mut run = match serde_json::from_value::<FleetRun>(value["run"].clone()) {
+                Ok(r) if r.id == key => r,
+                _ => {
+                    ox_host_service::errlog::record(&format!(
+                        "Skipping unreadable Fleet record {key}"
+                    ));
+                    continue;
+                }
+            };
             if run.status.active() {
                 for n in run.nodes.iter_mut().filter(|n| n.status.active()) {
                     n.status = FleetStatus::Failed;
@@ -53,23 +65,61 @@ impl Fleet {
                     );
                 }
                 run.status = FleetStatus::Failed;
-                persist(dir, &mut run)?;
+                run.updated_at = now().max(run.updated_at.saturating_add(1));
+                retired.push(key.clone());
             }
             runs.insert(key, run);
         }
-        Ok(Self {
+        if !retired.is_empty()
+            || runs.len() > ox_desk_core::review_guide::limit("OX_FLEET_RUNS_MAX", 64)
+        {
+            update(&dir.join(FILE), |rows| {
+                for key in retired {
+                    if let Some(row) = rows.get_mut(&key)
+                        && row["updated"].as_u64().unwrap_or_default() <= runs[&key].updated_at
+                    {
+                        write_row(row, &runs[&key]);
+                    }
+                }
+            })?;
+        }
+        let mut fleet = Self {
             runs,
             next: Instant::now(),
-        })
+        };
+        fleet.trim();
+        Ok(fleet)
     }
 }
+pub(super) fn retire_refs(run: &FleetRun, policy: &GitDiffPolicy) {
+    if uuid::Uuid::parse_str(&run.id).is_err() {
+        return;
+    }
+    if let Err(e) = checkout(&run.parent_scope.project, policy, |git| {
+        git.verify_root()?;
+        let prefix = format!("refs/ox/fleet/{}/", run.id);
+        for reference in git
+            .git(&["for-each-ref", "--format=%(refname)", &prefix])?
+            .lines()
+            .filter(|r| r.starts_with(&prefix))
+        {
+            git.git(&["update-ref", "-d", reference])?;
+        }
+        Ok(())
+    }) {
+        ox_host_service::errlog::record(&format!("Fleet ref cleanup: {e}"));
+    }
+}
+fn write_row(row: &mut Value, run: &FleetRun) {
+    row["updated"] = run.updated_at.into();
+    row["active"] = run.status.active().into();
+    row["run"] = json!(run);
+}
 fn persist(dir: &Path, run: &mut FleetRun) -> io::Result<()> {
-    run.updated_at = now().max(run.updated_at + 1);
+    run.updated_at = now().max(run.updated_at.saturating_add(1));
     update(&dir.join(FILE), |rows| {
         let row = rows.entry(run.id.clone()).or_insert_with(|| json!({}));
-        row["updated"] = run.updated_at.into();
-        row["active"] = run.status.active().into();
-        row["run"] = json!(run);
+        write_row(row, run);
     })
 }
 pub(super) fn fingerprint(root: &Path, policy: &GitDiffPolicy) -> io::Result<String> {
@@ -82,29 +132,27 @@ fn snapshot(scope: &Scope, id: &str, policy: &GitDiffPolicy) -> io::Result<(Stri
     checkout(&scope.project, policy, |git| {
         let oid = git.snapshot()?.oid;
         let reference = format!("refs/ox/fleet/{id}/base");
+        let tree = git.git(&["rev-parse", &format!("{oid}^{{tree}}")])?;
         git.git(&["update-ref", &reference, &oid, ""])?;
-        Ok((
-            git.git(&["rev-parse", &format!("{oid}^{{tree}}")])?,
-            reference,
-        ))
+        Ok((tree, reference))
     })
 }
 fn fork(root: &Path, base: &str, policy: &GitDiffPolicy) -> io::Result<PathBuf> {
     checkout(root, policy, |git| {
+        git.verify_root()?;
         let dir = root.join(ox_worktree::DIR);
         std::fs::create_dir_all(&dir)?;
         if dir.canonicalize()? != dir {
             return Err(io::Error::other("Invalid worktree directory"));
         }
         let path = dir.join(format!("fleet-{}", uuid::Uuid::new_v4()));
-        git.git(&[
-            "worktree",
-            "add",
-            "--detach",
-            path.to_str()
-                .ok_or_else(|| io::Error::other("Invalid worktree path"))?,
-            base,
-        ])?;
+        let name = path
+            .to_str()
+            .ok_or_else(|| io::Error::other("Invalid worktree path"))?;
+        if let Err(error) = git.git(&["worktree", "add", "--detach", name, base]) {
+            let _ = git.git(&["worktree", "remove", "--", name]);
+            return Err(error);
+        }
         Ok(path)
     })
 }
@@ -186,7 +234,6 @@ impl Engine {
     pub(super) fn board_action(
         &mut self,
         client: u64,
-        key: &str,
         scope: &Scope,
         owner: &str,
         action: Action,
@@ -212,7 +259,11 @@ impl Engine {
         if op.starts_work() && (self.draining.is_some() || self.update_reserved()) {
             return Err(io::Error::other(crate::handover::REFUSAL));
         }
-        let routes = self.config.prepare()?.routes;
+        let routes = if matches!(*op, FleetAction::Start { .. }) {
+            self.config.prepare()?.routes
+        } else {
+            Default::default()
+        };
         if !op.valid(|r| routes.contains(r)) {
             return Err(io::Error::other(
                 "Invalid Fleet selection, prompt, model or node count. Check OX_FLEET_MAX_NODES.",
@@ -226,6 +277,14 @@ impl Engine {
                 prompt,
                 targets,
             } => {
+                if !self.running.get(scope).is_some_and(|live| {
+                    live.store.catalog_row(owner).is_some()
+                        && live.store.transcript(owner).is_some()
+                }) {
+                    return Err(io::Error::other(
+                        "Open the live parent session before starting Fleet",
+                    ));
+                }
                 let caller = Caller::Operator {
                     scope: scope.clone(),
                     parent: owner.into(),
@@ -260,6 +319,7 @@ impl Engine {
                 let id = uuid::Uuid::new_v4().to_string();
                 let (snapshot_fingerprint, base_checkpoint_ref) = snapshot(scope, &id, &policy)?;
                 let mut run = FleetRun {
+                    extra: Default::default(),
                     id,
                     kind,
                     parent_scope: scope.clone(),
@@ -273,27 +333,39 @@ impl Engine {
                     created_at: now(),
                     updated_at: 0,
                 };
-                for t in targets {
-                    let path = fork(&scope.project, &run.base_checkpoint_ref, &policy)?;
-                    run.nodes.push(FleetNode {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        label: t.route.label().to_string(),
-                        host: t.host,
-                        route: t.route,
-                        model: t.model,
-                        access: t.access,
-                        worker_session_id: None,
-                        worktree_path: Some(path),
-                        status: FleetStatus::Queued,
-                        summary: String::new(),
-                        diff_stats: None,
-                        evidence_summary: None,
-                        review_note: None,
-                        elapsed_ms: 0,
-                        error: None,
-                    })
+                let prepared = (|| -> io::Result<()> {
+                    for t in targets {
+                        let path = fork(&scope.project, &run.base_checkpoint_ref, &policy)?;
+                        self.made_worktrees.insert(path.clone());
+                        run.nodes.push(FleetNode {
+                            extra: Default::default(),
+                            id: uuid::Uuid::new_v4().to_string(),
+                            label: t.route.label().to_string(),
+                            host: t.host,
+                            route: t.route,
+                            model: t.model,
+                            access: t.access,
+                            worker_session_id: None,
+                            worktree_path: Some(path),
+                            status: FleetStatus::Queued,
+                            summary: String::new(),
+                            diff_stats: None,
+                            evidence_summary: None,
+                            review_note: None,
+                            elapsed_ms: 0,
+                            error: None,
+                        })
+                    }
+                    crate::worktrees::save(&self.state_dir, &self.made_worktrees)?;
+                    persist(&self.state_dir, &mut run)
+                })();
+                if let Err(e) = prepared {
+                    for node in &mut run.nodes {
+                        self.rollback_candidate(scope, node);
+                    }
+                    retire_refs(&run, &policy);
+                    return Err(e);
                 }
-                persist(&self.state_dir, &mut run)?;
                 for (node, mut start) in run.nodes.iter_mut().zip(starts) {
                     start.checkout = node.worktree_path.clone();
                     let launch = if node.host == "parent" {
@@ -324,11 +396,13 @@ impl Engine {
                         }
                         Err(error) => {
                             node.status = FleetStatus::Failed;
+                            self.rollback_candidate(scope, node);
                             node.error = Some(error)
                         }
                     }
                 }
                 if run.nodes.iter().all(|n| !n.status.active()) {
+                    retire_refs(&run, &policy);
                     run.status = FleetStatus::Failed
                 }
                 let saved = persist(&self.state_dir, &mut run);
@@ -380,6 +454,13 @@ impl Engine {
                     if n.status != FleetStatus::Completed {
                         return Err(io::Error::other("Wait for a completed candidate"));
                     }
+                    if self.shared_checkout(scope, owner, None) {
+                        return Err(io::Error::other(wire::SHARED_CHECKOUT_WARNING));
+                    }
+                    let path = n
+                        .worktree_path
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("No candidate checkout"))?;
                     let policy = self.board_policy();
                     let target = format!("refs/ox/fleet/{run}/{node}");
                     let diff = stats(&scope.project, &r.base_checkpoint_ref, &target, &policy)?;
@@ -389,8 +470,7 @@ impl Engine {
                             .iter()
                             .filter(|p| files.is_empty() || files.contains(p))
                             .any(|p| {
-                                !valid_selection(&scope.project, p)
-                                    || !valid_selection(n.worktree_path.as_ref().unwrap(), p)
+                                !valid_selection(&scope.project, p) || !valid_selection(path, p)
                             })
                     {
                         return Err(io::Error::other("Invalid selection or symlink"));
@@ -425,21 +505,7 @@ impl Engine {
                     } else {
                         None
                     };
-                    if n.host != "parent" {
-                        self.control_fleet_job(job, steer, Replier::Client(client, key.into()))?;
-                    } else if let Some((child, session, _)) = self.workers.job(job) {
-                        let child = child.clone();
-                        let action = match steer {
-                            Some(text) => Action::SendText(Some(session.to_owned()), text),
-                            None => Action::Stop(session.to_owned()),
-                        };
-                        self.act(client, key, &child, action, None)?;
-                        self.process(&child, vec![], true)?;
-                    } else if steer.is_none() {
-                        self.abort_launch(job)?;
-                    } else {
-                        return Err(io::Error::other("Worker is still opening"));
-                    }
+                    self.control_candidate(job, n.host != "parent", steer)?;
                 }
             }
         }
@@ -458,6 +524,54 @@ impl Engine {
                 .map(|h| (h.id, h.name)),
         );
         Ok(ReviewResult::Fleet(runs, hosts))
+    }
+    fn rollback_candidate(&mut self, parent: &Scope, node: &mut FleetNode) {
+        if let Some(path) = node.worktree_path.as_ref()
+            && checkout(&parent.project, &self.board_policy(), |git| {
+                git.verify_root()?;
+                git.git(&[
+                    "worktree",
+                    "remove",
+                    "--",
+                    path.to_str()
+                        .ok_or_else(|| io::Error::other("Invalid Fleet path"))?,
+                ])
+            })
+            .is_ok()
+        {
+            self.made_worktrees.remove(path);
+            node.worktree_path = None;
+            if let Err(e) = crate::worktrees::save(&self.state_dir, &self.made_worktrees) {
+                ox_host_service::errlog::record(&format!("Fleet worktree cleanup: {e}"));
+            }
+        }
+    }
+    pub(super) fn control_candidate(
+        &mut self,
+        job: u64,
+        remote: bool,
+        steer: Option<String>,
+    ) -> io::Result<()> {
+        if remote {
+            return self.control_fleet_job(job, steer);
+        }
+        if let Some((child, session, _)) = self.workers.job(job) {
+            let child = child.clone();
+            if !self.running.contains_key(&child) {
+                return Err(io::Error::other("Worker scope is closed"));
+            }
+            let action = match steer {
+                Some(text) => Action::SendText(Some(session.into()), text),
+                None => Action::Stop(session.into()),
+            };
+            let key = format!("worker-control:{}", uuid::Uuid::new_v4());
+            self.act(routines::ROUTINE_CLIENT, &key, &child, action, None)?;
+            return self.process(&child, vec![], true);
+        }
+        if steer.is_none() && (self.withdraw(job)?.is_some() || self.abort_launch(job)?.is_some()) {
+            return Ok(());
+        }
+        Err(io::Error::other("Worker is still opening or unavailable"))
     }
     pub(super) fn poll_fleet(&mut self, at: Instant) -> io::Result<()> {
         if self.fleet.deadline().is_none_or(|due| at < due) {
@@ -520,42 +634,62 @@ impl Engine {
                     _ => FleetStatus::Running,
                 };
                 if node.status == FleetStatus::Completed {
-                    let root = node.worktree_path.as_ref().unwrap();
-                    if remote.is_none()
-                        && let Some(session) = &node.worker_session_id
-                        && let Ok(board) = self.evidence(
-                            &Scope {
-                                project: root.clone(),
-                                route: node.route.clone(),
-                            },
-                            session,
-                        )
-                    {
-                        node.evidence_summary = Some(board.summary());
-                    }
-                    let result = checkout(root, &policy, |git| {
-                        let oid = if let Some(j) = remote {
-                            match j.diff_target(&run.parent_scope).source {
-                                WorkerDiffSource::Commits { commit, .. } => commit,
-                                _ if report["worker_changes_error"].is_null() => {
-                                    git.git(&["rev-parse", &run.base_checkpoint_ref])?
+                    let result = (|| -> io::Result<FleetDiffStats> {
+                        let root = node
+                            .worktree_path
+                            .as_ref()
+                            .ok_or_else(|| io::Error::other("No candidate checkout"))?;
+                        if remote.is_none()
+                            && let Some(session) = &node.worker_session_id
+                            && let Ok(board) = self.evidence(
+                                &Scope {
+                                    project: root.clone(),
+                                    route: node.route.clone(),
+                                },
+                                session,
+                            )
+                        {
+                            node.evidence_summary = Some(board.summary());
+                        }
+                        checkout(root, &policy, |git| {
+                            let oid = if let Some(j) = remote {
+                                match j.diff_target(&run.parent_scope).source {
+                                    WorkerDiffSource::Commits { repo, commit, .. } => {
+                                        let object = format!("{commit}^{{commit}}");
+                                        if git.git(&["cat-file", "-e", &object]).is_err() {
+                                            git.git(&[
+                                                "fetch",
+                                                "--no-tags",
+                                                "--no-write-fetch-head",
+                                                "--",
+                                                repo.to_str().ok_or_else(|| {
+                                                    io::Error::other("Invalid result checkout")
+                                                })?,
+                                                &commit,
+                                            ])?;
+                                        }
+                                        git.git(&["rev-parse", "--verify", &object])?
+                                    }
+                                    _ if report["worker_changes_error"].is_null() => {
+                                        git.git(&["rev-parse", &run.base_checkpoint_ref])?
+                                    }
+                                    _ => {
+                                        return Err(io::Error::other(
+                                            "Linked worker changes unavailable",
+                                        ));
+                                    }
                                 }
-                                _ => {
-                                    return Err(io::Error::other(
-                                        "Linked worker changes unavailable",
-                                    ));
-                                }
-                            }
-                        } else {
-                            git.snapshot()?.oid
-                        };
-                        git.git(&[
-                            "update-ref",
-                            &format!("refs/ox/fleet/{}/{}", run.id, node.id),
-                            &oid,
-                        ])?;
-                        stats(root, &run.base_checkpoint_ref, &oid, &policy)
-                    });
+                            } else {
+                                git.snapshot()?.oid
+                            };
+                            git.git(&[
+                                "update-ref",
+                                &format!("refs/ox/fleet/{}/{}", run.id, node.id),
+                                &oid,
+                            ])?;
+                            stats(root, &run.base_checkpoint_ref, &oid, &policy)
+                        })
+                    })();
                     match result {
                         Ok(stats) => node.diff_stats = Some(stats),
                         Err(e) => {
@@ -625,6 +759,7 @@ mod tests {
         fs::write(root.join("new"), "new").unwrap();
         let (snapshot_fingerprint, base_checkpoint_ref) = snapshot(&scope, "run", &policy).unwrap();
         let mut run = FleetRun {
+            extra: Default::default(),
             id: "run".into(),
             kind: FleetKind::ParallelFutures,
             parent_scope: scope,
@@ -647,10 +782,19 @@ mod tests {
                 & 0o777,
             0o600
         );
-        assert_eq!(
-            Fleet::open(&policy.state_dir).unwrap().runs["run"].status,
-            FleetStatus::Failed
-        );
+        let file = policy.state_dir.join(FILE);
+        update(&file,|rows|{
+            rows.insert("future".into(),json!({"run":{"status":"future"}}));
+            let r=&mut rows.get_mut("run").unwrap()["run"];
+            r["future_field"]=json!(42);
+            r["nodes"]=json!([{"id":"1","label":"test","host":"parent","route":run.parent_scope.route,"access":ox_desk_core::runtime::Access::Workspace,"status":"running","elapsed_ms":0,"summary":"","future_node":true}]);
+        }).unwrap();
+        let fleet = Fleet::open(&policy.state_dir).unwrap();
+        assert_eq!(fleet.runs["run"].status, FleetStatus::Failed);
+        let saved = read_records(&file).unwrap();
+        assert_eq!(saved["future"]["run"]["status"], "future");
+        assert_eq!(saved["run"]["run"]["future_field"], 42);
+        assert_eq!(saved["run"]["run"]["nodes"][0]["future_node"], true);
         let a = fork(&root, &run.base_checkpoint_ref, &policy).unwrap();
         let b = fork(&root, &run.base_checkpoint_ref, &policy).unwrap();
         for path in [&a, &b, &root] {

@@ -156,6 +156,16 @@ impl Engine {
             return self.answer(reply, result);
         }
         let accepted = self.accept_launch(&caller, start);
+        if matches!(caller, Caller::Routine { .. })
+            && let Ok(Accepted::Launch(_, launch)) = &accepted
+        {
+            let job = launch.origin.job_id;
+            self.start_accepted(
+                accepted,
+                Replier::Channel(std::sync::mpsc::sync_channel(1).0),
+            )?;
+            return self.answer(reply, Ok(json!({"job_id":job})));
+        }
         self.start_accepted(accepted, reply)
     }
     pub(super) fn list_hosts(&mut self, caller: &Caller, reply: Replier) -> io::Result<()> {

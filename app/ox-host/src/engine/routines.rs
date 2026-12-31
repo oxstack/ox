@@ -98,7 +98,7 @@ pub(super) struct RoutineClock {
     pub(super) next: Instant,
     previous: Option<i64>,
     preflights: HashMap<String, Arc<GateControl>>,
-    placements: HashMap<String, Receiver<Result<Value, String>>>,
+    pub(super) placements: HashMap<String, Receiver<Result<Value, String>>>,
 }
 
 impl Default for RoutineClock {
@@ -195,6 +195,20 @@ impl Engine {
                     response.definitions.push(current.clone());
                     return Err("The routine changed on its owner. Review the current revision and try again.".into());
                 }
+                if definition.steps.iter().any(|s| {
+                    s.route
+                        .as_ref()
+                        .unwrap_or(&definition.primary.route)
+                        .is_api()
+                }) {
+                    let routes = self.config.prepare().map_err(|e| e.to_string())?.routes;
+                    for s in &definition.steps {
+                        let r = s.route.as_ref().unwrap_or(&definition.primary.route);
+                        if r.is_api() && !routes.contains(r) {
+                            return Err(format!("Unknown API route for step {}", s.name));
+                        }
+                    }
+                }
                 // Pause and archive remain possible when a workspace is missing.
                 if definition.enabled && !definition.archived {
                     self.routine_folder(&definition, false)?;
@@ -273,6 +287,17 @@ impl Engine {
                     .routines
                     .get(&run)
                     .ok_or("Run not found on this host.")?;
+                if !original.definition.steps.is_empty()
+                    || self
+                        .ledger
+                        .data
+                        .routines
+                        .definitions
+                        .get(&original.run.routine)
+                        .is_some_and(|d| !d.steps.is_empty())
+                {
+                    return Err("Recovery cannot replay a step graph from a single checkpoint. Inspect completed steps before starting a new run.".into());
+                }
                 let recovery = self.recovery_input(original).ok_or(
                     "A backup, a previous completed checkpoint, and an ended attempt are required to resume this run.",
                 )?;
@@ -427,7 +452,9 @@ impl Engine {
         let definition = data.definitions.get(&entry.run.routine)?;
         let backup = definition.backup.as_ref()?;
         let checkpoint = entry.recovery_checkpoint.as_ref()?;
-        if definition.archived
+        if !definition.steps.is_empty()
+            || !entry.definition.steps.is_empty()
+            || definition.archived
             || definition.folder != entry.definition.folder
             || definition.project != entry.definition.project
             || !checkpoint_allowed_for_route(checkpoint, &backup.route)
@@ -466,12 +493,21 @@ impl Engine {
     }
 
     pub(super) fn recover_routines(&mut self) -> io::Result<()> {
+        let local: std::collections::HashSet<_> = self
+            .ledger
+            .data
+            .routines
+            .runs
+            .iter()
+            .filter_map(|e| e.step_job)
+            .filter(|id| self.job_status(*id).is_ok())
+            .collect();
         let cold = &self.cold;
         self.ledger.change(|data| {
             for entry in &mut data.routines.runs {
                 if entry
                     .step_job
-                    .is_some_and(|id| data.forwarded.contains_key(&id))
+                    .is_some_and(|id| data.forwarded.contains_key(&id) || local.contains(&id))
                 {
                     continue;
                 }
@@ -1574,13 +1610,34 @@ impl Engine {
             };
             start.host = step.host.clone();
             start.placement = step.placement.clone();
-            let caller = Caller::External(ox_desk_core::origin::ExternalCaller {
-                project: entry.run.folder.clone().expect("prepared routine folder"),
+            let Some(scope) = entry.scope() else {
+                return self.fail_routine(entry, "Routine folder unavailable".into(), false);
+            };
+            let receipt = crate::action_journal::routine_dispatch(entry);
+            let Some(level) = Level::of(start.runtime, route.access) else {
+                return self.fail_routine(entry, "Unsupported routine access".into(), false);
+            };
+            let caller = Caller::Routine {
+                project: scope.project.clone(),
+                level,
+                launch: receipt.clone(),
                 runtime: start.runtime,
-                session: None,
-                launch: crate::action_journal::routine_dispatch(entry),
-                verified_level: None,
-            });
+            };
+            let hash = digest(
+                &Action::SendText(None, serde_json::to_string(&start)?),
+                &None,
+            )?;
+            match self.action_journal.claim(&scope, &receipt, hash) {
+                Ok(crate::action_journal::Admission::New) => {}
+                Ok(_) => {
+                    return self.fail_routine(
+                        entry,
+                        "Step already dispatched. Inspect workers before retrying.".into(),
+                        false,
+                    );
+                }
+                Err(e) => return self.fail_routine(entry, e.to_string(), false),
+            }
             self.ledger.change(|data| {
                 let e = data.routines.get_mut(id).unwrap();
                 e.sent = true;
@@ -1617,23 +1674,22 @@ impl Engine {
                 Ok(job) => job,
                 Err(e) => return self.fail_routine(entry, e, false),
             };
-            return self
-                .ledger
-                .change(|data| data.routines.get_mut(id).unwrap().step_job = Some(job));
+            self.ledger
+                .change(|data| data.routines.get_mut(id).unwrap().step_job = Some(job))?;
+            if let Some(scope) = entry.scope() {
+                self.action_journal.observe(
+                    &scope,
+                    &Server::Ack {
+                        id: crate::action_journal::routine_dispatch(entry),
+                    },
+                )?;
+            }
+            return Ok(());
         };
         let remote = self.ledger.data.forwarded.get(&job);
         if entry.cancelling {
-            if remote.is_some() {
-                self.control_fleet_job(
-                    job,
-                    None,
-                    Replier::Channel(std::sync::mpsc::sync_channel(1).0),
-                )?
-            } else if let Some((scope, session, _)) = self.workers.job(job) {
-                let scope = scope.clone();
-                let action = Action::Stop(session.into());
-                self.act(ROUTINE_CLIENT, id, &scope, action, None)?;
-                self.process(&scope, vec![], true)?;
+            if let Err(e) = self.control_candidate(job, remote.is_some(), None) {
+                return self.fail_routine(entry, e.to_string(), false);
             }
             return self.ledger.change(|data| {
                 data.routines.get_mut(id).unwrap().run.status = RoutineStatus::Cancelled
@@ -1644,6 +1700,17 @@ impl Engine {
         } else {
             match self.job_status(job) {
                 Ok(v) => v,
+                Err(_) if self.asking.contains_key(&job) => {
+                    json!({"status":"waiting_for_operator"})
+                }
+                Err(_)
+                    if self
+                        .running
+                        .values()
+                        .any(|l| l.launching.as_ref().is_some_and(|a| a.origin.job_id == job)) =>
+                {
+                    return Ok(());
+                }
                 Err(e) => return self.fail_routine(entry, e, false),
             }
         };

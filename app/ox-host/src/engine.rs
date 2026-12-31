@@ -604,6 +604,7 @@ pub(crate) struct Engine {
     receipts: Receipts,
     reviews: review_guide::Jobs,
     fleet: fleet::Fleet,
+    evidence_writer: evidence::Writer,
     action_journal: crate::action_journal::Journal,
     notice_attempts: HashMap<u64, Instant>,
     notice_history: HashMap<u64, notices::HistoryPage>,
@@ -823,6 +824,7 @@ impl Engine {
             receipts: Receipts::default(),
             reviews: Default::default(),
             fleet: fleet::Fleet::open(dir)?,
+            evidence_writer: Default::default(),
             action_journal: crate::action_journal::Journal::open(dir)?,
             notice_attempts: HashMap::new(),
             notice_history: HashMap::new(),
@@ -3587,6 +3589,7 @@ impl Engine {
                             definition,
                             current,
                             routine_gates,
+                            self.client_supports_steps(id),
                         );
                     }
                     let caller = format!("device:{device}");
@@ -5129,6 +5132,17 @@ impl Engine {
             }
         }
         let live = self.running.get_mut(scope).expect("live scope");
+        let prior_turns: HashMap<_, _> = live
+            .state
+            .transcripts
+            .keys()
+            .filter_map(|id| {
+                Some((
+                    id.clone(),
+                    live.store.transcript(id)?.active_turn()?.to_owned(),
+                ))
+            })
+            .collect();
         let watching: Vec<_> = live
             .store
             .prompt_queues
@@ -5822,7 +5836,7 @@ impl Engine {
         if live.opening.is_none() {
             live.fork_origin = None;
         }
-        self.observe_evidence(scope, &changes);
+        self.observe_evidence(scope, &changes, &prior_turns);
         for (client, frame) in &created {
             self.action_journal.observe(scope, frame)?;
             if *client == routines::ROUTINE_CLIENT {
@@ -6117,6 +6131,7 @@ impl Engine {
     /// connected scope.
     fn pending_sends(&self) -> usize {
         self.reviews.len()
+            + self.routine_clock.placements.len()
             + self.fleet.active()
             + self
                 .running
@@ -6163,6 +6178,7 @@ impl Engine {
     /// has not become a turn needs the same room to become one.
     fn forced_grace(&self) -> Duration {
         if self.fleet.active() > 0
+            || !self.routine_clock.placements.is_empty()
             || !self.reviews.is_empty()
             || self.running_turns() > 0
             || self.pending_turns() > 0
@@ -6425,10 +6441,13 @@ impl Engine {
                     Some(scope),
                 )
             }
-            Caller::Linked { project, .. } => (project.clone(), None, None, None, false, None),
+            Caller::Routine { project, .. } | Caller::Linked { project, .. } => {
+                (project.clone(), None, None, None, false, None)
+            }
             Caller::External(c) => (c.project.clone(), None, None, None, true, None),
         };
         let source = match caller {
+            Caller::Routine { level, .. } => Some(*level),
             Caller::External(c) => Some(c.verified_level.map_or_else(
                 || self.terminal_ceiling(),
                 |v| v.min(self.terminal_ceiling()),
@@ -6587,7 +6606,7 @@ impl Engine {
                         }
                     }
                 }
-                Caller::Linked { .. } | Caller::External(_) => {
+                Caller::Routine { .. } | Caller::Linked { .. } | Caller::External(_) => {
                     origin.yolo = Some(YoloAllowance::HostPolicy);
                 }
             }
@@ -6929,7 +6948,9 @@ impl Engine {
                     .filter(|s| crate::workers::valid_session(s)),
                 verified_level: c.verified_level,
             }),
-            Caller::Operator { .. } => Err("Operators act on worker sessions directly.".into()),
+            Caller::Routine { .. } | Caller::Operator { .. } => {
+                Err("Operators act on worker sessions directly.".into())
+            }
         }
     }
     /// Publish and save changed worker marks for a scope, live or cold.
@@ -8232,7 +8253,7 @@ fn bind_approval_alerts(changes: &mut [Change], asks: &[wire::AskView]) {
 fn caller_scope(caller: &Caller) -> Option<&Scope> {
     match caller {
         Caller::Hosted { scope, .. } | Caller::Operator { scope, .. } => Some(scope),
-        Caller::External(_) | Caller::Linked { .. } => None,
+        Caller::Routine { .. } | Caller::External(_) | Caller::Linked { .. } => None,
     }
 }
 fn key_ok(reply: &Replier) -> bool {
@@ -10905,6 +10926,115 @@ mod tests {
             }
         }
 
+        #[test]
+        fn routine_placement_keeps_validated_authority_and_blocks_replacement() {
+            let root = tempfile::tempdir().unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            crate::workers::with_terminal_ceiling(Level::Read, || {
+                for level in [Level::Write, Level::Yolo] {
+                    let caller = Caller::Routine {
+                        project: root.path().into(),
+                        level,
+                        launch: "step".into(),
+                        runtime: Runtime::Codex,
+                    };
+                    let (_, _, source, external) = engine
+                        .worker_source(&caller, ox_desk_core::modes::ModeRequest::Level(level))
+                        .unwrap();
+                    assert_eq!(source, Some(level));
+                    assert!(!external);
+                }
+            });
+            engine
+                .routine_clock
+                .placements
+                .insert("step".into(), std::sync::mpsc::sync_channel(1).1);
+            assert!(!engine.settled_for_replacement());
+            assert!(engine.work_blockers().unwrap().contains("pending send"));
+            assert_eq!(engine.forced_grace(), crate::control::DEFAULT_BOUND);
+        }
+        #[test]
+        fn closed_and_preparing_workers_refuse_board_controls_synchronously() {
+            let root = tempfile::tempdir().unwrap();
+            let (mut engine, parent, worker) =
+                worker_with_parent(root.path(), "workspace", Ceiling::Read);
+            engine.running.remove(&worker);
+            let job = engine.workers.get(&worker, "w").unwrap().origin.job_id;
+            for steer in [None, Some("continue".into())] {
+                assert!(
+                    engine
+                        .control_candidate(job, false, steer)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("closed")
+                );
+            }
+            let mut stamp = origin(workers_parent(&parent, "a"), Ceiling::Read);
+            stamp.job_id = 123;
+            engine.ledger.data.forwarded.insert(123,serde_json::from_value(json!({
+                "origin": stamp,"host":"air","name":"Air","pairing":"paired","request":uuid::Uuid::new_v4(),"status":"preparing","message":""
+            })).unwrap());
+            use ox_desk_core::fleet::FleetAction;
+            let run=serde_json::from_value(json!({
+                "id":"test","kind":"fan_out","parent_scope":parent,"parent_thread_id":"a",
+                "prompt":"try","snapshot_fingerprint":"abc","base_checkpoint_ref":"base","status":"running","created_at":1,"updated_at":1,
+                "nodes":[{"id":"123","host":"air","label":"Air","route":worker.route,"access":Access::Workspace,"status":"running","elapsed_ms":0,"summary":""}]
+            })).unwrap();
+            engine.fleet.record(run);
+            let frames = subscriber(&mut engine, 1, &parent);
+            for (key, op) in [
+                (
+                    "steer",
+                    FleetAction::Steer {
+                        run: "test".into(),
+                        node: "123".into(),
+                        text: "go".into(),
+                    },
+                ),
+                (
+                    "cancel",
+                    FleetAction::Cancel {
+                        run: "test".into(),
+                        node: "123".into(),
+                    },
+                ),
+            ] {
+                engine
+                    .request(
+                        1,
+                        Client::Act {
+                            id: key.into(),
+                            scope: parent.clone(),
+                            action: Action::Fleet("a".into(), Box::new(op)),
+                            approval: None,
+                        },
+                    )
+                    .unwrap();
+                let replies = frames
+                    .try_iter()
+                    .map(|packet| serde_json::from_slice::<Value>(&packet).unwrap())
+                    .filter(|v| v["id"] == key)
+                    .collect::<Vec<_>>();
+                assert_eq!(replies.len(), 1, "{replies:?}");
+                if key == "steer" {
+                    assert_eq!(replies[0]["type"], "error");
+                    assert!(
+                        replies[0]["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("not started"),
+                        "{replies:?}"
+                    );
+                } else {
+                    assert_eq!(replies[0]["type"], "review_result", "{replies:?}");
+                }
+            }
+            assert_eq!(
+                engine.ledger.data.forwarded[&123].summary()["status"],
+                "cancelled"
+            );
+        }
         #[test]
         fn the_operator_can_raise_a_worker_above_its_delegation_ceiling() {
             let root = tempfile::tempdir().unwrap();
@@ -22225,6 +22355,7 @@ for line in sys.stdin:
                         definition: Box::new(def),
                     },
                     routine_gates: true,
+                    multi_stage_routines: true,
                     unverified_level: false,
                 },
             };

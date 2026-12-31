@@ -21,6 +21,9 @@ pub enum FleetStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FleetRun {
+    #[serde(flatten)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     pub id: String,
     pub kind: FleetKind,
     pub parent_scope: Scope,
@@ -37,6 +40,9 @@ pub struct FleetRun {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FleetNode {
+    #[serde(flatten)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     pub id: String,
     pub label: String,
     pub host: String,
@@ -123,7 +129,8 @@ impl FleetAction {
                     && targets.len() >= 2
                     && targets.len() <= crate::review_guide::limit("OX_FLEET_MAX_NODES", 8)
                     && targets.iter().all(|t| {
-                        valid_model(&t.host)
+                        t.route.runtime.supports_workers()
+                            && valid_model(&t.host)
                             && Access::choices(t.route.runtime).contains(&t.access)
                             && listed(&t.route)
                             && valid_route(&t.route, true)
@@ -198,6 +205,16 @@ pub struct BoardState {
     pub error: Option<String>,
 }
 impl BoardState {
+    pub fn candidate_label(&self) -> Option<String> {
+        let (run, node) = self.candidate.as_ref()?;
+        let label = self
+            .runs
+            .iter()
+            .find(|r| r.id == *run)
+            .and_then(|r| r.nodes.iter().find(|n| n.id == *node))
+            .map_or("Candidate", |n| n.label.as_str());
+        Some(format!("{label} · #{node}"))
+    }
     pub fn toggle(&mut self, t: FleetTarget) {
         if let Some(i) = self.targets.iter().position(|v| *v == t) {
             self.targets.remove(i);

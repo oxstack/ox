@@ -510,8 +510,17 @@ impl Host {
                 host.supports_routines = supports("routines");
                 host.supports_steps = supports("multi_stage_routines");
                 host.supports_routine_gates = supports("routine_gates");
-                if selected >= 13 && supports("client_capabilities") && host.supports_routine_gates {
-                    host.send(&json!({"type": "capabilities", "capabilities": ["routine_gates"]}))?;
+                if selected >= 13 && supports("client_capabilities") {
+                    let mut caps = Vec::new();
+                    if host.supports_routine_gates {
+                        caps.push("routine_gates");
+                    }
+                    if host.supports_steps {
+                        caps.push("multi_stage_routines");
+                    }
+                    if !caps.is_empty() {
+                        host.send(&json!({"type": "capabilities", "capabilities": caps}))?;
+                    }
                 }
                 Ok(Some(host))
             }

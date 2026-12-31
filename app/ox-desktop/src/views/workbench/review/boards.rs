@@ -37,20 +37,7 @@ impl Workbench {
                     key,
                     label,
                     true,
-                    cx.listener(move |a, _, w, cx| {
-                        if let Some(store) = a.store.as_ref()
-                            && let Some(owner) = store.selected()
-                        {
-                            a.review.fleet_input.entry(owner.into()).or_insert_with(|| {
-                                field(
-                                    store.draft(Some(owner)),
-                                    "Prompt or steering message",
-                                    false,
-                                    w,
-                                    cx,
-                                )
-                            });
-                        }
+                    cx.listener(move |a, _, _, cx| {
                         a.review_change(
                             |store, id| {
                                 let b = &mut store.review_tools_mut(id).boards;
@@ -70,7 +57,11 @@ impl Workbench {
     fn send_fleet(&mut self, op: FleetAction, cx: &mut Context<Self>) {
         self.review_change(|s, id| s.fleet_command(id, op), cx)
     }
-    pub(in crate::views) fn board_panel(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(in crate::views) fn board_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let s = self.store.as_ref()?;
         let owner = s.selected()?;
         let b = &s.review_tools(owner)?.boards;
@@ -122,6 +113,23 @@ impl Workbench {
         if let Some(err) = &b.error {
             body = body.child(small(p, err.clone()).text_color(rgb(p.error)))
         }
+        if panel == Panel::Evidence
+            && let Some(label) = b.candidate_label()
+        {
+            body = body.child(
+                row()
+                    .gap_3()
+                    .child(button(
+                        p,
+                        "back-fleet",
+                        "Back to Fleet",
+                        false,
+                        true,
+                        cx.listener(|a, _, _, cx| a.review_change(|s, id| s.back_to_fleet(id), cx)),
+                    ))
+                    .child(label),
+            );
+        }
         if panel == Panel::Evidence {
             body = body.child(small(
                 p,
@@ -157,8 +165,10 @@ impl Workbench {
                                     small(
                                         p,
                                         format!(
-                                            "{}    /    {} ms    /    exit {}",
-                                            f.host_id, f.duration_ms, f.exit_code
+                                            "{}{}    /    exit {}",
+                                            f.host_id,
+                                            f.duration_label(),
+                                            f.exit_code
                                         ),
                                     ),
                                 ))
@@ -205,8 +215,21 @@ impl Workbench {
                 }
             }
         } else {
-            let editor = self.review.fleet_input.get(owner)?;
-            let mut launcher = card(p).child(input(editor));
+            let editor = self
+                .review
+                .fleet_input
+                .entry(owner.into())
+                .or_insert_with(|| {
+                    field(
+                        s.draft(Some(owner)),
+                        "Prompt or steering message",
+                        false,
+                        window,
+                        cx,
+                    )
+                })
+                .clone();
+            let mut launcher = card(p).child(input(&editor));
             let mut bar = row().flex_wrap().gap_2().child(button(
                 p,
                 "pick-targets",
@@ -224,7 +247,7 @@ impl Workbench {
                 }),
             ));
             for (key, label, kind) in [
-                ("fan-out", "Run on…", FleetKind::FanOut),
+                ("fan-out", "Fan out", FleetKind::FanOut),
                 (
                     "explore",
                     "Explore alternatives",
@@ -311,7 +334,7 @@ impl Workbench {
                     row()
                         .gap_3()
                         .child(micro_label(p, "EXECUTION TREE"))
-                        .child(div().truncate().child(r.prompt.clone())),
+                        .child(div().min_w_0().truncate().child(r.prompt.clone())),
                 );
                 let mut comparison = row().items_start().flex_wrap().gap_3();
                 for (i, n) in r.nodes.iter().enumerate() {
@@ -448,7 +471,23 @@ impl Workbench {
                                     n.model.as_deref().unwrap_or("Default model")
                                 ),
                             ))
-                            .child(n.changes())
+                            .child(if let Some(d) = &n.diff_stats {
+                                row()
+                                    .gap_2()
+                                    .child(format!("{} files", d.files_changed))
+                                    .child(
+                                        div()
+                                            .text_color(rgb(p.success))
+                                            .child(format!("+{}", d.insertions)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(p.error))
+                                            .child(format!("-{}", d.deletions)),
+                                    )
+                            } else {
+                                row().child("Awaiting diff")
+                            })
                             .child(button(
                                 p,
                                 ("candidate-evidence", i),
@@ -493,20 +532,22 @@ impl Workbench {
                         node: n.id.clone(),
                         files: vec![],
                     };
-                    body = body.child(
-                        row()
-                            .gap_2()
-                            .child(button(
-                                p,
-                                "winner",
-                                "Apply winner",
-                                true,
-                                n.status == FleetStatus::Completed && r.winner_node_id.is_none(),
-                                cx.listener(move |a, _, _, cx| a.send_fleet(op.clone(), cx)),
-                            ))
-                            .child(small(p, n.label.clone()))
-                            .child(micro_label(p, "CHERRY-PICK")),
-                    );
+                    body = body
+                        .child(
+                            row()
+                                .gap_2()
+                                .child(button(
+                                    p,
+                                    "winner",
+                                    "Apply winner",
+                                    true,
+                                    n.status == FleetStatus::Completed
+                                        && r.winner_node_id.is_none(),
+                                    cx.listener(move |a, _, _, cx| a.send_fleet(op.clone(), cx)),
+                                ))
+                                .child(small(p, n.label.clone())),
+                        )
+                        .child(micro_label(p, "CHERRY-PICK"));
                     let mut files = row().flex_wrap().gap_2();
                     for (i, path) in n.diff_stats.iter().flat_map(|d| &d.files).enumerate() {
                         let path = path.clone();
@@ -535,7 +576,7 @@ impl Workbench {
                             "pick-selected",
                             "Cherry-pick selected",
                             false,
-                            true,
+                            n.status == FleetStatus::Completed && r.winner_node_id.is_none(),
                             cx.listener(move |a, _, _, cx| a.send_fleet(op.clone(), cx)),
                         ));
                     }

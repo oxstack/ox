@@ -63,6 +63,9 @@ impl Mobile {
             } else {
                 "Evidence Board"
             }))
+            .child(button("refresh-board", "Refresh").min_h(px(44.)).on_click(
+                cx.listener(|a, _, _, cx| a.review_edit(cx, |s, id| s.refresh_board(id))),
+            ))
             .child(
                 button("close-board", "Close")
                     .min_h(px(44.))
@@ -71,6 +74,17 @@ impl Mobile {
         let mut view = scroll("board-list");
         if let Some(err) = &b.error {
             view = view.child(arcade::banner(p, Tone::Error, "HOST", err.clone(), cx))
+        }
+        if panel == Panel::Evidence
+            && let Some(label) = b.candidate_label()
+        {
+            view = view.child(label).child(
+                button("back-fleet", "Back to Fleet")
+                    .min_h(px(44.))
+                    .on_click(
+                        cx.listener(|a, _, _, cx| a.review_edit(cx, |s, id| s.back_to_fleet(id))),
+                    ),
+            );
         }
         if panel == Panel::Evidence {
             view = view
@@ -94,11 +108,11 @@ impl Mobile {
                             .child(conversation_rows::selectable(
                                 format!("fact-{}", f.id),
                                 format!(
-                                    "{}\n{} / exit {} / {} ms\n{}",
+                                    "{}\n{} / exit {}{}\n{}",
                                     f.command,
                                     f.host_id,
                                     f.exit_code,
-                                    f.duration_ms,
+                                    f.duration_label(),
                                     f.counts()
                                 ),
                             )),
@@ -145,6 +159,9 @@ impl Mobile {
                 {
                     view = view.child(
                         button(("target", i), label)
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
                             .selected(b.targets.contains(&t))
                             .on_click(cx.listener(move |a, _, _, cx| {
                                 a.review_edit(cx, |s, id| {
@@ -156,7 +173,7 @@ impl Mobile {
             }
             let mut bar = div().flex().flex_wrap().gap_2();
             for (key, label, kind) in [
-                ("fan", "Run on...", FleetKind::FanOut),
+                ("fan", "Fan out", FleetKind::FanOut),
                 (
                     "explore",
                     "Explore alternatives",
@@ -296,13 +313,16 @@ impl Mobile {
                                 cx.listener(move |a, _, _, cx| a.send_fleet(op.clone(), cx)),
                             ))
                     }
+                    let (tone, label) = match n.status {
+                        FleetStatus::Completed => (Tone::Success, "COMPLETED"),
+                        FleetStatus::Running => (Tone::Accent, "RUNNING"),
+                        FleetStatus::Failed => (Tone::Error, "FAILED"),
+                        FleetStatus::WaitingForOperator => (Tone::Warning, "NEEDS YOU"),
+                        FleetStatus::Queued => (Tone::Muted, "QUEUED"),
+                        FleetStatus::Cancelled => (Tone::Muted, "CANCELLED"),
+                    };
                     let mut card = arcade::card(p)
-                        .child(arcade::status_pill(
-                            p,
-                            Tone::Accent,
-                            format!("{:?}", n.status),
-                            cx,
-                        ))
+                        .child(arcade::status_pill(p, tone, label, cx))
                         .child(conversation_rows::selectable(
                             format!("worker-{}", n.id),
                             format!(
@@ -341,6 +361,9 @@ impl Mobile {
                             let path = path.clone();
                             card = card.child(
                                 button(("pick", j), path.clone())
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
                                     .selected(b.paths.contains(&path))
                                     .on_click(cx.listener(move |a, _, _, cx| {
                                         a.review_edit(cx, |s, id| {

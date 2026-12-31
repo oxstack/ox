@@ -456,14 +456,18 @@ impl Access {
             {
                 "Update this host to use review tools.".into()
             }
-            Action::GenerateReviewGuide(..) | Action::AskSideChat(..)
+            Action::Fleet(..) | Action::GenerateReviewGuide(..) | Action::AskSideChat(..)
                 if !action.valid_review_request(
                     |r| self.routes.contains(r),
                     self.git_diff_scopes,
                     self.checkpoints,
                 ) =>
             {
-                "Check the review route, model, Git scope and question size.".into()
+                if matches!(action, Action::Fleet(..)) {
+                    "Invalid Fleet selection, prompt, model or node count. Check OX_FLEET_MAX_NODES.".into()
+                } else {
+                    "Check the review route, model, Git scope and question size.".into()
+                }
             }
             Action::Checkpoint(..)
             | Action::ReadGitDiff(

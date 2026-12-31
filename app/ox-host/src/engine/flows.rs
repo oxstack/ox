@@ -744,7 +744,12 @@ impl Engine {
         Ok(())
     }
 
-    fn shared_checkout(&self, scope: &Scope, source: &str, opened: Option<&str>) -> bool {
+    pub(super) fn shared_checkout(
+        &self,
+        scope: &Scope,
+        source: &str,
+        opened: Option<&str>,
+    ) -> bool {
         self.session_owner
             .as_ref()
             .is_some_and(|(owners, slot)| owners.peer_active(&scope.project, *slot))
