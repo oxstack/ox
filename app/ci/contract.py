@@ -60,6 +60,10 @@ final = parser.parse_args().final
 desktop = repo / "app"
 metadata = metadata_for("app/Cargo.toml")
 assert Path(metadata["workspace_root"]) == desktop and (desktop / "Cargo.lock").is_file()
+protocol = (desktop / "ox-desk-core/src/host_protocol.rs").read_text()
+for capability in ("fleet", "evidence_board", "multi_stage_routines"):
+    if f'pub const {capability.upper()}_CAPABILITY: &str = "{capability}";' not in protocol:
+        raise SystemExit(f"Missing additive host capability {capability}")
 app_manifest = tomllib.loads((desktop / "ox-desktop/Cargo.toml").read_text())
 obsolete = {"tokio", "async-channel", "anyhow"} & app_manifest["dependencies"].keys()
 if obsolete:

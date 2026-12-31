@@ -98,6 +98,7 @@ pub(super) struct RoutineClock {
     pub(super) next: Instant,
     previous: Option<i64>,
     preflights: HashMap<String, Arc<GateControl>>,
+    pub(super) placements: HashMap<String, Receiver<Result<Value, String>>>,
 }
 
 impl Default for RoutineClock {
@@ -106,6 +107,7 @@ impl Default for RoutineClock {
             next: Instant::now(),
             previous: None,
             preflights: HashMap::new(),
+            placements: HashMap::new(),
         }
     }
 }
@@ -193,6 +195,20 @@ impl Engine {
                     response.definitions.push(current.clone());
                     return Err("The routine changed on its owner. Review the current revision and try again.".into());
                 }
+                if definition.steps.iter().any(|s| {
+                    s.route
+                        .as_ref()
+                        .unwrap_or(&definition.primary.route)
+                        .is_api()
+                }) {
+                    let routes = self.config.prepare().map_err(|e| e.to_string())?.routes;
+                    for s in &definition.steps {
+                        let r = s.route.as_ref().unwrap_or(&definition.primary.route);
+                        if r.is_api() && !routes.contains(r) {
+                            return Err(format!("Unknown API route for step {}", s.name));
+                        }
+                    }
+                }
                 // Pause and archive remain possible when a workspace is missing.
                 if definition.enabled && !definition.archived {
                     self.routine_folder(&definition, false)?;
@@ -271,6 +287,17 @@ impl Engine {
                     .routines
                     .get(&run)
                     .ok_or("Run not found on this host.")?;
+                if !original.definition.steps.is_empty()
+                    || self
+                        .ledger
+                        .data
+                        .routines
+                        .definitions
+                        .get(&original.run.routine)
+                        .is_some_and(|d| !d.steps.is_empty())
+                {
+                    return Err("Recovery cannot replay a step graph from a single checkpoint. Inspect completed steps before starting a new run.".into());
+                }
                 let recovery = self.recovery_input(original).ok_or(
                     "A backup, a previous completed checkpoint, and an ended attempt are required to resume this run.",
                 )?;
@@ -425,7 +452,9 @@ impl Engine {
         let definition = data.definitions.get(&entry.run.routine)?;
         let backup = definition.backup.as_ref()?;
         let checkpoint = entry.recovery_checkpoint.as_ref()?;
-        if definition.archived
+        if !definition.steps.is_empty()
+            || !entry.definition.steps.is_empty()
+            || definition.archived
             || definition.folder != entry.definition.folder
             || definition.project != entry.definition.project
             || !checkpoint_allowed_for_route(checkpoint, &backup.route)
@@ -464,9 +493,24 @@ impl Engine {
     }
 
     pub(super) fn recover_routines(&mut self) -> io::Result<()> {
+        let local: std::collections::HashSet<_> = self
+            .ledger
+            .data
+            .routines
+            .runs
+            .iter()
+            .filter_map(|e| e.step_job)
+            .filter(|id| self.job_status(*id).is_ok())
+            .collect();
         let cold = &self.cold;
         self.ledger.change(|data| {
             for entry in &mut data.routines.runs {
+                if entry
+                    .step_job
+                    .is_some_and(|id| data.forwarded.contains_key(&id) || local.contains(&id))
+                {
+                    continue;
+                }
                 if entry.run.status.terminal() || entry.run.status == RoutineStatus::Queued {
                     continue;
                 }
@@ -507,6 +551,31 @@ impl Engine {
                     });
                 if let Some(result) = result {
                     entry.run.status = outcome(result.outcome);
+                    if entry.run.status == RoutineStatus::Completed
+                        && !entry.definition.steps.is_empty()
+                    {
+                        let output = entry
+                            .scope()
+                            .as_ref()
+                            .and_then(|scope| cold.get(scope))
+                            .and_then(|state| state.transcripts.get(entry.run.thread.as_ref()?))
+                            .and_then(|t| {
+                                t.items
+                                    .iter()
+                                    .rev()
+                                    .find(|i| i.turn == result.turn && i.role == "assistant")
+                            })
+                            .map(|i| i.text.chars().take(4096).collect());
+                        if let Some(text) = output {
+                            entry.complete_step(text)
+                        } else {
+                            entry.run.status = RoutineStatus::Interrupted;
+                            entry.run.error = Some(
+                                "The step completed but its output is unavailable after restart."
+                                    .into(),
+                            )
+                        }
+                    }
                     entry.preflight_phase = None;
                     entry.preflight_attempt = None;
                     entry.preflight_completed_folder = None;
@@ -686,7 +755,7 @@ impl Engine {
         definition: &RoutineDefinition,
         base_folder: &Path,
     ) -> Result<(), String> {
-        if crate::routines::normalize_gate(definition.gate_command.as_deref()).is_none() {
+        if !definition.has_gate() {
             return Ok(());
         }
         let authorizer = definition
@@ -789,6 +858,13 @@ impl Engine {
     }
 
     fn start_routine(&mut self, entry: &Execution, now: i64) -> io::Result<()> {
+        if let Err(e) = entry
+            .definition
+            .ordered_steps()
+            .and_then(|_| entry.check_step_inputs())
+        {
+            return self.fail_routine(entry, e, false);
+        }
         let recovering = entry.run.recovered_from.is_some();
         let route = match active_routine_route(entry) {
             Ok(route) => route.clone(),
@@ -850,9 +926,7 @@ impl Engine {
                 Err(error) => return self.fail_routine(entry, error, false),
             };
             if needs_preflight {
-                if let Err(error) =
-                    self.preflight_validate_route(&entry.definition, &route, &base_folder)
-                {
+                if let Err(error) = self.preflight_validate_route(entry, &route, &base_folder) {
                     return self.record_pre_preflight_route_failure(
                         entry,
                         base_folder,
@@ -923,7 +997,7 @@ impl Engine {
         let dispatch = entry
             .preflight_attempt
             .clone()
-            .unwrap_or_else(|| format!("routine:{}", uuid::Uuid::new_v4()));
+            .unwrap_or_else(|| crate::action_journal::routine_dispatch(entry));
         self.ledger.change(|data| {
             let entry = data.routines.get_mut(id).expect("known run");
             entry.preflight_phase = None;
@@ -971,10 +1045,11 @@ impl Engine {
 
     fn preflight_validate_route(
         &self,
-        definition: &RoutineDefinition,
+        entry: &Execution,
         route: &RoutineRoute,
         base_folder: &Path,
     ) -> Result<(), String> {
+        let definition = &entry.definition;
         self.routine_mode(route)?;
         if is_agent_revision(&definition.updated_by)
             && let Some(rules) = crate::project_workers::governing(&self.host_dir, base_folder)?
@@ -992,7 +1067,7 @@ impl Engine {
         {
             return Err("Choose the API route for the model to run.".into());
         }
-        if !self.config.installed(route.route.runtime) {
+        if placed_step(entry).is_none() && !self.config.installed(route.route.runtime) {
             return Err(format!(
                 "{} is unavailable on the owner.",
                 route.route.runtime.name()
@@ -1012,7 +1087,7 @@ impl Engine {
         let attempt_id = entry
             .preflight_attempt
             .clone()
-            .unwrap_or_else(|| format!("routine:{}", uuid::Uuid::new_v4()));
+            .unwrap_or_else(|| crate::action_journal::routine_dispatch(entry));
         let control = Arc::new(GateControl::new());
 
         if needs_worktree {
@@ -1069,9 +1144,12 @@ impl Engine {
             effective_gate_timeout(entry.definition.gate_timeout_seconds, GATE_COMMAND_TIMEOUT);
         let tx = self.tx.clone();
         let err_run_id = run_id.clone();
+        let policy = self.board_policy();
+        let host = self.host_id.to_string();
         let spawn = thread::Builder::new()
             .name("ox-routine-gate".into())
             .spawn(move || {
+                let measure = evidence::Measurement::start(&base_folder, policy, host);
                 let outcome = execute_routine_gate(
                     base_folder,
                     None,
@@ -1079,6 +1157,9 @@ impl Engine {
                     gate_timeout,
                     &control,
                 );
+                if let Some(m) = measure {
+                    m.gate(gate_cmd.as_deref().unwrap_or_default(), &outcome)
+                }
                 let _ = tx.send(Message::RoutinePreflight(
                     run_id,
                     attempt_id,
@@ -1232,9 +1313,12 @@ impl Engine {
         let run_id_owned = run_id.to_owned();
         let err_run_id = run_id.to_owned();
         let created_wt = wt_path.clone();
+        let policy = self.board_policy();
+        let host = self.host_id.to_string();
         let spawn = thread::Builder::new()
             .name("ox-routine-gate".into())
             .spawn(move || {
+                let measure = evidence::Measurement::start(&wt_path, policy, host);
                 let outcome = execute_routine_gate(
                     wt_path,
                     Some(created_wt),
@@ -1242,6 +1326,9 @@ impl Engine {
                     gate_timeout,
                     &control,
                 );
+                if let Some(m) = measure {
+                    m.gate(&gate_cmd, &outcome)
+                }
                 let _ = tx.send(Message::RoutinePreflight(
                     run_id_owned,
                     attempt_id,
@@ -1404,9 +1491,12 @@ impl Engine {
             project: folder.clone(),
             route: route.route.clone(),
         };
+        let placed = placed_step(entry).is_some();
         let begin = (|| -> Result<(), String> {
-            self.preflight_validate_route(&entry.definition, &route, &scope.project)?;
-            self.ensure(&scope, None).map_err(|e| e.to_string())?;
+            self.preflight_validate_route(entry, &route, &scope.project)?;
+            if !placed {
+                self.ensure(&scope, None).map_err(|e| e.to_string())?;
+            }
             Ok(())
         })();
         let checkpoint = lead.as_ref().and_then(|lead| {
@@ -1421,9 +1511,15 @@ impl Engine {
             None => (None, None),
         };
         let dispatch =
-            stable_attempt_id.unwrap_or_else(|| format!("routine:{}", uuid::Uuid::new_v4()));
+            stable_attempt_id.unwrap_or_else(|| crate::action_journal::routine_dispatch(entry));
         self.ledger.change(|data| {
             let entry = data.routines.get_mut(id).expect("known run");
+            if let Some(step) = entry.definition.steps.get(entry.run.step_results.len()) {
+                entry.step_sensitivity.insert(
+                    step.name.clone(),
+                    ox_desk_core::memory::route_sensitivity_ceiling(&route.route),
+                );
+            }
             if from_preflight || entry.preflight_phase.is_some() {
                 entry.preflight_phase = Some(PreflightPhase::Ready {
                     folder: folder.clone(),
@@ -1490,7 +1586,160 @@ impl Engine {
         Ok(())
     }
 
+    fn check_placed_step(
+        &mut self,
+        entry: &Execution,
+        step: &RoutineStep,
+        now: i64,
+    ) -> io::Result<()> {
+        let id = &entry.run.id;
+        let route = &entry.definition.primary;
+        if !entry.sent {
+            let mut start = match fleet::worker(
+                id,
+                &routine_prompt(entry),
+                &ox_desk_core::fleet::FleetTarget {
+                    host: step.host.clone().unwrap_or_default(),
+                    route: route.route.clone(),
+                    access: route.access,
+                    model: route.model.clone().filter(|_| !route.route.is_api()),
+                },
+            ) {
+                Ok(s) => s,
+                Err(e) => return self.fail_routine(entry, e.to_string(), true),
+            };
+            start.host = step.host.clone();
+            start.placement = step.placement.clone();
+            let Some(scope) = entry.scope() else {
+                return self.fail_routine(entry, "Routine folder unavailable".into(), false);
+            };
+            let receipt = crate::action_journal::routine_dispatch(entry);
+            let Some(level) = Level::of(start.runtime, route.access) else {
+                return self.fail_routine(entry, "Unsupported routine access".into(), false);
+            };
+            let caller = Caller::Routine {
+                project: scope.project.clone(),
+                level,
+                launch: receipt.clone(),
+                runtime: start.runtime,
+            };
+            let hash = digest(
+                &Action::SendText(None, serde_json::to_string(&start)?),
+                &None,
+            )?;
+            match self.action_journal.claim(&scope, &receipt, hash) {
+                Ok(crate::action_journal::Admission::New) => {}
+                Ok(_) => {
+                    return self.fail_routine(
+                        entry,
+                        "Step already dispatched. Inspect workers before retrying.".into(),
+                        false,
+                    );
+                }
+                Err(e) => return self.fail_routine(entry, e.to_string(), false),
+            }
+            self.ledger.change(|data| {
+                let e = data.routines.get_mut(id).unwrap();
+                e.sent = true;
+                e.run.status = RoutineStatus::Running;
+                e.preflight_phase = None;
+                e.preflight_attempt = None;
+                e.run.attempts.last_mut().unwrap().submitted_at = Some(now);
+            })?;
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            self.routine_clock.placements.insert(id.clone(), rx);
+            return self.launch(caller, start, Replier::Channel(tx));
+        }
+        let Some(job) = entry.step_job else {
+            let Some(rx) = self.routine_clock.placements.get(id) else {
+                return self.fail_routine(
+                    entry,
+                    "Placement outcome unknown. Inspect workers before retrying.".into(),
+                    false,
+                );
+            };
+            let reply = match rx.try_recv() {
+                Ok(value) => value,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(()),
+                Err(_) => {
+                    Err("Worker launch outcome unknown. Inspect workers before retrying.".into())
+                }
+            };
+            self.routine_clock.placements.remove(id);
+            let job = match reply.and_then(|v| {
+                v["job_id"]
+                    .as_u64()
+                    .ok_or_else(|| "Worker did not return a job ID.".to_string())
+            }) {
+                Ok(job) => job,
+                Err(e) => return self.fail_routine(entry, e, false),
+            };
+            self.ledger
+                .change(|data| data.routines.get_mut(id).unwrap().step_job = Some(job))?;
+            if let Some(scope) = entry.scope() {
+                self.action_journal.observe(
+                    &scope,
+                    &Server::Ack {
+                        id: crate::action_journal::routine_dispatch(entry),
+                    },
+                )?;
+            }
+            return Ok(());
+        };
+        let remote = self.ledger.data.forwarded.get(&job);
+        if entry.cancelling {
+            if let Err(e) = self.control_candidate(job, remote.is_some(), None) {
+                return self.fail_routine(entry, e.to_string(), false);
+            }
+            return self.ledger.change(|data| {
+                data.routines.get_mut(id).unwrap().run.status = RoutineStatus::Cancelled
+            });
+        }
+        let report = if let Some(j) = remote {
+            j.summary()
+        } else {
+            match self.job_status(job) {
+                Ok(v) => v,
+                Err(_) if self.asking.contains_key(&job) => {
+                    json!({"status":"waiting_for_operator"})
+                }
+                Err(_)
+                    if self
+                        .running
+                        .values()
+                        .any(|l| l.launching.as_ref().is_some_and(|a| a.origin.job_id == job)) =>
+                {
+                    return Ok(());
+                }
+                Err(e) => return self.fail_routine(entry, e, false),
+            }
+        };
+        let status = match report["status"].as_str() {
+            Some("completed") => RoutineStatus::Completed,
+            Some("failed" | "interrupted" | "detached" | "declined") => RoutineStatus::Failed,
+            Some("cancelled") => RoutineStatus::Cancelled,
+            Some("waiting_for_operator") => RoutineStatus::Waiting,
+            _ => RoutineStatus::Running,
+        };
+        let text = report["result"]
+            .as_str()
+            .or(report["message"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        self.ledger.change(|data| {
+            let e = data.routines.get_mut(id).unwrap();
+            e.run.status = status;
+            if status == RoutineStatus::Completed {
+                e.complete_step(text)
+            } else if status == RoutineStatus::Failed {
+                e.run.error = Some(text)
+            }
+        })
+    }
     fn check_routine(&mut self, entry: &Execution, now: i64) -> io::Result<()> {
+        if let Some(step) = placed_step(entry) {
+            return self.check_placed_step(entry, step, now);
+        }
         let id = entry.run.id.as_str();
         let Some(scope) = entry.scope() else {
             return Ok(());
@@ -1729,7 +1978,11 @@ impl Engine {
                     entry.last_action.as_deref(),
                 ));
             }
-            if entry.cancelling {
+            let cancelled = entry.cancelling;
+            if cancelled {
+                if status == RoutineStatus::Completed && !entry.definition.steps.is_empty() {
+                    entry.run.status = RoutineStatus::Cancelled;
+                }
                 entry.cancelling = false;
                 if let Some(error) = cancel_error {
                     entry.run.error = Some(format!("Cancellation could not be sent: {error}"));
@@ -1742,6 +1995,13 @@ impl Engine {
                     .last_mut()
                     .expect("active attempt")
                     .actual_model = model;
+            }
+            if status == RoutineStatus::Completed
+                && !entry.definition.steps.is_empty()
+                && !cancelled
+            {
+                entry.complete_step(checkpoint.unwrap_or_default());
+                return;
             }
             let routine = entry.run.routine.clone();
             if let Some(checkpoint) = checkpoint {
@@ -2804,6 +3064,13 @@ fn allowed_prompt_checkpoint(entry: &Execution) -> Option<&str> {
     checkpoint_allowed_for_route(recovery, destination).then_some(text)
 }
 
+fn placed_step(entry: &Execution) -> Option<&RoutineStep> {
+    entry
+        .definition
+        .steps
+        .get(entry.run.step_results.len())
+        .filter(|s| s.placement.is_some() || s.host.as_deref().is_some_and(|h| h != "parent"))
+}
 fn routine_prompt(entry: &Execution) -> String {
     let mut text = entry.definition.instructions.clone();
     if let Some(checkpoint) = allowed_prompt_checkpoint(entry) {

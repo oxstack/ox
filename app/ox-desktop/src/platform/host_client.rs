@@ -1829,6 +1829,13 @@ impl HostLink {
         {
             return Err(io::Error::other("Update this host to use Routines."));
         }
+        if request.uses_steps()
+            && !caps
+                .iter()
+                .any(|c| c == ox_desk_core::host_protocol::MULTI_STAGE_ROUTINES_CAPABILITY)
+        {
+            return Err(io::Error::other("Update this host to use routine steps."));
+        }
         if request.uses_gates_or_worktree()
             && !caps
                 .iter()

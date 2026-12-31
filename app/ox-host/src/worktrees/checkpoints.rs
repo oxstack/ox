@@ -56,7 +56,7 @@ fn load(path: &Path) -> io::Result<Vec<Point>> {
         Err(e) => Err(e),
     }
 }
-fn checkout<T>(
+pub(crate) fn checkout<T>(
     root: &Path,
     policy: &GitDiffPolicy,
     operation: impl FnOnce(&Checkout) -> io::Result<T>,
@@ -416,6 +416,46 @@ impl History {
                 CheckpointOperation::Conversation => {}
             }
             Ok((scope.project.clone(), None))
+        })
+    }
+}
+
+impl History {
+    pub(crate) fn apply_fleet(
+        &mut self,
+        run: &ox_desk_core::fleet::FleetRun,
+        target: &str,
+        files: &[String],
+        policy: &GitDiffPolicy,
+    ) -> io::Result<()> {
+        let scope = &run.parent_scope;
+        let owner = &run.parent_thread_id;
+        checkout(&scope.project, policy, |git| {
+            let safety = capture(git, scope, owner, "Before applying Fleet changes", true)?;
+            let current = safety.oid.clone();
+            let reference = safety.reference.clone();
+            if git.git(&["rev-parse", &format!("{current}^{{tree}}")])? != run.snapshot_fingerprint
+            {
+                retire(git, &safety);
+                return Err(io::Error::other(
+                    "Conflict: parent checkout changed since launch. Save or rewind those changes before applying.",
+                ));
+            }
+            let path = file(&policy.state_dir, scope, owner);
+            self.cache.insert(path.clone(), save(git, &path, safety)?);
+            let selected = if files.is_empty() {
+                target.to_owned()
+            } else {
+                for chunk in files.chunks(32) {
+                    let mut args = vec!["restore", "--staged", "--source", target, "--"];
+                    args.extend(chunk.iter().map(String::as_str));
+                    git.git(&args)?;
+                }
+                let tree = git.git(&["write-tree"])?;
+                git.git(&["read-tree", &current])?;
+                tree
+            };
+            git.restore(&current, &selected, &reference)
         })
     }
 }

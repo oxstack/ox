@@ -1144,6 +1144,8 @@ impl Store {
                 detail: json!({}),
             });
         session.capabilities.extend([
+            crate::host_protocol::FLEET_CAPABILITY.into(),
+            crate::host_protocol::EVIDENCE_BOARD_CAPABILITY.into(),
             crate::host_protocol::SIDE_CHAT_CAPABILITY.into(),
             crate::host_protocol::REVIEW_GUIDE_CAPABILITY.into(),
             crate::host_protocol::EXECUTION_PLANNER_CAPABILITY.into(),

@@ -131,6 +131,15 @@ pub(crate) fn merge(state: &Path, other: &Path) -> io::Result<()> {
     merge_checkpoints(state, other)?;
     // Sidecars can exist before the first ledger or queue write.
     crate::engine::review_guide::absorb(state, other)?;
+    crate::engine::review_guide::absorb_files(
+        state,
+        other,
+        &[
+            crate::engine::fleet::FILE,
+            crate::engine::evidence::FILE,
+            crate::durable::STEPS,
+        ],
+    )?;
     crate::engine::pr_watch::absorb_sidecar(state, other)?;
     crate::repo_config::absorb_sidecar(state, other)?;
     crate::engine::quota_resume::absorb_sidecar(state, other)?;

@@ -2784,6 +2784,7 @@ impl Workbench {
                                     .min_h(px(44.))
                                     .gap(px(SPACE_S))
                                     .child(breadcrumb)
+                                    .children(self.board_buttons(cx))
                                     .children(self.side_toggle(cx))
                                     .children(continue_elsewhere_btn)
                                     .children(project_actions_button)
@@ -3413,7 +3414,11 @@ impl Workbench {
             .text_color(rgb(p.fg))
             .child(header_bar)
             .children(detail_move_panel.map(|panel| panel.flex_shrink_0()))
-            .child(split)
+            .child(if let Some(board) = self.board_panel(window, cx) {
+                board
+            } else {
+                split.into_any_element()
+            })
             .into_any_element()
     }
 }

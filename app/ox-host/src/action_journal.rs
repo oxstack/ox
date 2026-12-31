@@ -146,6 +146,18 @@ impl Journal {
     }
 }
 
+pub(crate) fn routine_dispatch(entry: &crate::routines::Execution) -> String {
+    if entry.definition.steps.is_empty() {
+        format!("routine:{}", uuid::Uuid::new_v4())
+    } else {
+        format!(
+            "routine:{}:step:{}",
+            entry.run.id,
+            entry.run.step_results.len()
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

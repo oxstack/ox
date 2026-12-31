@@ -202,6 +202,8 @@ pub struct SideChatRequest {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum ReviewResult {
+    Fleet(Vec<crate::fleet::FleetRun>, Vec<(String, String)>),
+    Evidence(Box<crate::evidence::EvidenceBoard>),
     Guide(ReviewGuide),
     Chat(SideChatSession),
 }

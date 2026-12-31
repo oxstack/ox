@@ -715,6 +715,7 @@ fn unsupported_action(
     slot: Slot,
     request: &Client,
 ) -> Option<Route> {
+    // Review, Fleet and Evidence requests all follow the session owner.
     if let Client::Act { id, action, .. } = request
         && let Some(cap) = action.review_capability()
         && (!views.hello_seen(slot) || !views.supports(slot, cap))

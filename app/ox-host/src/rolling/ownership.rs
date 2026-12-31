@@ -68,7 +68,9 @@ pub fn target(action: &Action) -> Target<'_> {
         AnswerAsk(id, _) | AnswerQuestions(id, _) | AnswerOpenCodeQuestions(id, _) => {
             Target::Approval(id)
         }
-        GenerateReviewGuide(id, _)
+        Fleet(id, _)
+        | Evidence(id)
+        | GenerateReviewGuide(id, _)
         | CancelReviewGuide(id)
         | AskSideChat(id, _)
         | CancelSideChat(id)

@@ -303,6 +303,8 @@ def exercise(root, host, ox, stock, provider, network):
                 "open",
                 "prompt_queue",
                 "side_chat",
+                "fleet",
+                "evidence_board",
                 "review_guide",
                 "execution_planner",
                 "memory_freshness",

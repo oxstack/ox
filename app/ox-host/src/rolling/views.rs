@@ -291,6 +291,8 @@ impl Views {
                     c.as_str(),
                     TURN_CHECKPOINTS
                         | OUTBOX_DEDUPE
+                        | ox_desk_core::host_protocol::FLEET_CAPABILITY
+                        | ox_desk_core::host_protocol::EVIDENCE_BOARD_CAPABILITY
                         | ox_desk_core::host_protocol::SIDE_CHAT_CAPABILITY
                         | ox_desk_core::host_protocol::REVIEW_GUIDE_CAPABILITY
                         | ox_desk_core::host_protocol::EXECUTION_PLANNER_CAPABILITY
@@ -1155,6 +1157,8 @@ impl Views {
                 }
                 for cap in [
                     ox_desk_core::host_protocol::TURN_CHECKPOINTS,
+                    ox_desk_core::host_protocol::FLEET_CAPABILITY,
+                    ox_desk_core::host_protocol::EVIDENCE_BOARD_CAPABILITY,
                     ox_desk_core::host_protocol::SIDE_CHAT_CAPABILITY,
                     ox_desk_core::host_protocol::REVIEW_GUIDE_CAPABILITY,
                     ox_desk_core::host_protocol::OUTBOX_DEDUPE,

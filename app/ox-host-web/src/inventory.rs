@@ -41,6 +41,8 @@ pub(crate) struct Inventory {
     #[serde(default)]
     routine_gates: bool,
     #[serde(default)]
+    multi_stage_routines: bool,
+    #[serde(default)]
     supports_session_moves: bool,
     /// Probed host capabilities (`docker`, `ios-simulator`, `gpu`, installed runtimes, etc.).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -190,6 +192,9 @@ async fn sample(app: &App) -> io::Result<(Inventory, HashSet<String>)> {
             linked_read: supports("linked_read_workers"),
             linked_write: supports("linked_write_workers"),
             memory_brief: supports("worker_memory_brief"),
+            multi_stage_routines: supports(
+                ox_desk_core::host_protocol::MULTI_STAGE_ROUTINES_CAPABILITY,
+            ),
             routine_gates: supports(ox_desk_core::routines::ROUTINE_GATES_CAPABILITY),
             supports_session_moves: app.moves.is_some(),
             capabilities: detected_capabilities,
@@ -280,6 +285,10 @@ pub fn peer_supports_routine_gates(
 ) -> io::Result<bool> {
     let peer = client::runtime()?.block_on(query_peer(host, source, None, false))?;
     Ok(peer.inventory.routine_gates)
+}
+pub fn peer_supports_steps(host: &paired_hosts::SavedHost, source: &str) -> io::Result<bool> {
+    let peer = client::runtime()?.block_on(query_peer(host, source, None, false))?;
+    Ok(peer.inventory.multi_stage_routines)
 }
 fn check_peer(
     peer: &Peer,

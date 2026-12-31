@@ -812,6 +812,15 @@ impl Mobile {
                         ),
                         palette,
                     ))
+                    .children(definition.pipeline(latest_run(runs, &id)).into_iter().map(
+                        |(s, state)| {
+                            let (tone, label) = step_status(state);
+                            actions()
+                                .flex_wrap()
+                                .child(arcade::status_pill(palette, tone, label, cx))
+                                .child(note(s, palette))
+                        },
+                    ))
                     .child(note(format!("Owner · {}", definition.owner), palette))
                     .child(note(route_caption(&definition.primary), palette))
                     .when_some(definition.backup.as_ref(), |card, route| {
@@ -1288,7 +1297,10 @@ fn run_priority(run: &RoutineRun) -> u8 {
 }
 
 fn run_status(run: &RoutineRun) -> (Tone, &'static str) {
-    match run.status {
+    step_status(run.status)
+}
+fn step_status(status: RoutineStatus) -> (Tone, &'static str) {
+    match status {
         RoutineStatus::Waiting => (Tone::Warning, "Needs you"),
         RoutineStatus::Failed => (Tone::Error, "Failed"),
         RoutineStatus::Interrupted => (Tone::Warning, "Interrupted"),

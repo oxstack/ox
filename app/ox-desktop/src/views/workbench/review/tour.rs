@@ -8,15 +8,23 @@ use ox_desk_core::{
 impl Workbench {
     pub(in crate::views) fn watch_guide(&mut self, window: &Window, cx: &mut Context<Self>) {
         let watching = self.front
-            && window.is_window_active()
             && window.is_visible()
-            && self.review.open
+            && window.is_window_active()
             && self
                 .store
                 .as_ref()
-                .and_then(|store| store.selected())
-                .and_then(|id| self.store.as_ref()?.review_tools(id)?.guide.as_ref())
-                .is_some_and(|g| g.status == ReviewGuideStatus::Ready && !g.stale);
+                .and_then(|s| s.selected().and_then(|id| s.review_tools(id)))
+                .is_some_and(|t| t.boards.panel.is_some())
+            || self.front
+                && window.is_window_active()
+                && window.is_visible()
+                && self.review.open
+                && self
+                    .store
+                    .as_ref()
+                    .and_then(|store| store.selected())
+                    .and_then(|id| self.store.as_ref()?.review_tools(id)?.guide.as_ref())
+                    .is_some_and(|g| g.status == ReviewGuideStatus::Ready && !g.stale);
         if !watching {
             self.review.watch = None;
         } else if self.review.watch.is_none() {
@@ -27,7 +35,19 @@ impl Workbench {
                         .await;
                     if view
                         .update(cx, |s, cx| {
-                            s.review_change(|store, id| store.recheck_guide(id), cx)
+                            s.review_change(
+                                |store, id| {
+                                    if store
+                                        .review_tools(id)
+                                        .is_some_and(|t| t.boards.panel.is_some())
+                                    {
+                                        store.refresh_board(id)
+                                    } else {
+                                        store.recheck_guide(id)
+                                    }
+                                },
+                                cx,
+                            )
                         })
                         .is_err()
                     {
@@ -37,7 +57,7 @@ impl Workbench {
             }));
         }
     }
-    fn review_change(
+    pub(super) fn review_change(
         &mut self,
         edit: impl FnOnce(&mut ox_desk_core::store::Store, &str),
         cx: &mut Context<Self>,

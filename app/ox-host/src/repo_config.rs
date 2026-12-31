@@ -3041,6 +3041,15 @@ pub(crate) fn execute_project_action(
         ("OX_WORKTREE_PATH", parsed.checkout_root.as_os_str()),
         ("OX_REPO_ROOT", parsed.canonical_repo.as_os_str()),
     ];
+    let measure = crate::engine::evidence::Measurement::start(
+        &parsed.checkout_root,
+        crate::worktrees::GitDiffPolicy {
+            state_dir: state_dir.to_owned(),
+            codex_home: codex_home.map(Path::to_owned),
+            allow_outside_workspace: false,
+        },
+        local_host.id.into(),
+    );
     let spec = to_subproc_command(&action.command, path_var, &action.exec_cwd)?;
     let out = subproc::run_optional_timeout(
         spec,
@@ -3059,6 +3068,13 @@ pub(crate) fn execute_project_action(
             Some(s) => s.push_str("\n[output truncated]"),
             None => output = Some("[output truncated]".into()),
         }
+    }
+    if let Some(m) = measure {
+        let cmd = match &action.command {
+            ProjectCommand::Single(s) => s.clone(),
+            ProjectCommand::Argv(a) => a.join(" "),
+        };
+        m.finish(cmd, out.exit_code, output.as_deref().unwrap_or_default())
     }
     Ok(ProjectActionOutcome::Completed {
         exit_code: out.exit_code,

@@ -55,6 +55,8 @@ pub mod overview;
 pub mod usage;
 pub mod worker_roster;
 
+pub mod evidence;
+pub mod fleet;
 pub mod review_guide;
 pub mod runtime;
 pub mod side_chat;

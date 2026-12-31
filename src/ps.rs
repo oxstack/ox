@@ -455,6 +455,7 @@ pub(crate) struct Host {
     writer: UnixStream,
     requests: u64,
     supports_routines: bool,
+    supports_steps: bool,
     supports_routine_gates: bool,
     supports_github_webhooks: bool,
 }
@@ -487,6 +488,7 @@ impl Host {
             writer,
             requests: 0,
             supports_routines: false,
+            supports_steps: false,
             supports_routine_gates: false,
             supports_github_webhooks: false,
         };
@@ -506,9 +508,19 @@ impl Host {
                 };
                 host.supports_github_webhooks = supports("routine_github_webhook");
                 host.supports_routines = supports("routines");
+                host.supports_steps = supports("multi_stage_routines");
                 host.supports_routine_gates = supports("routine_gates");
-                if selected >= 13 && supports("client_capabilities") && host.supports_routine_gates {
-                    host.send(&json!({"type": "capabilities", "capabilities": ["routine_gates"]}))?;
+                if selected >= 13 && supports("client_capabilities") {
+                    let mut caps = Vec::new();
+                    if host.supports_routine_gates {
+                        caps.push("routine_gates");
+                    }
+                    if host.supports_steps {
+                        caps.push("multi_stage_routines");
+                    }
+                    if !caps.is_empty() {
+                        host.send(&json!({"type": "capabilities", "capabilities": caps}))?;
+                    }
                 }
                 Ok(Some(host))
             }
@@ -533,6 +545,13 @@ impl Host {
     ) -> Result<Value, RelayError> {
         if !self.supports_routines {
             return Err("Update the OX session host to manage routines.".into());
+        }
+        if !self.supports_steps
+            && request["definition"]["steps"]
+                .as_array()
+                .is_some_and(|s| !s.is_empty())
+        {
+            return Err("Update the OX session host to save routine steps.".into());
         }
         if host.is_none()
             && !self.supports_routine_gates

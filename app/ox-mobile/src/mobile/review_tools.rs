@@ -1,4 +1,6 @@
 use super::*;
+use ox_desk_core::fleet::*;
+mod boards;
 use ox_desk_core::{
     host_protocol::{GitDiffScope, REVIEW_GUIDE_CAPABILITY, SIDE_CHAT_CAPABILITY},
     review_guide::*,
@@ -8,6 +10,7 @@ use ox_desk_core::{
 #[derive(Default)]
 pub(super) struct Sheet {
     binding: Option<turn_review::Binding>,
+    prompt: Option<projects_view::Field>,
     chat: Option<projects_view::Field>,
     pub(super) scroll: ScrollHandle,
     pub(super) watch: Option<Task<()>>,
@@ -20,11 +23,17 @@ impl Mobile {
             self.review_sheet.chat = None;
         }
         let watching = window.is_window_active()
-            && self.screen == Screen::TurnReview
+            && self.showing_review_sheet()
             && self
                 .owner()
-                .and_then(|id| self.store()?.review_tools(id)?.guide.as_ref())
-                .is_some_and(|g| g.status == ReviewGuideStatus::Ready && !g.stale);
+                .and_then(|id| self.store()?.review_tools(id))
+                .is_some_and(|t| t.boards.panel.is_some())
+            || window.is_window_active()
+                && self.screen == Screen::TurnReview
+                && self
+                    .owner()
+                    .and_then(|id| self.store()?.review_tools(id)?.guide.as_ref())
+                    .is_some_and(|g| g.status == ReviewGuideStatus::Ready && !g.stale);
         if !watching {
             self.review_sheet.watch = None;
         } else if self.review_sheet.watch.is_none() {
@@ -35,7 +44,16 @@ impl Mobile {
                         .await;
                     if view
                         .update(cx, |app, cx| {
-                            app.review_edit(cx, |store, id| store.recheck_guide(id))
+                            app.review_edit(cx, |store, id| {
+                                if store
+                                    .review_tools(id)
+                                    .is_some_and(|t| t.boards.panel.is_some())
+                                {
+                                    store.refresh_board(id)
+                                } else {
+                                    store.recheck_guide(id)
+                                }
+                            })
                         })
                         .is_err()
                     {
@@ -79,6 +97,8 @@ impl Mobile {
         self.review_edit(cx, |s, id| s.open_side_chat(id, anchor));
     }
     pub(super) fn close_review_sheet(&mut self, cx: &mut Context<Self>) {
+        self.review_edit(cx, |s, id| s.review_tools_mut(id).boards.panel = None);
+        self.review_sheet.prompt = None;
         if self.review_sheet.chat.take().is_some() {
             self.review_edit(cx, |s, id| {
                 s.review_command(id, Action::CloseSideChat(id.into()));
@@ -88,7 +108,11 @@ impl Mobile {
         cx.notify()
     }
     pub(super) fn guide_actions(&self, cx: &Context<Self>) -> gpui::Div {
-        let mut row = div().flex().flex_wrap().gap_2();
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(self.board_actions(cx));
         if self.has_review_tool(REVIEW_GUIDE_CAPABILITY)
             && let Some(st) = &self.turn_review
         {
@@ -164,6 +188,9 @@ impl Mobile {
     }
     pub(super) fn review_overlay(&self, cx: &Context<Self>) -> AnyElement {
         let p = Palette::get(cx);
+        if let Some(sheet) = self.board_view(cx) {
+            return sheet;
+        }
         let chat = self.review_sheet.chat.as_ref();
         let mut view = scroll("review-overlay");
         let header = scroll_rows::across_gutters(div())

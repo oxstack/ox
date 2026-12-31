@@ -62,9 +62,10 @@ def lanes(paths, full_ci):
                    "app/ox-host-web/src/*", "src/version.rs")
     # The phone settings tests launch the ox CLI against a temporary configuration.
     browser = (*shared, "app/ox-host/*", "app/ox-host-web/*", "src/*")
-    mobile = (*shared, "app/ox-host/src/engine/review_guide.rs", "app/ox-host/src/engine/side_chat.rs",
-              "app/ox-host/src/engine/planner.rs", "app/ox-host/src/engine/portable_task.rs",
-              "app/ox-host-web/src/*", "app/ox-host-protocol/*",
+    mobile = (*shared, "app/ox-host/src/engine/fleet.rs", "app/ox-host/src/engine/evidence.rs",
+              "app/ox-host/src/engine/routines.rs", "app/ox-host/src/engine/review_guide.rs",
+              "app/ox-host/src/engine/side_chat.rs", "app/ox-host/src/engine/planner.rs",
+              "app/ox-host/src/engine/portable_task.rs", "app/ox-host-web/src/*", "app/ox-host-protocol/*",
               "app/ox-mobile/*", "app/packaging/ox-desktop.png", "app/packaging/ox-mobile-icon.png",
               ".github/workflows/mobile.yml")
     # What decides whether a stock agent's prompt takes a correction.
