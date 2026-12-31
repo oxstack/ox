@@ -20,6 +20,7 @@ pub(super) struct SessionOptions {
     legacy_modes: Option<Selector>,
     legacy_models: Option<Selector>,
     commands: Option<Arc<BTreeMap<String, String>>>,
+    mode_updates: u64,
 }
 
 struct Selector {
@@ -115,16 +116,23 @@ fn native_access(id: &str) -> Option<Access> {
 }
 
 impl SessionOptions {
+    pub(super) fn mode_updates(&self) -> u64 {
+        self.mode_updates
+    }
+
     pub(super) fn apply(&mut self, response: &Value) {
+        let mut touched_mode = false;
         if let Some(options) = response["configOptions"].as_array() {
             // The response always carries the entire set, including unrelated options.
             self.modes = select_config(options, "mode");
             self.models = select_config(options, "model");
             self.efforts = select_config(options, "thought_level");
+            touched_mode = true;
         }
         if let Some(modes) = response.get("modes") {
             self.legacy_modes =
                 Selector::from_legacy(modes, "currentModeId", "availableModes", "id");
+            touched_mode = true;
         }
         if let Some(models) = response.get("models") {
             self.legacy_models =
@@ -137,6 +145,10 @@ impl SessionOptions {
             {
                 modes.current = id.to_owned();
             }
+            touched_mode = true;
+        }
+        if touched_mode {
+            self.mode_updates = self.mode_updates.saturating_add(1);
         }
         if let Some(id) = response["currentModelId"].as_str() {
             for models in [&mut self.models, &mut self.legacy_models]

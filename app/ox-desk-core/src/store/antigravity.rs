@@ -187,10 +187,10 @@ impl WorkerGateway {
 enum Pending {
     Initialize,
     Open,
-    StartMode(Access),
+    StartMode(Access, u64),
     StartModel(String),
     StartEffort(String),
-    Mode(Access),
+    Mode(Access, u64),
     Model(String),
     Effort,
 }
@@ -1276,7 +1276,11 @@ impl Store {
         self.agy_generation(id).is_some_and(|generation| {
             matches!(
                 self.agy().sessions[&generation].pending,
-                Some((_, Pending::Mode(_) | Pending::Model(_) | Pending::Effort, _))
+                Some((
+                    _,
+                    Pending::Mode(_, _) | Pending::Model(_) | Pending::Effort,
+                    _
+                ))
             )
         })
     }
@@ -1322,6 +1326,7 @@ impl Store {
             return Ok(());
         }
         let custom_acp = self.agy().acp_profile.is_some();
+        let baseline = session.options.mode_updates();
         let (method, params) = session
             .options
             .set_access(native_id(id).expect("session ID"), access)
@@ -1332,7 +1337,7 @@ impl Store {
                     "Antigravity did not advertise this mode."
                 })
             })?;
-        self.antigravity_request(generation, Pending::Mode(access), method, params)
+        self.antigravity_request(generation, Pending::Mode(access, baseline), method, params)
     }
 
     pub(super) fn antigravity_choose(
@@ -1638,7 +1643,7 @@ impl Store {
     ) -> io::Result<()> {
         let get_owner = |store: &Self| store.agy().sessions[&generation].owner.clone();
         let response = match (pending, result) {
-            (Pending::Mode(_) | Pending::Model(_) | Pending::Effort, Err(error)) => {
+            (Pending::Mode(_, _) | Pending::Model(_) | Pending::Effort, Err(error)) => {
                 self.post_notice(&error);
                 self.changed.mark(Changed::THREADS);
                 return Ok(());
@@ -1790,7 +1795,7 @@ impl Store {
                 }
                 self.antigravity_after_open(generation)?;
             }
-            Pending::Mode(access) | Pending::StartMode(access) => {
+            Pending::Mode(access, baseline) | Pending::StartMode(access, baseline) => {
                 let custom_acp = self.agy().acp_profile.is_some();
                 let session = self
                     .agy_mut()
@@ -1798,10 +1803,10 @@ impl Store {
                     .get_mut(&generation)
                     .expect("active session");
                 session.options.apply(&value);
-                if value.get("configOptions").is_none()
-                    && value.get("modes").is_none()
-                    && value.get("currentModeId").is_none()
-                {
+                // Only infer confirmation from an empty legacy reply when no explicit
+                // `current_mode_update` / `config_option_update` or reply mode field arrived
+                // after the request was issued.
+                if session.options.mode_updates() == baseline {
                     session.options.confirm_legacy_access(access);
                 }
                 if session.options.access() != Some(access) {
@@ -1810,7 +1815,7 @@ impl Store {
                     } else {
                         "Antigravity did not confirm the requested mode."
                     };
-                    if matches!(pending, Pending::Mode(_)) {
+                    if matches!(pending, Pending::Mode(_, _)) {
                         self.post_notice(msg);
                         if let Some(id) = get_owner(self) {
                             self.changed.transcript(&id);
@@ -1820,7 +1825,7 @@ impl Store {
                     }
                     return Err(io::Error::other(msg));
                 }
-                if matches!(pending, Pending::StartMode(_)) {
+                if matches!(pending, Pending::StartMode(_, _)) {
                     self.antigravity_apply_start_options_or_ready(generation)?;
                 } else if let Some(id) = get_owner(self) {
                     self.changed.transcript(&id);
@@ -1896,6 +1901,7 @@ impl Store {
             && (custom_acp || mode != Access::Yolo)
             && session.options.access() != Some(mode)
         {
+            let baseline = session.options.mode_updates();
             let native = session
                 .owner
                 .as_deref()
@@ -1908,7 +1914,12 @@ impl Store {
                     "Antigravity does not offer the requested starting mode. Update agy and retry."
                 })
             })?;
-            return self.antigravity_request(generation, Pending::StartMode(mode), method, params);
+            return self.antigravity_request(
+                generation,
+                Pending::StartMode(mode, baseline),
+                method,
+                params,
+            );
         }
         self.antigravity_apply_start_options_or_ready(generation)
     }
@@ -3308,7 +3319,7 @@ mod image_tests {
             );
             let (mode_req_id, ref pending_kind, _) =
                 *store.agy().sessions[&generation].pending.as_ref().unwrap();
-            assert!(matches!(pending_kind, Pending::StartMode(Access::Yolo)));
+            assert!(matches!(pending_kind, Pending::StartMode(Access::Yolo, _)));
             store
                 .antigravity_event(Event(EventKind::Pipe {
                     generation,
