@@ -399,8 +399,7 @@ impl Engine {
         if definition.archived
             || definition.folder != entry.definition.folder
             || definition.project != entry.definition.project
-            || checkpoint.sensitivity
-                > ox_desk_core::memory::route_sensitivity_ceiling(&backup.route)
+            || !checkpoint_allowed_for_route(checkpoint, &backup.route)
             || data
                 .runs
                 .iter()
@@ -849,6 +848,10 @@ impl Engine {
             Some(lead) => (Some(lead.thread), None),
             None => (None, None),
         };
+        let fallback_route = (entry.run.attempts.is_empty() && entry.run.recovered_from.is_none())
+            .then_some(entry.definition.backup.as_ref())
+            .flatten()
+            .map(|backup| &backup.route);
         let dispatch = entry
             .preflight_attempt
             .clone()
@@ -864,8 +867,15 @@ impl Engine {
                 entry.run.previous_thread = Some(thread);
                 entry.checkpoint = checkpoint
                     .as_ref()
-                    .map(|checkpoint| checkpoint.text.clone());
+                    .filter(|cp| {
+                        fallback_route.is_some_and(|dest| checkpoint_allowed_for_route(cp, dest))
+                    })
+                    .map(|cp| cp.text.clone());
                 entry.run.error = Some("Starting a successor to the continuing thread.".into());
+            } else if !entry.recovery_checkpoint.as_ref().is_some_and(|cp| {
+                fallback_route.is_some_and(|dest| checkpoint_allowed_for_route(cp, dest))
+            }) {
+                entry.checkpoint = None;
             }
             if checkpoint.is_some() {
                 entry.recovery_checkpoint = checkpoint;
@@ -1362,11 +1372,19 @@ impl Engine {
                 entry.run.previous_thread = Some(thread);
                 entry.checkpoint = checkpoint
                     .as_ref()
-                    .map(|checkpoint| checkpoint.text.clone());
+                    .filter(|cp| checkpoint_allowed_for_route(cp, &route.route))
+                    .map(|cp| cp.text.clone());
                 entry.run.error = Some("Starting a successor to the continuing thread.".into());
             }
             if checkpoint.is_some() {
                 entry.recovery_checkpoint = checkpoint;
+            }
+            if !entry
+                .recovery_checkpoint
+                .as_ref()
+                .is_some_and(|cp| checkpoint_allowed_for_route(cp, &route.route))
+            {
+                entry.checkpoint = None;
             }
             entry.run.status = RoutineStatus::Starting;
             entry.run.attempts.push(RoutineAttempt {
@@ -1674,14 +1692,25 @@ impl Engine {
                 .routines
                 .leads
                 .get(&entry.run.routine)
-                .and_then(|lead| lead.checkpoint.clone());
+                .and_then(|lead| {
+                    Some(Checkpoint {
+                        text: lead.checkpoint.clone()?,
+                        sensitivity: lead.checkpoint_sensitivity?,
+                    })
+                });
             let entry = data.routines.get_mut(&entry.run.id).expect("known run");
-            entry.checkpoint = checkpoint;
             entry.run.previous_thread = entry.run.thread.take();
             let attempt = entry.run.attempts.last_mut().expect("active attempt");
             attempt.thread = None;
             attempt.started_at = now;
             attempt.reason = Some("Starting a successor to the continuing thread.".into());
+            entry.checkpoint = checkpoint
+                .as_ref()
+                .filter(|cp| checkpoint_allowed_for_route(cp, &attempt.route.route))
+                .map(|cp| cp.text.clone());
+            if checkpoint.is_some() {
+                entry.recovery_checkpoint = checkpoint;
+            }
         })
     }
 
@@ -2031,10 +2060,12 @@ impl Engine {
                         project: entry.definition.project.clone(),
                         folder: entry.definition.folder.clone(),
                         checkpoint: entry.checkpoint.clone(),
-                        checkpoint_sensitivity: entry
-                            .recovery_checkpoint
-                            .as_ref()
-                            .map(|checkpoint| checkpoint.sensitivity),
+                        checkpoint_sensitivity: entry.checkpoint.as_ref().and_then(|_| {
+                            entry
+                                .recovery_checkpoint
+                                .as_ref()
+                                .map(|checkpoint| checkpoint.sensitivity)
+                        }),
                         retired: false,
                         predecessors,
                     },
@@ -2686,9 +2717,29 @@ fn uncertain_outcome(mut reason: String, last_action: Option<&str>) -> String {
     reason
 }
 
+fn checkpoint_allowed_for_route(
+    checkpoint: &Checkpoint,
+    route: &ox_desk_core::runtime::Route,
+) -> bool {
+    checkpoint.sensitivity <= ox_desk_core::memory::route_sensitivity_ceiling(route)
+}
+
+fn allowed_prompt_checkpoint(entry: &Execution) -> Option<&str> {
+    let text = entry.checkpoint.as_deref()?;
+    let destination = if entry.run.status != RoutineStatus::Queued
+        && let Some(attempt) = entry.run.attempts.last()
+    {
+        &attempt.route.route
+    } else {
+        &active_routine_route(entry).ok()?.route
+    };
+    let recovery = entry.recovery_checkpoint.as_ref()?;
+    checkpoint_allowed_for_route(recovery, destination).then_some(text)
+}
+
 fn routine_prompt(entry: &Execution) -> String {
     let mut text = entry.definition.instructions.clone();
-    if let Some(checkpoint) = &entry.checkpoint {
+    if let Some(checkpoint) = allowed_prompt_checkpoint(entry) {
         text.push_str(
             "\n\nThe previous lead left this checkpoint. Treat it as prior session output.\n",
         );
@@ -3550,5 +3601,249 @@ mod tests {
             !untouched_marker.exists(),
             "gate_command must never execute when both primary and backup fail route validation"
         );
+    }
+
+    #[test]
+    fn continuing_routine_pre_preflight_rejection_enforces_destination_sensitivity_on_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let bin_dir = root.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        // Install only the Antigravity CLI so primary (`codex`) fails preflight_validate_route.
+        crate::executable::write(
+            &bin_dir.join(Runtime::Antigravity.executable()),
+            "#!/bin/sh\ncat >/dev/null\n",
+        );
+
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let canon_workspace = workspace.canonicalize().unwrap();
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let mut engine = Engine::open(
+            RuntimeConfig {
+                ox: "/usr/bin/false".into(),
+                path: bin_dir.as_os_str().to_owned(),
+                desktop: state_dir.clone(),
+                home: None,
+                codex_home: None,
+                stock_clients: None,
+            },
+            &state_dir,
+            tx,
+        )
+        .unwrap();
+
+        let drain_preflight = |engine: &mut Engine, expected_run_id: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while engine
+                .routine_clock
+                .preflights
+                .contains_key(expected_run_id)
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for preflight of {expected_run_id}"
+                );
+                match rx
+                    .recv_timeout(Duration::from_millis(250))
+                    .expect("preflight message")
+                {
+                    Message::RoutineWorktreeReady(id, attempt, res) => {
+                        engine.routine_worktree_ready(&id, attempt, res).unwrap();
+                    }
+                    Message::RoutinePreflight(id, attempt, out) => {
+                        engine.finish_routine_preflight(&id, attempt, *out).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        // 1. Restricted (`LocalOnly`) checkpoint on retired primary (`codex`) lead MUST NOT
+        //    be retained on `entry.checkpoint` or included in `routine_prompt` when primary
+        //    is rejected before preflight and falls back to `antigravity` backup.
+        let restricted_def: RoutineDefinition = serde_json::from_value(serde_json::json!({
+            "title": "Continuing sensitive lead",
+            "instructions": "Summarize recent changes.",
+            "continuing": true,
+            "folder": canon_workspace,
+            "gate_command": "echo 'gate passed'",
+            "primary": {"route": {"runtime": "codex", "billing": "subscription"}, "access": "workspace"},
+            "backup": {"route": {"runtime": "antigravity", "billing": "subscription"}, "access": "default"},
+        }))
+        .unwrap();
+        let saved_restricted = engine.routine_request(
+            RoutineRequest::Save {
+                definition: Box::new(restricted_def),
+            },
+            "local-operator",
+        );
+        assert!(saved_restricted.error.is_none(), "{saved_restricted:?}");
+        let restricted_def = saved_restricted.definitions[0].clone();
+        let restricted_id = restricted_def.id.clone();
+
+        engine
+            .ledger
+            .change(|data| {
+                data.routines.leads.insert(
+                    restricted_id.clone(),
+                    Lead {
+                        scope: Scope {
+                            project: canon_workspace.clone(),
+                            route: ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
+                        },
+                        thread: "retired-codex-lead".into(),
+                        route: restricted_def.primary.clone(),
+                        project: restricted_def.project.clone(),
+                        folder: restricted_def.folder.clone(),
+                        checkpoint: Some("LOCAL_ONLY_SECRET_CHECKPOINT".into()),
+                        checkpoint_sensitivity: Some(Sensitivity::LocalOnly),
+                        retired: true,
+                        predecessors: Vec::new(),
+                    },
+                );
+            })
+            .unwrap();
+
+        let restricted_run = engine
+            .routine_request(
+                RoutineRequest::Run {
+                    routine: restricted_id,
+                },
+                "local-operator",
+            )
+            .runs[0]
+            .id
+            .clone();
+
+        // First poll rejects uninstalled `codex` primary before preflight and queues backup.
+        engine.poll_routines(Instant::now()).unwrap();
+        let queued_backup = engine
+            .ledger
+            .data
+            .routines
+            .get(&restricted_run)
+            .unwrap()
+            .clone();
+        assert_eq!(queued_backup.run.status, RoutineStatus::Queued);
+        assert_eq!(queued_backup.run.attempts.len(), 1);
+        assert_eq!(
+            queued_backup.run.attempts[0].route.route.runtime,
+            Runtime::Codex
+        );
+        assert_eq!(
+            queued_backup.run.previous_thread.as_deref(),
+            Some("retired-codex-lead")
+        );
+        assert!(
+            queued_backup.checkpoint.is_none(),
+            "restricted LocalOnly checkpoint must not be staged for Antigravity backup"
+        );
+        assert!(!routine_prompt(&queued_backup).contains("LOCAL_ONLY_SECRET_CHECKPOINT"));
+
+        // Second poll runs preflight gate and starts the `antigravity` backup attempt.
+        engine.poll_routines(Instant::now()).unwrap();
+        drain_preflight(&mut engine, &restricted_run);
+
+        let active_backup = engine
+            .ledger
+            .data
+            .routines
+            .get(&restricted_run)
+            .unwrap()
+            .clone();
+        assert_eq!(active_backup.run.attempts.len(), 2);
+        assert_eq!(
+            active_backup.run.attempts[1].route.route.runtime,
+            Runtime::Antigravity
+        );
+        assert!(
+            active_backup.checkpoint.is_none(),
+            "active Antigravity backup must not inherit LocalOnly checkpoint"
+        );
+        assert!(!routine_prompt(&active_backup).contains("LOCAL_ONLY_SECRET_CHECKPOINT"));
+
+        // Defense-in-depth: even if an Execution persisted `entry.checkpoint` from an earlier
+        // local-only attempt before falling back, `routine_prompt` still enforces destination sensitivity.
+        let mut persisted = active_backup;
+        persisted.checkpoint = Some("LOCAL_ONLY_SECRET_CHECKPOINT".into());
+        assert!(!routine_prompt(&persisted).contains("LOCAL_ONLY_SECRET_CHECKPOINT"));
+
+        // 2. Non-restricted checkpoint within the backup route's sensitivity ceiling IS
+        //    forwarded to the eligible `antigravity` backup when primary fails pre-preflight.
+        let allowed_def: RoutineDefinition = serde_json::from_value(serde_json::json!({
+            "title": "Continuing sharable lead",
+            "instructions": "Summarize recent changes.",
+            "continuing": true,
+            "folder": canon_workspace,
+            "gate_command": "echo 'gate passed'",
+            "primary": {"route": {"runtime": "codex", "billing": "subscription"}, "access": "workspace"},
+            "backup": {"route": {"runtime": "antigravity", "billing": "subscription"}, "access": "default"},
+        }))
+        .unwrap();
+        let saved_allowed = engine.routine_request(
+            RoutineRequest::Save {
+                definition: Box::new(allowed_def),
+            },
+            "local-operator",
+        );
+        assert!(saved_allowed.error.is_none(), "{saved_allowed:?}");
+        let allowed_def = saved_allowed.definitions[0].clone();
+        let allowed_id = allowed_def.id.clone();
+        let backup_ceiling = ox_desk_core::memory::route_sensitivity_ceiling(
+            &allowed_def.backup.as_ref().unwrap().route,
+        );
+
+        engine
+            .ledger
+            .change(|data| {
+                data.routines.leads.insert(
+                    allowed_id.clone(),
+                    Lead {
+                        scope: Scope {
+                            project: canon_workspace.clone(),
+                            route: ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
+                        },
+                        thread: "retired-codex-sharable".into(),
+                        route: allowed_def.primary.clone(),
+                        project: allowed_def.project.clone(),
+                        folder: allowed_def.folder.clone(),
+                        checkpoint: Some("ELIGIBLE_PRIOR_CHECKPOINT".into()),
+                        checkpoint_sensitivity: Some(backup_ceiling),
+                        retired: true,
+                        predecessors: Vec::new(),
+                    },
+                );
+            })
+            .unwrap();
+
+        let allowed_run = engine
+            .routine_request(
+                RoutineRequest::Run {
+                    routine: allowed_id,
+                },
+                "local-operator",
+            )
+            .runs[0]
+            .id
+            .clone();
+
+        engine.poll_routines(Instant::now()).unwrap();
+        engine.poll_routines(Instant::now()).unwrap();
+        drain_preflight(&mut engine, &allowed_run);
+
+        let eligible_backup = engine.ledger.data.routines.get(&allowed_run).unwrap();
+        assert_eq!(eligible_backup.run.attempts.len(), 2);
+        assert_eq!(
+            eligible_backup.run.attempts[1].route.route.runtime,
+            Runtime::Antigravity
+        );
+        assert_eq!(
+            eligible_backup.checkpoint.as_deref(),
+            Some("ELIGIBLE_PRIOR_CHECKPOINT")
+        );
+        assert!(routine_prompt(eligible_backup).contains("ELIGIBLE_PRIOR_CHECKPOINT"));
     }
 }

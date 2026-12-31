@@ -658,6 +658,29 @@ impl State {
     }
 }
 
+pub(crate) const REVIEW_CONTEXT_FULL_NOTICE: &str =
+    "Composer context is full (16 items). Remove a context item before adding another review note.";
+
+/// Stage Mobile review diff ranges into `contexts` (bounded by `MAX_QUEUE_DEPTH`).
+/// Returns `Err(REVIEW_CONTEXT_FULL_NOTICE)` without mutating `contexts` when zero slots remain,
+/// so the caller leaves the active review note and selection intact.
+pub(crate) fn try_stage_review_contexts(
+    contexts: &mut Vec<ox_desk_core::mentions::ComposerContext>,
+    path: &str,
+    scope_tag: Option<&str>,
+    ranges: &[(usize, VisibleRange)],
+    note: &str,
+) -> Result<usize, &'static str> {
+    let available = ox_desk_core::mentions::MAX_QUEUE_DEPTH.saturating_sub(contexts.len());
+    let staged = review_contexts(path, scope_tag, ranges, note, available);
+    if staged.is_empty() {
+        return Err(REVIEW_CONTEXT_FULL_NOTICE);
+    }
+    let added = staged.len();
+    contexts.extend(staged);
+    Ok(added)
+}
+
 /// Build `ComposerContext::DiffRange` composer context chips from one or more
 /// validated Mobile diff ranges, optional scope tag, and optional review note.
 pub(crate) fn review_contexts(
@@ -1339,6 +1362,50 @@ mod tests {
         );
         assert!(formatted.contains("[Branch origin/main...HEAD] Range 2/2 (after lines 30-31)"));
         assert!(formatted.contains("Verify error path on mobile."));
+
+        // Zero remaining composer context slots MUST fail closed with a notice without
+        // mutating existing contexts, allowing the active note and ranges to remain intact
+        // until a composer slot is freed.
+        let mut full_contexts: Vec<_> = (0..ox_desk_core::mentions::MAX_QUEUE_DEPTH)
+            .map(
+                |idx| ox_desk_core::mentions::ComposerContext::MessageQuote {
+                    role: "Agent".into(),
+                    excerpt: format!("existing-{idx}"),
+                },
+            )
+            .collect();
+        let typed_note = "Preserve my mobile inline review note.";
+        assert_eq!(
+            try_stage_review_contexts(
+                &mut full_contexts,
+                "src/a.rs",
+                Some("Branch origin/main...HEAD"),
+                &combined,
+                typed_note,
+            ),
+            Err(REVIEW_CONTEXT_FULL_NOTICE)
+        );
+        assert_eq!(full_contexts.len(), ox_desk_core::mentions::MAX_QUEUE_DEPTH);
+        assert!(state.picking_line());
+        assert_eq!(
+            state.validated_ranges(&key, &patches, &page).unwrap().len(),
+            2
+        );
+
+        full_contexts.pop();
+        assert_eq!(
+            try_stage_review_contexts(
+                &mut full_contexts,
+                "src/a.rs",
+                Some("Branch origin/main...HEAD"),
+                &combined,
+                typed_note,
+            ),
+            Ok(1)
+        );
+        assert_eq!(full_contexts.len(), ox_desk_core::mentions::MAX_QUEUE_DEPTH);
+        let staged_tail = ox_desk_core::mentions::attributed("", &full_contexts[15..]);
+        assert!(staged_tail.contains(typed_note));
     }
 
     #[test]

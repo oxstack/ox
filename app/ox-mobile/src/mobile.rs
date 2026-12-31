@@ -17155,14 +17155,19 @@ impl Mobile {
         } else {
             scope_tag
         };
-        if let Some(store) = self.store_mut() {
-            let contexts = store.contexts_mut(Some(&owner));
-            let available = ox_desk_core::mentions::MAX_QUEUE_DEPTH.saturating_sub(contexts.len());
-            let staged =
-                turn_review::review_contexts(path, effective_tag, &ranges, &note_text, available);
-            if !staged.is_empty() {
-                contexts.extend(staged);
-            }
+        let Some(store) = self.store_mut() else {
+            return;
+        };
+        if let Err(notice) = turn_review::try_stage_review_contexts(
+            store.contexts_mut(Some(&owner)),
+            path,
+            effective_tag,
+            &ranges,
+            &note_text,
+        ) {
+            self.notice = Some(notice.into());
+            cx.notify();
+            return;
         }
         self.discard_active_review_note(window, cx);
         self.schedule_draft_save(window, cx);
@@ -17314,6 +17319,18 @@ impl Mobile {
                 && let Some(field) = &self.review_note_field
             {
                 note_card = note_card.child(field.view(cx));
+            }
+            let contexts_full = self.store().is_some_and(|store| {
+                store.contexts(Some(&note_key.thread)).len()
+                    >= ox_desk_core::mentions::MAX_QUEUE_DEPTH
+            });
+            if contexts_full {
+                note_card = note_card.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette.warning))
+                        .child(turn_review::REVIEW_CONTEXT_FULL_NOTICE),
+                );
             }
             note_card = note_card.child(
                 div()

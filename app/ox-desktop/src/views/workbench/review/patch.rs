@@ -424,6 +424,29 @@ impl Excerpt {
 
 /// Build `ComposerContext::DiffRange` composer context chips from one or more
 /// staged hunk/line-range excerpts, optional diff scope tag, and optional review note.
+pub(super) const REVIEW_CONTEXT_FULL_NOTICE: &str =
+    "Composer context is full (16 items). Remove a context item before adding another review note.";
+
+/// Stage review diff ranges into `contexts` (bounded by `MAX_QUEUE_DEPTH`).
+/// Returns `Err(REVIEW_CONTEXT_FULL_NOTICE)` without mutating `contexts` when zero slots remain,
+/// so the caller keeps the user's inline review note and selection intact.
+pub(super) fn try_stage_review_contexts(
+    contexts: &mut Vec<ox_desk_core::mentions::ComposerContext>,
+    path: &str,
+    scope_tag: Option<&str>,
+    excerpts: &[Excerpt],
+    note: &str,
+) -> Result<usize, &'static str> {
+    let available = ox_desk_core::mentions::MAX_QUEUE_DEPTH.saturating_sub(contexts.len());
+    let staged = review_contexts(path, scope_tag, excerpts, note, available);
+    if staged.is_empty() {
+        return Err(REVIEW_CONTEXT_FULL_NOTICE);
+    }
+    let added = staged.len();
+    contexts.extend(staged);
+    Ok(added)
+}
+
 pub(super) fn review_contexts(
     path: &str,
     scope_tag: Option<&str>,
@@ -771,5 +794,53 @@ mod tests {
         assert!(formatted.contains("[Branch main...feat/review] Range 1/2 ("));
         assert!(formatted.contains("[Branch main...feat/review] Range 2/2 ("));
         assert!(formatted.contains("Guard the error return on both helpers."));
+
+        // When all 16 composer context slots are already full, `try_stage_review_contexts`
+        // refuses cleanly with a notice so the inline review note is never silently discarded,
+        // and stages the preserved note as soon as a slot is freed.
+        let mut full_contexts: Vec<_> = (0..ox_desk_core::mentions::MAX_QUEUE_DEPTH)
+            .map(
+                |idx| ox_desk_core::mentions::ComposerContext::MessageQuote {
+                    role: "Agent".into(),
+                    excerpt: format!("existing-{idx}"),
+                },
+            )
+            .collect();
+        let typed_note = "Keep this carefully typed inline review note.";
+        let err = try_stage_review_contexts(
+            &mut full_contexts,
+            "src/lib.rs",
+            Some("Uncommitted"),
+            std::slice::from_ref(&chips_excerpts(&patches, &p.lines)[0]),
+            typed_note,
+        );
+        assert_eq!(err, Err(REVIEW_CONTEXT_FULL_NOTICE));
+        assert_eq!(full_contexts.len(), ox_desk_core::mentions::MAX_QUEUE_DEPTH);
+
+        full_contexts.pop();
+        let ok = try_stage_review_contexts(
+            &mut full_contexts,
+            "src/lib.rs",
+            Some("Uncommitted"),
+            &chips_excerpts(&patches, &p.lines),
+            typed_note,
+        );
+        assert_eq!(ok, Ok(1));
+        assert_eq!(full_contexts.len(), ox_desk_core::mentions::MAX_QUEUE_DEPTH);
+        let after_free = ox_desk_core::mentions::attributed("", &full_contexts[15..]);
+        assert!(after_free.contains(typed_note));
+    }
+
+    fn chips_excerpts(patches: &[&FileChange], lines: &[Line]) -> [Excerpt; 2] {
+        [
+            select_hunk(patches, lines, 2)
+                .unwrap()
+                .excerpt(patches, lines)
+                .unwrap(),
+            select_hunk(patches, lines, 7)
+                .unwrap()
+                .excerpt(patches, lines)
+                .unwrap(),
+        ]
     }
 }

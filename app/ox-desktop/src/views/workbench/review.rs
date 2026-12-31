@@ -1880,10 +1880,23 @@ impl Workbench {
                     .child(small(p, summary_text)),
             );
 
+        let contexts_full = self.store.as_ref().is_some_and(|store| {
+            store.contexts(Some(&key.0)).len() >= ox_desk_core::mentions::MAX_QUEUE_DEPTH
+        });
         if move_locked {
             card = card.child(small(p, "This conversation is read-only on this host."));
-        } else if let Some(editor) = &self.review.note_input {
-            card = card.child(input(editor));
+        } else {
+            if let Some(editor) = &self.review.note_input {
+                card = card.child(input(editor));
+            }
+            if contexts_full {
+                card = card.child(
+                    div()
+                        .text_size(p.text(Step::Meta))
+                        .text_color(rgb(p.warning))
+                        .child(patch::REVIEW_CONTEXT_FULL_NOTICE),
+                );
+            }
         }
 
         card.child(
@@ -2016,14 +2029,27 @@ impl Workbench {
         } else {
             scope_tag
         };
-        if let Some(store) = &mut self.store {
-            let contexts = store.contexts_mut(owner.as_deref());
-            let available = ox_desk_core::mentions::MAX_QUEUE_DEPTH.saturating_sub(contexts.len());
-            let staged =
-                patch::review_contexts(path_label, effective_tag, excerpts, &note_text, available);
-            if !staged.is_empty() {
-                contexts.extend(staged);
+        let Some(store) = &mut self.store else {
+            return;
+        };
+        let staged_result = patch::try_stage_review_contexts(
+            store.contexts_mut(owner.as_deref()),
+            path_label,
+            effective_tag,
+            excerpts,
+            &note_text,
+        );
+        match staged_result {
+            Ok(_) => {
+                if store.notice() == Some(patch::REVIEW_CONTEXT_FULL_NOTICE) {
+                    store.dismiss_notice();
+                }
                 self.schedule_draft_save(cx);
+            }
+            Err(notice) => {
+                store.post_notice(notice);
+                cx.notify();
+                return;
             }
         }
         self.clear_review_note(window, cx);
