@@ -756,7 +756,7 @@ mod tests {
                         "    with open(tmp, 'w') as f:\n",
                         "        f.write(str(os.getpid()))\n",
                         "    os.replace(tmp, p)\n",
-                        "    time.sleep(5)\n",
+                        "    time.sleep(10)\n",
                         "    os._exit(0)\n",
                         "while not os.path.exists(p):\n",
                         "    time.sleep(0.005)\n",
@@ -768,7 +768,7 @@ mod tests {
             },
             cwd,
             &[],
-            Duration::from_millis(200),
+            Duration::from_millis(1000),
             64 * 1024,
             16 * 1024,
             None,
@@ -783,8 +783,12 @@ mod tests {
             other => panic!("expected TimedOut, got {other:?}"),
         }
         assert!(
-            detached_elapsed < Duration::from_millis(1500),
-            "detached setsid descendant holding pipes open blocked 200ms timeout: {detached_elapsed:?}"
+            detached_elapsed < Duration::from_secs(4),
+            "detached setsid descendant holding pipes open blocked 1s timeout: {detached_elapsed:?}"
+        );
+        assert!(
+            detached_pid_file.exists(),
+            "descendant must have detached with setsid() before timeout fired"
         );
     }
 

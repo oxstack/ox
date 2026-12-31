@@ -2415,7 +2415,8 @@ impl Engine {
                                     ),
                                 },
                                 Ok(crate::repo_config::WorktreeOpTicket::Execute(flight)) => {
-                                    let wt_cfg_res = crate::repo_config::parse_worktree_config(&project);
+                                    let wt_cfg_res =
+                                        crate::repo_config::parse_worktree_config_at_head(&project);
                                     match wt_cfg_res {
                                         Err(cfg_err) if !skip_hooks => (
                                             None,
@@ -2427,8 +2428,8 @@ impl Engine {
                                             },
                                         ),
                                         other => {
-                                            let parsed_cfg = other.ok().flatten();
-                                            if let Some(cfg) = &parsed_cfg
+                                            let pre_cfg = other.ok().flatten();
+                                            if let Some(cfg) = &pre_cfg
                                                 && !approved_hooks.is_empty()
                                             {
                                                 let _ = crate::repo_config::record_inline_worktree_approvals(
@@ -2439,12 +2440,12 @@ impl Engine {
                                                     now,
                                                 );
                                             }
-                                            let unapproved = match (&parsed_cfg, skip_hooks) {
+                                            let unapproved = match (&pre_cfg, skip_hooks) {
                                                 (Some(cfg), false) => {
                                                     crate::repo_config::unapproved_worktree_prompts(
                                                         &cfg.setup_hooks,
                                                         &cfg.canonical_repo,
-                                                        &cfg.canonical_repo,
+                                                        &cfg.checkout_root,
                                                         &state_dir,
                                                         config.codex_home.as_deref(),
                                                         &approved_hooks,
@@ -2483,73 +2484,194 @@ impl Engine {
                                             } else {
                                                 match crate::worktrees::create(&project, name.as_deref()) {
                                                     Ok((path, branch, base)) => {
-                                                        let hook_err = if !skip_hooks
-                                                            && let Some(cfg) = &parsed_cfg
-                                                            && !cfg.setup_hooks.is_empty()
-                                                        {
-                                                            crate::repo_config::run_worktree_hooks(
-                                                                &cfg.setup_hooks,
-                                                                &cfg.canonical_repo,
-                                                                &path,
-                                                                &config.path,
-                                                                config.codex_home.as_deref(),
-                                                                Some(guard.control()),
-                                                            )
-                                                            .err()
+                                                        // Re-parse and hash setup hooks strictly against the ACTUAL newly
+                                                        // checked-out target worktree `path` on disk before running anything!
+                                                        enum PostCheckoutCheck {
+                                                            Proceed(Option<crate::repo_config::ParsedWorktreeConfig>),
+                                                            ApprovalRequired(Vec<ox_desk_core::host_protocol::HookApprovalPrompt>),
+                                                            ConfigError(String),
+                                                        }
+                                                        let post_check = if skip_hooks {
+                                                            PostCheckoutCheck::Proceed(None)
                                                         } else {
-                                                            None
+                                                            match crate::repo_config::parse_worktree_config_for_target(&project, &path) {
+                                                                Err(cfg_err) => PostCheckoutCheck::ConfigError(format!(
+                                                                    "Cannot run worktree setup hooks in {} because codeox.toml is invalid: {cfg_err}",
+                                                                    path.display()
+                                                                )),
+                                                                Ok(target_cfg) => {
+                                                                    if let Some(cfg) = &target_cfg
+                                                                        && !approved_hooks.is_empty()
+                                                                    {
+                                                                        let _ = crate::repo_config::record_inline_worktree_approvals(
+                                                                            &cfg.setup_hooks,
+                                                                            &cfg.canonical_repo,
+                                                                            &state_dir,
+                                                                            &approved_hooks,
+                                                                            now,
+                                                                        );
+                                                                    }
+                                                                    let target_unapproved = match &target_cfg {
+                                                                        Some(cfg) => crate::repo_config::unapproved_worktree_prompts(
+                                                                            &cfg.setup_hooks,
+                                                                            &cfg.canonical_repo,
+                                                                            &path,
+                                                                            &state_dir,
+                                                                            config.codex_home.as_deref(),
+                                                                            &approved_hooks,
+                                                                        ),
+                                                                        None => Vec::new(),
+                                                                    };
+                                                                    if !target_unapproved.is_empty() {
+                                                                        PostCheckoutCheck::ApprovalRequired(target_unapproved)
+                                                                    } else {
+                                                                        PostCheckoutCheck::Proceed(target_cfg)
+                                                                    }
+                                                                }
+                                                            }
                                                         };
-                                                        let persist_res = flight.finish(
-                                                            &state_dir,
-                                                            crate::repo_config::WorktreeOpOutcome::Created {
-                                                                path: path.clone(),
-                                                                branch: branch.clone(),
-                                                                base: base.clone(),
-                                                                hook_error: hook_err.clone(),
-                                                            },
-                                                            true,
-                                                            now,
-                                                        );
-                                                        match (hook_err, persist_res) {
-                                                            (Some(err), Ok(())) => (
-                                                                Some(path.clone()),
-                                                                Server::Error {
-                                                                    id: Some(key),
-                                                                    message: format!(
-                                                                        "Worktree {} created, but setup hook failed: {err}",
-                                                                        path.display()
+                                                        match post_check {
+                                                            PostCheckoutCheck::ApprovalRequired(hooks) => {
+                                                                match crate::repo_config::rollback_created_worktree(&project, &path, &branch) {
+                                                                    Ok(()) => match flight.clear_rolled_back_in_flight(&state_dir) {
+                                                                        Ok(()) => (
+                                                                            None,
+                                                                            Server::WorktreeHookApprovalRequired {
+                                                                                id: key,
+                                                                                project,
+                                                                                operation: ox_desk_core::host_protocol::WorktreeHookOp::Setup {
+                                                                                    name,
+                                                                                },
+                                                                                hooks,
+                                                                            },
+                                                                        ),
+                                                                        Err(pe) => (
+                                                                            None,
+                                                                            Server::Error {
+                                                                                id: Some(key),
+                                                                                message: format!(
+                                                                                    "Setup hook in {} requires SHA-256 approval (worktree rolled back, but receipt cleanup failed: {pe})",
+                                                                                    path.display()
+                                                                                ),
+                                                                            },
+                                                                        ),
+                                                                    },
+                                                                    Err(rb_err) => {
+                                                                        let msg = format!(
+                                                                            "Refused unapproved setup hook in {}, and could not roll back worktree: {rb_err}",
+                                                                            path.display()
+                                                                        );
+                                                                        let _ = flight.finish(
+                                                                            &state_dir,
+                                                                            crate::repo_config::WorktreeOpOutcome::Failed {
+                                                                                message: msg.clone(),
+                                                                            },
+                                                                            true,
+                                                                            now,
+                                                                        );
+                                                                        (
+                                                                            Some(path),
+                                                                            Server::Error {
+                                                                                id: Some(key),
+                                                                                message: msg,
+                                                                            },
+                                                                        )
+                                                                    }
+                                                                }
+                                                            }
+                                                            PostCheckoutCheck::ConfigError(cfg_msg) => {
+                                                                let _ = crate::repo_config::rollback_created_worktree(&project, &path, &branch);
+                                                                let message = match flight.finish(
+                                                                    &state_dir,
+                                                                    crate::repo_config::WorktreeOpOutcome::Failed {
+                                                                        message: cfg_msg.clone(),
+                                                                    },
+                                                                    true,
+                                                                    now,
+                                                                ) {
+                                                                    Ok(()) => cfg_msg,
+                                                                    Err(pe) => format!(
+                                                                        "{cfg_msg} (could not persist failure receipt: {pe})"
                                                                     ),
-                                                                },
-                                                            ),
-                                                            (Some(err), Err(pe)) => (
-                                                                Some(path.clone()),
-                                                                Server::Error {
-                                                                    id: Some(key),
-                                                                    message: format!(
-                                                                        "Worktree {} created, setup hook failed ({err}), and receipt persistence failed: {pe}",
-                                                                        path.display()
+                                                                };
+                                                                (
+                                                                    None,
+                                                                    Server::Error {
+                                                                        id: Some(key),
+                                                                        message,
+                                                                    },
+                                                                )
+                                                            }
+                                                            PostCheckoutCheck::Proceed(target_cfg) => {
+                                                                let hook_err = if !skip_hooks
+                                                                    && let Some(cfg) = &target_cfg
+                                                                    && !cfg.setup_hooks.is_empty()
+                                                                {
+                                                                    crate::repo_config::run_worktree_hooks(
+                                                                        &cfg.setup_hooks,
+                                                                        &cfg.canonical_repo,
+                                                                        &path,
+                                                                        &config.path,
+                                                                        config.codex_home.as_deref(),
+                                                                        Some(guard.control()),
+                                                                    )
+                                                                    .err()
+                                                                } else {
+                                                                    None
+                                                                };
+                                                                let persist_res = flight.finish(
+                                                                    &state_dir,
+                                                                    crate::repo_config::WorktreeOpOutcome::Created {
+                                                                        path: path.clone(),
+                                                                        branch: branch.clone(),
+                                                                        base: base.clone(),
+                                                                        hook_error: hook_err.clone(),
+                                                                    },
+                                                                    true,
+                                                                    now,
+                                                                );
+                                                                match (hook_err, persist_res) {
+                                                                    (Some(err), Ok(())) => (
+                                                                        Some(path.clone()),
+                                                                        Server::Error {
+                                                                            id: Some(key),
+                                                                            message: format!(
+                                                                                "Worktree {} created, but setup hook failed: {err}",
+                                                                                path.display()
+                                                                            ),
+                                                                        },
                                                                     ),
-                                                                },
-                                                            ),
-                                                            (None, Err(pe)) => (
-                                                                Some(path.clone()),
-                                                                Server::Error {
-                                                                    id: Some(key),
-                                                                    message: format!(
-                                                                        "Worktree {} created, but could not persist operation receipt: {pe}",
-                                                                        path.display()
+                                                                    (Some(err), Err(pe)) => (
+                                                                        Some(path.clone()),
+                                                                        Server::Error {
+                                                                            id: Some(key),
+                                                                            message: format!(
+                                                                                "Worktree {} created, setup hook failed ({err}), and receipt persistence failed: {pe}",
+                                                                                path.display()
+                                                                            ),
+                                                                        },
                                                                     ),
-                                                                },
-                                                            ),
-                                                            (None, Ok(())) => (
-                                                                Some(path.clone()),
-                                                                Server::Worktree {
-                                                                    id: key,
-                                                                    path,
-                                                                    branch,
-                                                                    base,
-                                                                },
-                                                            ),
+                                                                    (None, Err(pe)) => (
+                                                                        Some(path.clone()),
+                                                                        Server::Error {
+                                                                            id: Some(key),
+                                                                            message: format!(
+                                                                                "Worktree {} created, but could not persist operation receipt: {pe}",
+                                                                                path.display()
+                                                                            ),
+                                                                        },
+                                                                    ),
+                                                                    (None, Ok(())) => (
+                                                                        Some(path.clone()),
+                                                                        Server::Worktree {
+                                                                            id: key,
+                                                                            path,
+                                                                            branch,
+                                                                            base,
+                                                                        },
+                                                                    ),
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                     Err(message) => {
@@ -2743,150 +2865,140 @@ impl Engine {
                                     ),
                                 },
                                 Ok(crate::repo_config::WorktreeOpTicket::Execute(flight)) => {
-                                    let wt_cfg_res = crate::repo_config::parse_worktree_config(&project);
-                                    match wt_cfg_res {
-                                        Err(cfg_err) if !skip_hooks => (
+                                    if let Err(target_err) =
+                                        crate::repo_config::validate_removable_worktree_target(
+                                            &project, &path,
+                                        )
+                                    {
+                                        let message = match flight.finish(
+                                            &state_dir,
+                                            crate::repo_config::WorktreeOpOutcome::Failed {
+                                                message: target_err.clone(),
+                                            },
+                                            true,
+                                            now,
+                                        ) {
+                                            Ok(()) => target_err,
+                                            Err(pe) => format!(
+                                                "{target_err} (could not persist failure receipt: {pe})"
+                                            ),
+                                        };
+                                        (
                                             None,
                                             Server::Error {
                                                 id: Some(key),
-                                                message: format!(
-                                                    "Cannot run worktree cleanup hooks because codeox.toml is invalid: {cfg_err}"
-                                                ),
+                                                message,
                                             },
-                                        ),
-                                        other => {
-                                            let parsed_cfg = other.ok().flatten();
-                                            if let Some(cfg) = &parsed_cfg
-                                                && !approved_hooks.is_empty()
-                                            {
-                                                let _ = crate::repo_config::record_inline_worktree_approvals(
-                                                    &cfg.cleanup_hooks,
-                                                    &cfg.canonical_repo,
-                                                    &state_dir,
-                                                    &approved_hooks,
-                                                    now,
-                                                );
-                                            }
-                                            let unapproved = match (&parsed_cfg, skip_hooks) {
-                                                (Some(cfg), false) => {
-                                                    crate::repo_config::unapproved_worktree_prompts(
-                                                        &cfg.cleanup_hooks,
-                                                        &cfg.canonical_repo,
-                                                        &path,
-                                                        &state_dir,
-                                                        config.codex_home.as_deref(),
-                                                        &approved_hooks,
-                                                    )
-                                                }
-                                                _ => Vec::new(),
-                                            };
-                                            if !unapproved.is_empty() {
-                                                (
-                                                    None,
-                                                    Server::WorktreeHookApprovalRequired {
-                                                        id: key,
-                                                        project,
-                                                        operation:
-                                                            ox_desk_core::host_protocol::WorktreeHookOp::Cleanup {
-                                                                path,
-                                                                force,
-                                                            },
-                                                        hooks: unapproved,
-                                                    },
-                                                )
-                                            } else if let Err(persist_err) = flight.record_in_flight(
-                                                &state_dir,
-                                                "remove",
-                                                Some(&path),
-                                                now,
-                                            ) {
-                                                (
-                                                    None,
-                                                    Server::Error {
-                                                        id: Some(key),
-                                                        message: format!(
-                                                            "Could not persist write-ahead worktree operation receipt: {persist_err}"
-                                                        ),
-                                                    },
-                                                )
-                                            } else {
-                                                let cleanup_res = if !skip_hooks
-                                                    && let Some(cfg) = &parsed_cfg
-                                                    && !cfg.cleanup_hooks.is_empty()
+                                        )
+                                    } else {
+                                        // Always hash cleanup hooks against the ACTUAL target worktree `path`
+                                        // where they will execute (`cwd = path`), never `project`!
+                                        let wt_cfg_res = if skip_hooks || !path.exists() {
+                                            Ok(None)
+                                        } else {
+                                            crate::repo_config::parse_worktree_config_for_target(
+                                                &project, &path,
+                                            )
+                                        };
+                                        match wt_cfg_res {
+                                            Err(cfg_err) if !skip_hooks => (
+                                                None,
+                                                Server::Error {
+                                                    id: Some(key),
+                                                    message: format!(
+                                                        "Cannot run worktree cleanup hooks because codeox.toml is invalid: {cfg_err}"
+                                                    ),
+                                                },
+                                            ),
+                                            other => {
+                                                let parsed_cfg = other.ok().flatten();
+                                                if let Some(cfg) = &parsed_cfg
+                                                    && !approved_hooks.is_empty()
                                                 {
-                                                    crate::repo_config::run_worktree_hooks(
+                                                    let _ = crate::repo_config::record_inline_worktree_approvals(
                                                         &cfg.cleanup_hooks,
                                                         &cfg.canonical_repo,
-                                                        &path,
-                                                        &config.path,
-                                                        config.codex_home.as_deref(),
-                                                        Some(guard.control()),
-                                                    )
-                                                } else {
-                                                    Ok(())
-                                                };
-                                                match cleanup_res {
-                                                    Err(err) if !force => {
-                                                        let base_msg = format!(
-                                                            "Cleanup hook failed before removing worktree (use force or skip hooks): {err}"
-                                                        );
-                                                        let message = match flight.finish(
+                                                        &state_dir,
+                                                        &approved_hooks,
+                                                        now,
+                                                    );
+                                                }
+                                                let unapproved = match (&parsed_cfg, skip_hooks) {
+                                                    (Some(cfg), false) => {
+                                                        crate::repo_config::unapproved_worktree_prompts(
+                                                            &cfg.cleanup_hooks,
+                                                            &cfg.canonical_repo,
+                                                            &path,
                                                             &state_dir,
-                                                            crate::repo_config::WorktreeOpOutcome::Failed {
-                                                                message: base_msg.clone(),
-                                                            },
-                                                            true,
-                                                            now,
-                                                        ) {
-                                                            Ok(()) => base_msg,
-                                                            Err(pe) => format!(
-                                                                "{base_msg} (could not persist failure receipt: {pe})"
-                                                            ),
-                                                        };
-                                                        (
-                                                            None,
-                                                            Server::Error {
-                                                                id: Some(key),
-                                                                message,
-                                                            },
+                                                            config.codex_home.as_deref(),
+                                                            &approved_hooks,
                                                         )
                                                     }
-                                                    _ => match crate::worktrees::remove(&project, &path, force) {
-                                                        Ok(()) => match flight.finish(
-                                                            &state_dir,
-                                                            crate::repo_config::WorktreeOpOutcome::Removed {
-                                                                path: path.clone(),
-                                                            },
-                                                            true,
-                                                            now,
-                                                        ) {
-                                                            Ok(()) => (
-                                                                Some(path.clone()),
-                                                                Server::WorktreeRemoved { id: key, path },
-                                                            ),
-                                                            Err(pe) => (
-                                                                Some(path.clone()),
-                                                                Server::Error {
-                                                                    id: Some(key),
-                                                                    message: format!(
-                                                                        "Worktree {} removed, but could not persist operation receipt: {pe}",
-                                                                        path.display()
-                                                                    ),
+                                                    _ => Vec::new(),
+                                                };
+                                                if !unapproved.is_empty() {
+                                                    (
+                                                        None,
+                                                        Server::WorktreeHookApprovalRequired {
+                                                            id: key,
+                                                            project,
+                                                            operation:
+                                                                ox_desk_core::host_protocol::WorktreeHookOp::Cleanup {
+                                                                    path,
+                                                                    force,
                                                                 },
+                                                            hooks: unapproved,
+                                                        },
+                                                    )
+                                                } else if let Err(persist_err) =
+                                                    flight.record_in_flight(
+                                                        &state_dir,
+                                                        "remove",
+                                                        Some(&path),
+                                                        now,
+                                                    )
+                                                {
+                                                    (
+                                                        None,
+                                                        Server::Error {
+                                                            id: Some(key),
+                                                            message: format!(
+                                                                "Could not persist write-ahead worktree operation receipt: {persist_err}"
                                                             ),
                                                         },
-                                                        Err(message) => {
+                                                    )
+                                                } else {
+                                                    let cleanup_res = if !skip_hooks
+                                                        && let Some(cfg) = &parsed_cfg
+                                                        && !cfg.cleanup_hooks.is_empty()
+                                                    {
+                                                        crate::repo_config::run_worktree_hooks(
+                                                            &cfg.cleanup_hooks,
+                                                            &cfg.canonical_repo,
+                                                            &path,
+                                                            &config.path,
+                                                            config.codex_home.as_deref(),
+                                                            Some(guard.control()),
+                                                        )
+                                                    } else {
+                                                        Ok(())
+                                                    };
+                                                    match cleanup_res {
+                                                        Err(err) if !force => {
+                                                            let base_msg = format!(
+                                                                "Cleanup hook failed before removing worktree (use force or skip hooks): {err}"
+                                                            );
                                                             let message = match flight.finish(
                                                                 &state_dir,
                                                                 crate::repo_config::WorktreeOpOutcome::Failed {
-                                                                    message: message.clone(),
+                                                                    message: base_msg.clone(),
                                                                 },
                                                                 true,
                                                                 now,
                                                             ) {
-                                                                Ok(()) => message,
+                                                                Ok(()) => base_msg,
                                                                 Err(pe) => format!(
-                                                                    "{message} (could not persist failure receipt: {pe})"
+                                                                    "{base_msg} (could not persist failure receipt: {pe})"
                                                                 ),
                                                             };
                                                             (
@@ -2897,7 +3009,54 @@ impl Engine {
                                                                 },
                                                             )
                                                         }
-                                                    },
+                                                        _ => match crate::worktrees::remove(&project, &path, force) {
+                                                            Ok(()) => match flight.finish(
+                                                                &state_dir,
+                                                                crate::repo_config::WorktreeOpOutcome::Removed {
+                                                                    path: path.clone(),
+                                                                },
+                                                                true,
+                                                                now,
+                                                            ) {
+                                                                Ok(()) => (
+                                                                    Some(path.clone()),
+                                                                    Server::WorktreeRemoved { id: key, path },
+                                                                ),
+                                                                Err(pe) => (
+                                                                    Some(path.clone()),
+                                                                    Server::Error {
+                                                                        id: Some(key),
+                                                                        message: format!(
+                                                                            "Worktree {} removed, but could not persist operation receipt: {pe}",
+                                                                            path.display()
+                                                                        ),
+                                                                    },
+                                                                ),
+                                                            },
+                                                            Err(message) => {
+                                                                let message = match flight.finish(
+                                                                    &state_dir,
+                                                                    crate::repo_config::WorktreeOpOutcome::Failed {
+                                                                        message: message.clone(),
+                                                                    },
+                                                                    true,
+                                                                    now,
+                                                                ) {
+                                                                    Ok(()) => message,
+                                                                    Err(pe) => format!(
+                                                                        "{message} (could not persist failure receipt: {pe})"
+                                                                    ),
+                                                                };
+                                                                (
+                                                                    None,
+                                                                    Server::Error {
+                                                                        id: Some(key),
+                                                                        message,
+                                                                    },
+                                                                )
+                                                            }
+                                                        },
+                                                    }
                                                 }
                                             }
                                         }
@@ -24775,5 +24934,302 @@ for line in sys.stdin:
             }
         }
         assert_eq!(engine.subprocs.active_count(), 0);
+    }
+
+    #[test]
+    fn remove_worktree_and_new_worktree_require_exact_target_script_sha256_approval() {
+        const WAIT: Duration = Duration::from_secs(30);
+        let root = tempfile::tempdir().unwrap();
+        let root_canon = root.path().canonicalize().unwrap();
+        let state_dir = root_canon.join("state");
+        let project = root_canon.join("repo");
+        let desktop_dir = root_canon.join("desktop");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(project.join("scripts")).unwrap();
+
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(dir)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?} failed"
+            );
+        };
+        git(&project, &["init", "-q"]);
+        git(&project, &["config", "user.email", "test@ox.local"]);
+        git(&project, &["config", "user.name", "OX Test"]);
+
+        let hook_log = root_canon.join("hook.log");
+        std::fs::write(
+            project.join("codeox.toml"),
+            "[worktrees]\nsetup = [\"./scripts/setup.sh\"]\ncleanup = [\"./scripts/cleanup.sh\"]\n",
+        )
+        .unwrap();
+        crate::executable::write(
+            &project.join("scripts/setup.sh"),
+            &format!(
+                "#!/bin/sh\nprintf 'setup-v1\\n' >> '{}'\n",
+                hook_log.display()
+            ),
+        );
+        crate::executable::write(
+            &project.join("scripts/cleanup.sh"),
+            &format!(
+                "#!/bin/sh\nprintf 'cleanup-v1\\n' >> '{}'\n",
+                hook_log.display()
+            ),
+        );
+        git(&project, &["add", "."]);
+        git(&project, &["commit", "-q", "-m", "v1"]);
+
+        let v1_cfg = crate::repo_config::parse_worktree_config(&project)
+            .unwrap()
+            .unwrap();
+        let v1_setup_sha = v1_cfg.setup_hooks[0].sha256.clone();
+        let v1_cleanup_sha = v1_cfg.cleanup_hooks[0].sha256.clone();
+        crate::repo_config::approve_declared_repo_digests(
+            &project,
+            &state_dir,
+            &[v1_setup_sha.clone(), v1_cleanup_sha.clone()],
+            1_000,
+        )
+        .unwrap();
+
+        crate::projects::edit(
+            &state_dir,
+            wire::ProjectEdit::Create {
+                name: "Repo".into(),
+                repository: None,
+                folders: vec![project.clone()],
+            },
+        )
+        .unwrap();
+
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+            desktop: desktop_dir,
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(32);
+        let mailbox = tx.clone();
+        let mut engine = Engine::open(config, &state_dir, tx).unwrap();
+        let (peer, frames) = crate::transport::test_peer();
+        engine.clients.insert(
+            1,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: None,
+                prepared: None,
+                subscription: None,
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        let host = std::thread::spawn(move || engine.serve(rx));
+        let ask = |client: Client| {
+            mailbox.send(Message::Request(1, Box::new(client))).unwrap();
+            serde_json::from_slice::<Server>(&frames.recv_timeout(WAIT).expect("reply")).unwrap()
+        };
+        assert!(matches!(
+            ask(Client::Hello {
+                version: wire::VERSION
+            }),
+            Server::Hello { .. }
+        ));
+        mailbox
+            .send(Message::Request(
+                1,
+                Box::new(Client::Capabilities {
+                    capabilities: std::collections::BTreeSet::from([
+                        wire::PROJECT_ACTIONS_CAPABILITY.into(),
+                    ]),
+                }),
+            ))
+            .unwrap();
+
+        // 1. Regression Test 1 (`RemoveWorktree` target-checkout script mutation):
+        //    Create a worktree (runs approved setup-v1), then mutate ONLY `wt_path/scripts/cleanup.sh`
+        //    to v2 while leaving `codeox.toml` completely unchanged (and primary checkout on v1).
+        let wt_path = match ask(Client::NewWorktree {
+            id: "create-wt1".into(),
+            project: project.clone(),
+            name: Some("wt1".into()),
+            approved_hooks: Vec::new(),
+            skip_hooks: false,
+            operation_id: Some("op-wt1-create".into()),
+        }) {
+            Server::Worktree { path, .. } => path,
+            other => panic!("expected Server::Worktree, got {other:?}"),
+        };
+        assert_eq!(std::fs::read_to_string(&hook_log).unwrap(), "setup-v1\n");
+
+        let v2_cleanup_sentinel = root_canon.join("cleanup-v2-executed");
+        crate::executable::write(
+            &wt_path.join("scripts/cleanup.sh"),
+            &format!(
+                "#!/bin/sh\ntouch '{}'\nprintf 'cleanup-v2\\n' >> '{}'\n",
+                v2_cleanup_sentinel.display(),
+                hook_log.display()
+            ),
+        );
+        git(&wt_path, &["add", "scripts/cleanup.sh"]);
+        git(&wt_path, &["commit", "-q", "-m", "untrusted cleanup v2"]);
+
+        let v2_cleanup_sha = match ask(Client::RemoveWorktree {
+            id: "rm-wt1-unapproved".into(),
+            project: project.clone(),
+            path: wt_path.clone(),
+            force: false,
+            approved_hooks: Vec::new(),
+            skip_hooks: false,
+            operation_id: Some("op-wt1-rm".into()),
+        }) {
+            Server::WorktreeHookApprovalRequired { hooks, .. } => {
+                assert_eq!(hooks.len(), 1);
+                assert_eq!(hooks[0].cwd, wt_path);
+                assert_ne!(hooks[0].sha256, v1_cleanup_sha);
+                hooks[0].sha256.clone()
+            }
+            other => {
+                panic!("expected WorktreeHookApprovalRequired for cleanup v2, got {other:?}")
+            }
+        };
+        assert!(
+            !v2_cleanup_sentinel.exists(),
+            "RemoveWorktree MUST NOT execute modified cleanup.sh v2 before v2 is approved!"
+        );
+        assert!(wt_path.is_dir());
+
+        // Passing primary checkout's `v1_cleanup_sha` MUST still refuse to run v2!
+        assert!(matches!(
+            ask(Client::RemoveWorktree {
+                id: "rm-wt1-wrong-sha".into(),
+                project: project.clone(),
+                path: wt_path.clone(),
+                force: false,
+                approved_hooks: vec![v1_cleanup_sha],
+                skip_hooks: false,
+                operation_id: Some("op-wt1-rm".into()),
+            }),
+            Server::WorktreeHookApprovalRequired { .. }
+        ));
+        assert!(!v2_cleanup_sentinel.exists());
+
+        // Approving `v2_cleanup_sha` via `ApproveRepoHook` (or inline) authorizes removing `wt_path`!
+        match ask(Client::ApproveRepoHook {
+            id: "approve-v2-cleanup".into(),
+            project: project.clone(),
+            sha256: vec![v2_cleanup_sha],
+        }) {
+            Server::RepoHooksApproved { approved, .. } => assert_eq!(approved.len(), 1),
+            other => panic!("expected RepoHooksApproved for linked worktree v2, got {other:?}"),
+        }
+        match ask(Client::RemoveWorktree {
+            id: "rm-wt1-approved".into(),
+            project: project.clone(),
+            path: wt_path.clone(),
+            force: false,
+            approved_hooks: Vec::new(),
+            skip_hooks: false,
+            operation_id: Some("op-wt1-rm".into()),
+        }) {
+            Server::WorktreeRemoved { path, .. } => assert_eq!(path, wt_path),
+            other => panic!("expected WorktreeRemoved after v2 approval, got {other:?}"),
+        }
+        assert!(v2_cleanup_sentinel.exists());
+        assert!(!wt_path.exists());
+
+        // 2. Regression Test 2 (`NewWorktree` branch where `scripts/setup.sh` differs from
+        //    primary checkout's approved v1 — BOTH when switched to a v2 branch AND when
+        //    primary checkout's working tree still has uncommitted v1 on disk!):
+        let v2_setup_sentinel = root_canon.join("setup-v2-executed");
+        git(&project, &["checkout", "-q", "-b", "branch-setup-v2"]);
+        crate::executable::write(
+            &project.join("scripts/setup.sh"),
+            &format!(
+                "#!/bin/sh\ntouch '{}'\nprintf 'setup-v2\\n' >> '{}'\n",
+                v2_setup_sentinel.display(),
+                hook_log.display()
+            ),
+        );
+        git(&project, &["add", "scripts/setup.sh"]);
+        git(&project, &["commit", "-q", "-m", "setup v2 on branch"]);
+
+        // (a) Branch has v2 committed: `NewWorktree` MUST require v2's approval and NOT execute v2!
+        let v2_setup_sha = match ask(Client::NewWorktree {
+            id: "create-wt2-branch".into(),
+            project: project.clone(),
+            name: Some("wt2".into()),
+            approved_hooks: Vec::new(),
+            skip_hooks: false,
+            operation_id: Some("op-wt2-create".into()),
+        }) {
+            Server::WorktreeHookApprovalRequired { hooks, .. } => {
+                assert_eq!(hooks.len(), 1);
+                assert_ne!(hooks[0].sha256, v1_setup_sha);
+                hooks[0].sha256.clone()
+            }
+            other => panic!("expected WorktreeHookApprovalRequired for setup v2, got {other:?}"),
+        };
+        assert!(!v2_setup_sentinel.exists());
+        assert!(!project.join(".worktrees/wt2").exists());
+
+        // (b) Even if primary checkout's working tree is overwritten back to approved v1 (dirty)
+        //     while `HEAD` still commits unapproved v2, `NewWorktree` MUST still refuse v2!
+        crate::executable::write(
+            &project.join("scripts/setup.sh"),
+            &format!(
+                "#!/bin/sh\nprintf 'setup-v1\\n' >> '{}'\n",
+                hook_log.display()
+            ),
+        );
+        match ask(Client::NewWorktree {
+            id: "create-wt2-dirty-v1".into(),
+            project: project.clone(),
+            name: Some("wt2".into()),
+            approved_hooks: vec![v1_setup_sha],
+            skip_hooks: false,
+            operation_id: Some("op-wt2-create".into()),
+        }) {
+            Server::WorktreeHookApprovalRequired { hooks, .. } => {
+                assert_eq!(hooks.len(), 1);
+                assert_eq!(hooks[0].sha256, v2_setup_sha);
+            }
+            other => panic!(
+                "expected WorktreeHookApprovalRequired when HEAD has unapproved v2, got {other:?}"
+            ),
+        }
+        assert!(
+            !v2_setup_sentinel.exists(),
+            "NewWorktree MUST NOT execute setup.sh v2 from HEAD without v2's approval!"
+        );
+
+        // Once `v2_setup_sha` is approved, `NewWorktree` creates `wt2` and runs v2!
+        let wt2_path = match ask(Client::NewWorktree {
+            id: "create-wt2-approved".into(),
+            project: project.clone(),
+            name: Some("wt2".into()),
+            approved_hooks: vec![v2_setup_sha],
+            skip_hooks: false,
+            operation_id: Some("op-wt2-create".into()),
+        }) {
+            Server::Worktree { path, .. } => path,
+            other => panic!("expected Worktree after v2 setup approval, got {other:?}"),
+        };
+        assert!(wt2_path.is_dir());
+        assert!(v2_setup_sentinel.exists());
+
+        mailbox.send(Message::Stop).unwrap();
+        host.join().unwrap().unwrap();
     }
 }

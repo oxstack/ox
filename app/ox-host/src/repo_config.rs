@@ -248,30 +248,69 @@ pub(crate) fn record_approvals_with_kinds(
 }
 
 /// Match requested SHA-256 digests against the repository's actual declared hooks/actions
-/// so approvals are always strictly bound to `(canonical_repo, kind, sha256)`.
+/// (across the primary checkout, `HEAD`, and any registered linked worktrees) so approvals
+/// are always strictly bound to `(canonical_repo, kind, sha256)`.
 pub(crate) fn approve_declared_repo_digests(
     checkout: &Path,
     state_dir: &Path,
     requested_digests: &[String],
     now_unix: i64,
 ) -> Result<Vec<String>, String> {
-    let (canonical_repo, _) = resolve_repo_roots(checkout)?;
+    let roots = resolve_repo_roots(checkout)?;
     let mut declared: Vec<(String, String)> = Vec::new();
-    if let Ok(Some(wt)) = parse_worktree_config(checkout) {
-        for h in wt.setup_hooks.iter().chain(wt.cleanup_hooks.iter()) {
-            declared.push((h.kind.to_owned(), h.sha256.clone()));
+    fn push_wt(declared: &mut Vec<(String, String)>, wt: ParsedWorktreeConfig) {
+        for h in wt.setup_hooks.into_iter().chain(wt.cleanup_hooks) {
+            let entry = (h.kind.to_owned(), h.sha256);
+            if !declared.contains(&entry) {
+                declared.push(entry);
+            }
         }
+    }
+    fn push_act(declared: &mut Vec<(String, String)>, act: ParsedActionsConfig) {
+        for a in act.actions {
+            let entry = (format!("action:{}", a.name), a.sha256);
+            if !declared.contains(&entry) {
+                declared.push(entry);
+            }
+        }
+    }
+
+    if let Ok(Some(wt)) = parse_worktree_config(checkout) {
+        push_wt(&mut declared, wt);
+    }
+    if let Ok(Some(wt_head)) = parse_worktree_config_at_head(checkout) {
+        push_wt(&mut declared, wt_head);
     }
     if let Ok(Some(act)) = parse_actions_config(checkout) {
-        for a in &act.actions {
-            declared.push((format!("action:{}", a.name), a.sha256.clone()));
+        push_act(&mut declared, act);
+    }
+
+    let normalized_reqs: Vec<String> = requested_digests
+        .iter()
+        .map(|r| r.trim().to_ascii_lowercase())
+        .filter(|r| !r.is_empty())
+        .collect();
+    let all_found = normalized_reqs
+        .iter()
+        .all(|req| declared.iter().any(|(_, sha)| sha == req));
+    if !all_found && let Ok(worktrees) = ox_worktree::list(&roots.checkout_root) {
+        for wt in worktrees {
+            if wt.path == roots.checkout_root || !wt.path.is_dir() {
+                continue;
+            }
+            if let Ok(Some(wt_cfg)) = parse_worktree_config_for_target(checkout, &wt.path) {
+                push_wt(&mut declared, wt_cfg);
+            }
+            if let Ok(Some(act_cfg)) = parse_actions_config(&wt.path) {
+                push_act(&mut declared, act_cfg);
+            }
         }
     }
+
     let mut matched = Vec::new();
-    for req in requested_digests {
-        let norm = req.trim().to_ascii_lowercase();
+    for norm in &normalized_reqs {
         for (kind, sha) in &declared {
-            if sha == &norm {
+            if sha == norm {
                 matched.push((kind.clone(), sha.clone()));
             }
         }
@@ -282,7 +321,7 @@ pub(crate) fn approve_declared_repo_digests(
                 .into(),
         );
     }
-    record_approvals_with_kinds(state_dir, &canonical_repo, &matched, now_unix)
+    record_approvals_with_kinds(state_dir, &roots.canonical_repo, &matched, now_unix)
         .map_err(|e| e.to_string())
 }
 
@@ -446,6 +485,23 @@ impl WorktreeOpFlightGuard {
             },
             now_unix,
         )
+    }
+
+    /// Clear an `InFlight` receipt ONLY after cleanly rolling back all filesystem/Git
+    /// changes before any hook executed (e.g. post-checkout setup-hook digest mismatch).
+    pub(crate) fn clear_rolled_back_in_flight(mut self, state_dir: &Path) -> io::Result<()> {
+        let mut res = Ok(());
+        if let Some(key) = self.key.take() {
+            res = remove_in_flight_worktree_op_receipt(state_dir, &key.0, &key.1);
+            let mut guard = self
+                .coordinator
+                .in_flight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.remove(&key);
+            self.coordinator.wake.notify_all();
+        }
+        res
     }
 
     pub(crate) fn finish(
@@ -636,6 +692,50 @@ fn persist_worktree_op_receipt(
     ox_desk_core::state_file::write_json(&path, &sidecar)
 }
 
+fn remove_in_flight_worktree_op_receipt(
+    state_dir: &Path,
+    canonical_project: &Path,
+    operation_id: &str,
+) -> io::Result<()> {
+    let path = state_dir.join(WORKTREE_OPS_FILE);
+    if !path.exists() {
+        return Ok(());
+    }
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+
+    let mut sidecar: WorktreeOpsSidecar = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Refusing to overwrite unreadable {}: {e}", path.display()),
+            )
+        })?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let before = sidecar.receipts.len();
+    sidecar.receipts.retain(|raw| {
+        if let Some(existing) = WorktreeOpRecord::from_value(raw)
+            && existing.project == canonical_project
+            && existing.operation_id == operation_id
+            && existing.outcome.is_in_flight()
+        {
+            return false;
+        }
+        true
+    });
+    if sidecar.receipts.len() != before {
+        ox_desk_core::state_file::write_json(&path, &sidecar)?;
+    }
+    Ok(())
+}
+
 /// Merge `other/approved-hooks-v1.json` and `other/worktree-ops-v1.json` into `state/` during dual-engine takeover.
 pub(crate) fn absorb_sidecar(state: &Path, other: &Path) -> io::Result<()> {
     absorb_approved_hooks(state, other)?;
@@ -808,6 +908,7 @@ pub(crate) struct ResolvedHook {
 #[derive(Clone, Debug)]
 pub(crate) struct ParsedWorktreeConfig {
     pub canonical_repo: PathBuf,
+    pub checkout_root: PathBuf,
     pub timeout_seconds: Option<u64>,
     pub setup_hooks: Vec<ResolvedHook>,
     pub cleanup_hooks: Vec<ResolvedHook>,
@@ -816,6 +917,7 @@ pub(crate) struct ParsedWorktreeConfig {
 #[derive(Clone, Debug)]
 pub(crate) struct ParsedActionsConfig {
     pub canonical_repo: PathBuf,
+    pub checkout_root: PathBuf,
     pub canonical_workspace: PathBuf,
     pub actions: Vec<ResolvedAction>,
 }
@@ -829,17 +931,58 @@ pub(crate) struct ParsedRepoConfig {
     pub cleanup_hooks: Vec<ResolvedHook>,
 }
 
-pub(crate) fn resolve_repo_roots(checkout: &Path) -> Result<(PathBuf, PathBuf), String> {
+#[derive(Clone, Debug)]
+pub(crate) struct RepoRoots {
+    /// Shared main repository checkout root across all linked worktrees of a Git repo
+    /// (used for `approved-hooks-v1.json` keys and `OX_REPO_ROOT`).
+    pub canonical_repo: PathBuf,
+    /// Top-level working tree of THIS specific checkout (`ox_worktree::repo_root`),
+    /// never a sibling checkout or primary checkout when inspecting a linked worktree.
+    pub checkout_root: PathBuf,
+    /// Exact canonical directory requested (`checkout`, which may be a subdirectory of `checkout_root`).
+    pub canonical_workspace: PathBuf,
+}
+
+fn main_git_repo_root(checkout_root: &Path) -> Option<PathBuf> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(checkout_root)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = std::str::from_utf8(&out.stdout).ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let common = Path::new(raw);
+    if common.file_name() != Some(OsStr::new(".git")) {
+        return None;
+    }
+    common.parent()?.canonicalize().ok()
+}
+
+pub(crate) fn resolve_repo_roots(checkout: &Path) -> Result<RepoRoots, String> {
     if !checkout.is_absolute() {
         return Err("Project folder must be an absolute path.".into());
     }
     let canonical_workspace = fs::canonicalize(checkout)
         .map_err(|_| format!("{} is not available on this host.", checkout.display()))?;
-    let canonical_repo = ox_worktree::repo_root(&canonical_workspace)
+    let checkout_root = ox_worktree::repo_root(&canonical_workspace)
         .ok()
         .and_then(|r| fs::canonicalize(r).ok())
         .unwrap_or_else(|| canonical_workspace.clone());
-    Ok((canonical_repo, canonical_workspace))
+    let canonical_repo =
+        main_git_repo_root(&checkout_root).unwrap_or_else(|| checkout_root.clone());
+    Ok(RepoRoots {
+        canonical_repo,
+        checkout_root,
+        canonical_workspace,
+    })
 }
 
 fn open_dir_nofollow(
@@ -884,10 +1027,10 @@ fn fd_dev_ino(fd: std::os::fd::RawFd) -> io::Result<(u64, u64)> {
 }
 
 /// Walk `cwd_opt` component-by-component via `openat(O_NOFOLLOW | O_DIRECTORY)` starting
-/// from `canonical_workspace`, rejecting symlinks, `..`, and any path escaping the workspace,
+/// from `canonical_workspace`, rejecting symlinks, `..`, and any path escaping `checkout_root`,
 /// and returning both the resolved directory path and its `(st_dev, st_ino)` identity.
 fn resolve_contained_cwd_nofollow(
-    canonical_repo: &Path,
+    checkout_root: &Path,
     canonical_workspace: &Path,
     cwd_opt: Option<&str>,
 ) -> Result<(PathBuf, (u64, u64)), String> {
@@ -954,7 +1097,7 @@ fn resolve_contained_cwd_nofollow(
         .map_err(|_| format!("Action cwd {raw:?} cannot be resolved inside the workspace."))?;
     if resolved != built
         || (!ox_desk_core::projects::contains(canonical_workspace, &resolved)
-            && !ox_desk_core::projects::contains(canonical_repo, &resolved))
+            && !ox_desk_core::projects::contains(checkout_root, &resolved))
     {
         return Err(format!(
             "Action cwd {raw:?} escapes the repository workspace."
@@ -1014,13 +1157,12 @@ fn parse_command_item(item: &toml_edit::Item, context: &str) -> Result<ProjectCo
     parse_command_value(val, context)
 }
 
-fn parse_hook_list(
+fn parse_hook_list_with(
     item: Option<&toml_edit::Item>,
     kind: &'static str,
     title_prefix: &str,
     timeout_seconds: Option<u64>,
-    canonical_repo: &Path,
-    exec_cwd: &Path,
+    mut digest_fn: impl FnMut(&'static str, &ProjectCommand) -> (String, Option<String>),
 ) -> Result<Vec<ResolvedHook>, String> {
     let Some(item) = item else {
         return Ok(Vec::new());
@@ -1031,8 +1173,7 @@ fn parse_hook_list(
     let mut hooks = Vec::with_capacity(arr.len());
     for (index, elem) in arr.iter().enumerate() {
         let command = parse_command_value(elem, &format!("worktrees.{title_prefix}[{index}]"))?;
-        let (sha256, script_excerpt) =
-            compute_hook_digest(kind, canonical_repo, exec_cwd, &command);
+        let (sha256, script_excerpt) = digest_fn(kind, &command);
         hooks.push(ResolvedHook {
             index,
             kind,
@@ -1046,25 +1187,21 @@ fn parse_hook_list(
     Ok(hooks)
 }
 
-/// Hash both the command definition AND the exact bytes of any workspace script files
-/// referenced by the command, so modifying `./scripts/setup.sh` automatically changes
-/// the SHA-256 and invalidates prior approvals.
-pub(crate) fn compute_hook_digest(
-    kind: &str,
-    canonical_repo: &Path,
+fn parse_hook_list(
+    item: Option<&toml_edit::Item>,
+    kind: &'static str,
+    title_prefix: &str,
+    timeout_seconds: Option<u64>,
+    checkout_root: &Path,
     exec_cwd: &Path,
-    command: &ProjectCommand,
-) -> (String, Option<String>) {
-    let mut hasher = Sha256::new();
-    hasher.update(b"ox-repo-hook-v1\0");
-    hasher.update(kind.as_bytes());
-    hasher.update([0]);
-    if let Ok(rel_cwd) = exec_cwd.strip_prefix(canonical_repo) {
-        hasher.update(rel_cwd.as_os_str().as_encoded_bytes());
-    }
-    hasher.update([0]);
+) -> Result<Vec<ResolvedHook>, String> {
+    parse_hook_list_with(item, kind, title_prefix, timeout_seconds, |k, cmd| {
+        compute_hook_digest(k, checkout_root, exec_cwd, cmd)
+    })
+}
 
-    let tokens: Vec<String> = match command {
+fn encode_command_and_extract_tokens(hasher: &mut Sha256, command: &ProjectCommand) -> Vec<String> {
+    match command {
         ProjectCommand::Single(script) => {
             hasher.update(b"single\0");
             hasher.update(script.as_bytes());
@@ -1081,28 +1218,106 @@ pub(crate) fn compute_hook_digest(
             }
             argv.clone()
         }
-    };
+    }
+}
 
+fn format_script_excerpt(display_rel: &Path, bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let snippet: String = text.chars().take(MAX_SCRIPT_EXCERPT_CHARS).collect();
+    let suffix = if text.chars().count() > MAX_SCRIPT_EXCERPT_CHARS {
+        "\n…"
+    } else {
+        ""
+    };
+    Some(format!(
+        "# {}\n{}{suffix}",
+        display_rel.display(),
+        snippet.trim_end()
+    ))
+}
+
+fn normalize_candidate_token(token: &str) -> Option<&str> {
+    let trimmed = token.trim_matches(['\'', '"', '`', ';', '&', '|', '(', ')']);
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+    Some(
+        trimmed
+            .strip_prefix("$OX_WORKTREE_PATH/")
+            .or_else(|| trimmed.strip_prefix("${OX_WORKTREE_PATH}/"))
+            .unwrap_or(trimmed),
+    )
+}
+
+/// Hash both the command definition AND the exact bytes of any workspace script files
+/// referenced by the command inside the ACTUAL target checkout (`checkout_root` / `exec_cwd`),
+/// never reading scripts from a different checkout or sibling worktree.
+pub(crate) fn compute_hook_digest(
+    kind: &str,
+    checkout_root: &Path,
+    exec_cwd: &Path,
+    command: &ProjectCommand,
+) -> (String, Option<String>) {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ox-repo-hook-v1\0");
+    hasher.update(kind.as_bytes());
+    hasher.update([0]);
+    if let Ok(rel_cwd) = exec_cwd.strip_prefix(checkout_root) {
+        hasher.update(rel_cwd.as_os_str().as_encoded_bytes());
+    }
+    hasher.update([0]);
+
+    let tokens = encode_command_and_extract_tokens(&mut hasher, command);
     let mut seen_files = BTreeSet::new();
+    let mut seen_uncontained = BTreeSet::new();
     let mut first_excerpt: Option<String> = None;
 
     for token in tokens {
-        let trimmed = token.trim_matches(['\'', '"', ';', '&', '|', '(', ')']);
-        if trimmed.is_empty() || trimmed.starts_with('-') {
+        let Some(rel_token) = normalize_candidate_token(&token) else {
             continue;
-        }
-        for base in [exec_cwd, canonical_repo] {
-            let candidate = base.join(trimmed);
+        };
+        for base in [exec_cwd, checkout_root] {
+            let candidate = base.join(rel_token);
             let Ok(canon) = fs::canonicalize(&candidate) else {
+                // Broken symlink inside `base`: fold symlink identity so it never collides with a missing path.
+                if let Ok(link_meta) = fs::symlink_metadata(&candidate)
+                    && seen_uncontained.insert(candidate.clone())
+                {
+                    hasher.update(b"broken_ref\0");
+                    hasher.update(rel_token.as_bytes());
+                    hasher.update([0]);
+                    hasher.update(link_meta.ino().to_le_bytes());
+                    if let Ok(target) = fs::read_link(&candidate) {
+                        hasher.update(target.as_os_str().as_encoded_bytes());
+                    }
+                    hasher.update([0]);
+                }
                 continue;
             };
-            if !ox_desk_core::projects::contains(canonical_repo, &canon) {
-                continue;
-            }
-            if canon
+            let in_checkout = ox_desk_core::projects::contains(checkout_root, &canon);
+            let in_git_dir = canon
                 .components()
-                .any(|c| c.as_os_str() == OsStr::new(".git"))
-            {
+                .any(|c| c.as_os_str() == OsStr::new(".git"));
+            if !in_checkout || in_git_dir {
+                // Symlink inside `checkout_root` escaping outside `checkout_root` (or into `.git`):
+                // fold target metadata into the digest without reading outside file bytes into excerpts.
+                if !Path::new(rel_token).is_absolute()
+                    && fs::symlink_metadata(&candidate).is_ok()
+                    && seen_uncontained.insert(candidate.clone())
+                {
+                    hasher.update(b"uncontained_ref\0");
+                    hasher.update(rel_token.as_bytes());
+                    hasher.update([0]);
+                    hasher.update(canon.as_os_str().as_encoded_bytes());
+                    hasher.update([0]);
+                    if let Ok(meta) = fs::metadata(&canon) {
+                        hasher.update(meta.dev().to_le_bytes());
+                        hasher.update(meta.ino().to_le_bytes());
+                        hasher.update(meta.len().to_le_bytes());
+                        hasher.update(meta.mtime().to_le_bytes());
+                        hasher.update(meta.mtime_nsec().to_le_bytes());
+                    }
+                }
                 continue;
             }
             let Ok(meta) = fs::metadata(&canon) else {
@@ -1111,11 +1326,8 @@ pub(crate) fn compute_hook_digest(
             if !meta.is_file() || !seen_files.insert(canon.clone()) {
                 continue;
             }
-            let rel = canon
-                .strip_prefix(canonical_repo)
-                .unwrap_or(&canon)
-                .as_os_str()
-                .as_encoded_bytes();
+            let rel_path = canon.strip_prefix(checkout_root).unwrap_or(&canon);
+            let rel = rel_path.as_os_str().as_encoded_bytes();
             hasher.update(b"file\0");
             hasher.update((rel.len() as u64).to_le_bytes());
             hasher.update(rel);
@@ -1125,27 +1337,224 @@ pub(crate) fn compute_hook_digest(
             {
                 hasher.update((bytes.len() as u64).to_le_bytes());
                 hasher.update(&bytes);
-                if first_excerpt.is_none()
-                    && let Ok(text) = std::str::from_utf8(&bytes)
-                {
-                    let display_rel = canon
-                        .strip_prefix(canonical_repo)
-                        .unwrap_or(&canon)
-                        .display();
-                    let snippet: String = text.chars().take(MAX_SCRIPT_EXCERPT_CHARS).collect();
-                    let suffix = if text.chars().count() > MAX_SCRIPT_EXCERPT_CHARS {
-                        "\n…"
-                    } else {
-                        ""
-                    };
-                    first_excerpt =
-                        Some(format!("# {display_rel}\n{}{suffix}", snippet.trim_end()));
+                if first_excerpt.is_none() {
+                    first_excerpt = format_script_excerpt(rel_path, &bytes);
                 }
             } else {
                 // Unreadable or huge binary: bind digest to exact byte length so mutations still invalidate.
                 hasher.update(b"oversize\0");
                 hasher.update(meta.len().to_le_bytes());
             }
+        }
+    }
+
+    (hex::encode(hasher.finalize()), first_excerpt)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum NormalizedRelPath {
+    Contained(PathBuf),
+    Escaped,
+}
+
+fn normalize_lexical_rel_path(raw: &Path) -> NormalizedRelPath {
+    if raw.is_absolute() {
+        return NormalizedRelPath::Escaped;
+    }
+    let mut out = PathBuf::new();
+    for comp in raw.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                if part == OsStr::new(".git") {
+                    return NormalizedRelPath::Escaped;
+                }
+                out.push(part);
+            }
+            Component::ParentDir => {
+                if !out.pop() {
+                    return NormalizedRelPath::Escaped;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return NormalizedRelPath::Escaped,
+        }
+    }
+    if out.as_os_str().is_empty() {
+        NormalizedRelPath::Escaped
+    } else {
+        NormalizedRelPath::Contained(out)
+    }
+}
+
+fn git_head_tree_entry(checkout_root: &Path, rel_path: &Path) -> Option<(String, String)> {
+    let rel_str = rel_path.to_str()?;
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(checkout_root)
+        .args(["ls-tree", "-z", "HEAD", "--", rel_str])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return None;
+    }
+    for rec in out.stdout.split(|&b| b == 0) {
+        if rec.is_empty() {
+            continue;
+        }
+        let text = std::str::from_utf8(rec).ok()?;
+        let (meta_part, path_part) = text.split_once('\t')?;
+        if path_part == rel_str {
+            let mut parts = meta_part.split_whitespace();
+            let mode = parts.next()?.to_owned();
+            let kind = parts.next()?;
+            let oid = parts.next()?.to_owned();
+            if kind == "blob" {
+                return Some((mode, oid));
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn git_blob_size_and_bytes(checkout_root: &Path, oid: &str) -> Option<(u64, Option<Vec<u8>>)> {
+    let size_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(checkout_root)
+        .args(["cat-file", "-s", oid])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !size_out.status.success() {
+        return None;
+    }
+    let size = std::str::from_utf8(&size_out.stdout)
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    if size > MAX_HASHED_SCRIPT_BYTES {
+        return Some((size, None));
+    }
+    let blob_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(checkout_root)
+        .args(["cat-file", "blob", oid])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !blob_out.status.success() {
+        return None;
+    }
+    Some((size, Some(blob_out.stdout)))
+}
+
+/// Compute a worktree hook's SHA-256 digest against the committed `HEAD` tree that
+/// `git worktree add` will check out, producing the exact same digest as `compute_hook_digest`
+/// on the resulting worktree checkout while preventing dirty working-tree edits in `project`
+/// from masking unapproved committed scripts in `HEAD`.
+fn compute_hook_digest_at_git_head(
+    kind: &str,
+    checkout_root: &Path,
+    command: &ProjectCommand,
+) -> (String, Option<String>) {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ox-repo-hook-v1\0");
+    hasher.update(kind.as_bytes());
+    hasher.update([0]);
+    // Worktree hooks execute at the root of the newly checked-out worktree (`rel_cwd == ""`).
+    hasher.update([0]);
+
+    let tokens = encode_command_and_extract_tokens(&mut hasher, command);
+    let mut seen_files = BTreeSet::new();
+    let mut seen_uncontained = BTreeSet::new();
+    let mut first_excerpt: Option<String> = None;
+
+    for token in tokens {
+        let Some(rel_token) = normalize_candidate_token(&token) else {
+            continue;
+        };
+        let NormalizedRelPath::Contained(mut cur_rel) =
+            normalize_lexical_rel_path(Path::new(rel_token))
+        else {
+            continue;
+        };
+        // Follow in-tree Git symlinks (`mode == 120000`) up to 8 hops; poison digest on escape.
+        let mut resolved: Option<(PathBuf, String)> = None;
+        for _ in 0..8 {
+            let Some((mode, oid)) = git_head_tree_entry(checkout_root, &cur_rel) else {
+                break;
+            };
+            if mode == "120000" {
+                let Some((_, Some(target_bytes))) = git_blob_size_and_bytes(checkout_root, &oid)
+                else {
+                    break;
+                };
+                let Ok(target_str) = std::str::from_utf8(&target_bytes) else {
+                    if seen_uncontained.insert(rel_token.to_owned()) {
+                        hasher.update(b"head_symlink_nonutf8\0");
+                        hasher.update(rel_token.as_bytes());
+                        hasher.update([0]);
+                        hasher.update(&target_bytes);
+                        hasher.update([0]);
+                    }
+                    break;
+                };
+                let joined = match cur_rel.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p.join(target_str),
+                    _ => PathBuf::from(target_str),
+                };
+                match normalize_lexical_rel_path(&joined) {
+                    NormalizedRelPath::Contained(next_rel) => {
+                        cur_rel = next_rel;
+                        continue;
+                    }
+                    NormalizedRelPath::Escaped => {
+                        if seen_uncontained.insert(rel_token.to_owned()) {
+                            hasher.update(b"uncontained_head_ref\0");
+                            hasher.update(rel_token.as_bytes());
+                            hasher.update([0]);
+                            hasher.update(target_str.as_bytes());
+                            hasher.update([0]);
+                        }
+                        break;
+                    }
+                }
+            } else if mode == "100644" || mode == "100755" {
+                resolved = Some((cur_rel.clone(), oid));
+                break;
+            } else {
+                break;
+            }
+        }
+
+        let Some((rel_path, oid)) = resolved else {
+            continue;
+        };
+        if !seen_files.insert(rel_path.clone()) {
+            continue;
+        }
+        let Some((size, maybe_bytes)) = git_blob_size_and_bytes(checkout_root, &oid) else {
+            continue;
+        };
+        let rel = rel_path.as_os_str().as_encoded_bytes();
+        hasher.update(b"file\0");
+        hasher.update((rel.len() as u64).to_le_bytes());
+        hasher.update(rel);
+        hasher.update([0]);
+        if let Some(bytes) = maybe_bytes {
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(&bytes);
+            if first_excerpt.is_none() {
+                first_excerpt = format_script_excerpt(&rel_path, &bytes);
+            }
+        } else {
+            hasher.update(b"oversize\0");
+            hasher.update(size.to_le_bytes());
         }
     }
 
@@ -1163,7 +1572,7 @@ fn extract_shell_candidate_paths(script: &str) -> Vec<String> {
 
 fn parse_actions_from_doc(
     doc: &toml_edit::Document<String>,
-    canonical_repo: &Path,
+    checkout_root: &Path,
     canonical_workspace: &Path,
 ) -> Result<Vec<ResolvedAction>, String> {
     let mut actions = Vec::new();
@@ -1215,11 +1624,8 @@ fn parse_actions_from_doc(
             }
             None => None,
         };
-        let (exec_cwd, expected_dir_id) = resolve_contained_cwd_nofollow(
-            canonical_repo,
-            canonical_workspace,
-            cwd_rel.as_deref(),
-        )?;
+        let (exec_cwd, expected_dir_id) =
+            resolve_contained_cwd_nofollow(checkout_root, canonical_workspace, cwd_rel.as_deref())?;
         let host = match tbl.get("host") {
             Some(v) => {
                 let s = v
@@ -1248,7 +1654,7 @@ fn parse_actions_from_doc(
         let timeout_seconds = parse_optional_timeout(tbl, &format!("actions.{name}"))?;
         let kind = format!("action:{trimmed_name}");
         let (sha256, script_excerpt) =
-            compute_hook_digest(&kind, canonical_repo, &exec_cwd, &command);
+            compute_hook_digest(&kind, checkout_root, &exec_cwd, &command);
         actions.push(ResolvedAction {
             name: trimmed_name.to_owned(),
             label,
@@ -1270,7 +1676,7 @@ type ParsedWorktreeHooks = (Option<u64>, Vec<ResolvedHook>, Vec<ResolvedHook>);
 
 fn parse_worktrees_from_doc(
     doc: &toml_edit::Document<String>,
-    canonical_repo: &Path,
+    checkout_root: &Path,
 ) -> Result<ParsedWorktreeHooks, String> {
     let Some(wt_item) = doc.get("worktrees") else {
         return Ok((None, Vec::new(), Vec::new()));
@@ -1284,35 +1690,189 @@ fn parse_worktrees_from_doc(
         "worktree_setup",
         "setup",
         timeout_seconds,
-        canonical_repo,
-        canonical_repo,
+        checkout_root,
+        checkout_root,
     )?;
     let cleanup = parse_hook_list(
         tbl.get("cleanup"),
         "worktree_cleanup",
         "cleanup",
         timeout_seconds,
-        canonical_repo,
-        canonical_repo,
+        checkout_root,
+        checkout_root,
     )?;
     Ok((timeout_seconds, setup, cleanup))
 }
 
-/// Parse `[worktrees]` from `checkout`'s nearest repository `codeox.toml`.
-/// Returns `Ok(None)` when no `codeox.toml` exists (`NotFound`), `Err(...)` on
-/// TOML syntax or `[worktrees]` validation errors (without letting a malformed
-/// `[actions]` entry disable `[worktrees]` hooks!).
+fn parse_worktrees_from_doc_at_git_head(
+    doc: &toml_edit::Document<String>,
+    checkout_root: &Path,
+) -> Result<ParsedWorktreeHooks, String> {
+    let Some(wt_item) = doc.get("worktrees") else {
+        return Ok((None, Vec::new(), Vec::new()));
+    };
+    let tbl = wt_item
+        .as_table_like()
+        .ok_or("[worktrees] in codeox.toml must be a table.")?;
+    let timeout_seconds = parse_optional_timeout(tbl, "worktrees")?;
+    let setup = parse_hook_list_with(
+        tbl.get("setup"),
+        "worktree_setup",
+        "setup",
+        timeout_seconds,
+        |k, cmd| compute_hook_digest_at_git_head(k, checkout_root, cmd),
+    )?;
+    let cleanup = parse_hook_list_with(
+        tbl.get("cleanup"),
+        "worktree_cleanup",
+        "cleanup",
+        timeout_seconds,
+        |k, cmd| compute_hook_digest_at_git_head(k, checkout_root, cmd),
+    )?;
+    Ok((timeout_seconds, setup, cleanup))
+}
+
+fn verify_real_dir_canonical(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err(format!("{} must be an absolute path.", path.display()));
+    }
+    let fd = open_dir_nofollow(None, path.as_os_str()).map_err(|e| {
+        format!(
+            "Worktree directory {} cannot be opened safely without symlinks: {e}",
+            path.display()
+        )
+    })?;
+    let dir_id = fd_dev_ino(fd.as_raw_fd())
+        .map_err(|e| format!("Worktree directory {} is invalid: {e}", path.display()))?;
+    let link_meta = fs::symlink_metadata(path).map_err(|e| {
+        format!(
+            "Worktree directory {} could not be verified: {e}",
+            path.display()
+        )
+    })?;
+    if !link_meta.file_type().is_dir() || (link_meta.dev(), link_meta.ino()) != dir_id {
+        return Err(format!(
+            "Worktree directory {} changed or points through a symlink.",
+            path.display()
+        ));
+    }
+    fs::canonicalize(path).map_err(|e| {
+        format!(
+            "Worktree directory {} cannot be canonicalized: {e}",
+            path.display()
+        )
+    })
+}
+
+/// Parse `[worktrees]` from `checkout`'s nearest repository `codeox.toml`, hashing all
+/// referenced scripts strictly inside `checkout`'s own working-tree root (`checkout_root`).
 pub(crate) fn parse_worktree_config(
     checkout: &Path,
 ) -> Result<Option<ParsedWorktreeConfig>, String> {
-    let (canonical_repo, canonical_workspace) = resolve_repo_roots(checkout)?;
-    let Some(doc) = crate::worker_placement::document(&canonical_workspace)? else {
+    let roots = resolve_repo_roots(checkout)?;
+    let Some(doc) = crate::worker_placement::document(&roots.canonical_workspace)? else {
         return Ok(None);
     };
     let (timeout_seconds, setup_hooks, cleanup_hooks) =
-        parse_worktrees_from_doc(&doc, &canonical_repo)?;
+        parse_worktrees_from_doc(&doc, &roots.checkout_root)?;
     Ok(Some(ParsedWorktreeConfig {
-        canonical_repo,
+        canonical_repo: roots.canonical_repo,
+        checkout_root: roots.checkout_root,
+        timeout_seconds,
+        setup_hooks,
+        cleanup_hooks,
+    }))
+}
+
+/// Parse `[worktrees]` for an actual target worktree directory `target_worktree` where
+/// hooks will execute (`cwd = target_worktree`), reading `target_worktree/codeox.toml`
+/// when present (falling back to `project`'s `codeox.toml` only when `target_worktree`
+/// has no `codeox.toml`) and ALWAYS resolving & hashing referenced relative scripts
+/// strictly against `target_worktree` — never `project`!
+pub(crate) fn parse_worktree_config_for_target(
+    project: &Path,
+    target_worktree: &Path,
+) -> Result<Option<ParsedWorktreeConfig>, String> {
+    let project_roots = resolve_repo_roots(project)?;
+    let canon_target = verify_real_dir_canonical(target_worktree)?;
+    let doc = match crate::worker_placement::document(&canon_target)? {
+        Some(doc) => doc,
+        None => match crate::worker_placement::document(&project_roots.canonical_workspace)? {
+            Some(fallback) => fallback,
+            None => return Ok(None),
+        },
+    };
+    let (timeout_seconds, setup_hooks, cleanup_hooks) =
+        parse_worktrees_from_doc(&doc, &canon_target)?;
+    Ok(Some(ParsedWorktreeConfig {
+        canonical_repo: project_roots.canonical_repo,
+        checkout_root: canon_target,
+        timeout_seconds,
+        setup_hooks,
+        cleanup_hooks,
+    }))
+}
+
+/// Parse `[worktrees]` against `project`'s committed `HEAD` tree (what `git worktree add`
+/// will actually check out into a new worktree) before creating the worktree on disk.
+/// Falls back to `project`'s working-tree `codeox.toml` when `HEAD` has no `codeox.toml`
+/// (or no commits yet), while always validating working-tree `codeox.toml` syntax too.
+pub(crate) fn parse_worktree_config_at_head(
+    project: &Path,
+) -> Result<Option<ParsedWorktreeConfig>, String> {
+    let roots = resolve_repo_roots(project)?;
+    let wt_doc = crate::worker_placement::document(&roots.canonical_workspace)?;
+    let has_head = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&roots.checkout_root)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !has_head {
+        let Some(doc) = wt_doc else {
+            return Ok(None);
+        };
+        let (timeout_seconds, setup_hooks, cleanup_hooks) =
+            parse_worktrees_from_doc(&doc, &roots.checkout_root)?;
+        return Ok(Some(ParsedWorktreeConfig {
+            canonical_repo: roots.canonical_repo,
+            checkout_root: roots.checkout_root,
+            timeout_seconds,
+            setup_hooks,
+            cleanup_hooks,
+        }));
+    }
+
+    let head_doc = if let Some((mode, oid)) =
+        git_head_tree_entry(&roots.checkout_root, Path::new("codeox.toml"))
+        && (mode == "100644" || mode == "100755")
+    {
+        let (_, maybe_bytes) = git_blob_size_and_bytes(&roots.checkout_root, &oid)
+            .ok_or("Cannot read codeox.toml from HEAD.")?;
+        let bytes = maybe_bytes.ok_or("codeox.toml in HEAD is too large.")?;
+        let text =
+            String::from_utf8(bytes).map_err(|_| "codeox.toml in HEAD must be valid UTF-8.")?;
+        Some(toml_edit::Document::parse(text).map_err(|_| {
+            format!(
+                "Invalid TOML in {}/codeox.toml (HEAD).",
+                roots.checkout_root.display()
+            )
+        })?)
+    } else {
+        None
+    };
+
+    let Some(doc) = head_doc.or(wt_doc) else {
+        return Ok(None);
+    };
+    let (timeout_seconds, setup_hooks, cleanup_hooks) =
+        parse_worktrees_from_doc_at_git_head(&doc, &roots.checkout_root)?;
+    Ok(Some(ParsedWorktreeConfig {
+        canonical_repo: roots.canonical_repo,
+        checkout_root: roots.checkout_root,
         timeout_seconds,
         setup_hooks,
         cleanup_hooks,
@@ -1323,14 +1883,15 @@ pub(crate) fn parse_worktree_config(
 /// Returns `Ok(None)` when no `codeox.toml` exists (`NotFound`), `Err(...)` on
 /// TOML syntax or `[actions]` validation errors.
 pub(crate) fn parse_actions_config(checkout: &Path) -> Result<Option<ParsedActionsConfig>, String> {
-    let (canonical_repo, canonical_workspace) = resolve_repo_roots(checkout)?;
-    let Some(doc) = crate::worker_placement::document(&canonical_workspace)? else {
+    let roots = resolve_repo_roots(checkout)?;
+    let Some(doc) = crate::worker_placement::document(&roots.canonical_workspace)? else {
         return Ok(None);
     };
-    let actions = parse_actions_from_doc(&doc, &canonical_repo, &canonical_workspace)?;
+    let actions = parse_actions_from_doc(&doc, &roots.checkout_root, &roots.canonical_workspace)?;
     Ok(Some(ParsedActionsConfig {
-        canonical_repo,
-        canonical_workspace,
+        canonical_repo: roots.canonical_repo,
+        checkout_root: roots.checkout_root,
+        canonical_workspace: roots.canonical_workspace,
         actions,
     }))
 }
@@ -1338,8 +1899,8 @@ pub(crate) fn parse_actions_config(checkout: &Path) -> Result<Option<ParsedActio
 /// Parse both `[actions.<name>]` and `[worktrees]` from `checkout`'s nearest repository `codeox.toml`.
 #[cfg(test)]
 pub(crate) fn parse_repo_config(checkout: &Path) -> Result<ParsedRepoConfig, String> {
-    let (canonical_repo, canonical_workspace) = resolve_repo_roots(checkout)?;
-    let Some(doc) = crate::worker_placement::document(&canonical_workspace)? else {
+    let roots = resolve_repo_roots(checkout)?;
+    let Some(doc) = crate::worker_placement::document(&roots.canonical_workspace)? else {
         return Ok(ParsedRepoConfig {
             actions: Vec::new(),
             worktree_timeout_seconds: None,
@@ -1347,9 +1908,9 @@ pub(crate) fn parse_repo_config(checkout: &Path) -> Result<ParsedRepoConfig, Str
             cleanup_hooks: Vec::new(),
         });
     };
-    let actions = parse_actions_from_doc(&doc, &canonical_repo, &canonical_workspace)?;
+    let actions = parse_actions_from_doc(&doc, &roots.checkout_root, &roots.canonical_workspace)?;
     let (worktree_timeout_seconds, setup_hooks, cleanup_hooks) =
-        parse_worktrees_from_doc(&doc, &canonical_repo)?;
+        parse_worktrees_from_doc(&doc, &roots.checkout_root)?;
     Ok(ParsedRepoConfig {
         actions,
         worktree_timeout_seconds,
@@ -1365,9 +1926,10 @@ pub(crate) fn project_views(
     state_dir: &Path,
     codex_home: Option<&Path>,
 ) -> (Vec<RepoActionView>, Option<WorktreeHooksView>) {
-    let Ok((canonical_repo, _)) = resolve_repo_roots(first_folder) else {
+    let Ok(roots) = resolve_repo_roots(first_folder) else {
         return (Vec::new(), None);
     };
+    let canonical_repo = roots.canonical_repo;
     let trusted_all = trust_repo_worktree_hooks(codex_home);
     let approved_records = load_approved_records(state_dir, &canonical_repo);
 
@@ -1509,34 +2071,31 @@ pub(crate) fn run_worktree_hooks(
     if hooks.is_empty() {
         return Ok(());
     }
-    let exec_dir = if worktree_path.is_dir() {
-        let fd = open_dir_nofollow(None, worktree_path.as_os_str()).map_err(|e| {
-            format!(
-                "Worktree directory {} cannot be opened safely without symlinks: {e}",
-                worktree_path.display()
-            )
-        })?;
-        let _ = fd_dev_ino(fd.as_raw_fd()).map_err(|e| {
-            format!(
-                "Worktree directory {} is invalid: {e}",
-                worktree_path.display()
-            )
-        })?;
-        worktree_path
-    } else {
-        canonical_repo
-    };
+    let exec_dir = verify_real_dir_canonical(worktree_path)?;
     let envs = [
         ("PATH", path_var),
-        ("OX_WORKTREE_PATH", worktree_path.as_os_str()),
+        ("OX_WORKTREE_PATH", exec_dir.as_os_str()),
         ("OX_REPO_ROOT", canonical_repo.as_os_str()),
     ];
     for hook in hooks {
+        // Re-verify the hook's SHA-256 against the exact target execution directory right
+        // before spawning so a hook hashed against another checkout or mutated mid-flight
+        // can NEVER execute unapproved code.
+        let (actual_sha, _) = compute_hook_digest(hook.kind, &exec_dir, &exec_dir, &hook.command);
+        if actual_sha != hook.sha256 {
+            return Err(format!(
+                "{} changed before execution in {} (expected SHA-256 {}, found {}). Re-run to review and approve the updated script.",
+                hook.label,
+                exec_dir.display(),
+                hook.sha256,
+                actual_sha
+            ));
+        }
         let timeout = resolve_hook_timeout(hook.timeout_seconds, codex_home);
-        let spec = to_subproc_command(&hook.command, path_var, exec_dir)?;
+        let spec = to_subproc_command(&hook.command, path_var, &exec_dir)?;
         let out = subproc::run_optional_timeout(
             spec,
-            exec_dir,
+            &exec_dir,
             &envs,
             timeout,
             HOOK_STREAM_CAP,
@@ -1549,6 +2108,47 @@ pub(crate) fn run_worktree_hooks(
                 .unwrap_or_else(|| format!("exited with {:?}", out.exit_code));
             return Err(format!("{} failed: {detail}", hook.label));
         }
+    }
+    Ok(())
+}
+
+/// Verify `path` is a registered linked (non-main) Git worktree of `project`'s repository
+/// before reading `codeox.toml` or prompting/executing cleanup hooks in `path`.
+pub(crate) fn validate_removable_worktree_target(
+    project: &Path,
+    path: &Path,
+) -> Result<(), String> {
+    let repo = ox_worktree::repo_root(project)?;
+    let worktrees = ox_worktree::list(&repo)?;
+    let Some(wt) = worktrees.iter().find(|w| w.path == path) else {
+        return Err(format!(
+            "{} is not a worktree of this repository.",
+            path.display()
+        ));
+    };
+    if wt.main {
+        return Err("The repository's own checkout cannot be removed.".into());
+    }
+    Ok(())
+}
+
+/// Cleanly roll back a newly created worktree and its `ox/<slug>` branch when post-checkout
+/// on-disk setup-hook verification detects an unapproved or invalid hook before execution.
+pub(crate) fn rollback_created_worktree(
+    project: &Path,
+    path: &Path,
+    branch: &str,
+) -> Result<(), String> {
+    crate::worktrees::remove(project, path, true)?;
+    if branch.starts_with(ox_worktree::BRANCH_PREFIX) {
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(project)
+            .args(["branch", "-D", branch])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
     Ok(())
 }
@@ -1621,9 +2221,12 @@ pub(crate) fn execute_project_action(
         )
     })?;
     if let Some(co) = checkout_override {
-        let (project_repo, project_ws) = resolve_repo_roots(project)?;
-        if parsed.canonical_repo != project_repo
-            && !ox_desk_core::projects::contains(&project_ws, &parsed.canonical_workspace)
+        let project_roots = resolve_repo_roots(project)?;
+        if parsed.canonical_repo != project_roots.canonical_repo
+            && !ox_desk_core::projects::contains(
+                &project_roots.canonical_workspace,
+                &parsed.canonical_workspace,
+            )
         {
             return Err(format!(
                 "Checkout {} does not belong to project {}.",
@@ -1690,20 +2293,33 @@ pub(crate) fn execute_project_action(
         ));
     }
 
-    // Re-verify `exec_cwd` via `openat(O_NOFOLLOW | O_DIRECTORY)` right before spawning to prevent TOCTOU symlink swaps.
+    // Re-verify `exec_cwd` via `openat(O_NOFOLLOW | O_DIRECTORY)` AND re-hash referenced
+    // scripts inside `parsed.checkout_root` right before spawning to prevent TOCTOU swaps.
     let (reverified_cwd, reverified_id) = resolve_contained_cwd_nofollow(
-        &parsed.canonical_repo,
+        &parsed.checkout_root,
         &parsed.canonical_workspace,
         action.cwd_rel.as_deref(),
     )?;
     if reverified_cwd != action.exec_cwd || reverified_id != action.expected_dir_id {
         return Err("Action working directory changed or was replaced by a symlink.".into());
     }
+    let (reverified_sha, _) = compute_hook_digest(
+        &action_kind,
+        &parsed.checkout_root,
+        &reverified_cwd,
+        &action.command,
+    );
+    if reverified_sha != action.sha256 {
+        return Err(
+            "Action command or referenced script changed before execution; re-run to approve its updated SHA-256 digest."
+                .into(),
+        );
+    }
 
     let timeout = resolve_hook_timeout(action.timeout_seconds, codex_home);
     let envs = [
         ("PATH", path_var),
-        ("OX_WORKTREE_PATH", parsed.canonical_workspace.as_os_str()),
+        ("OX_WORKTREE_PATH", parsed.checkout_root.as_os_str()),
         ("OX_REPO_ROOT", parsed.canonical_repo.as_os_str()),
     ];
     let spec = to_subproc_command(&action.command, path_var, &action.exec_cwd)?;
@@ -2039,5 +2655,183 @@ setup = ["./scripts/setup.sh"]
             WorktreeOpTicket::Replay(got) => assert_eq!(got, expected),
             WorktreeOpTicket::Execute(_) => panic!("second acquire must replay durable receipt"),
         }
+    }
+
+    #[test]
+    fn target_worktree_and_head_hook_hashing_never_trust_another_checkouts_scripts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        let state = root.join("state");
+        let codex = root.join("codex");
+        fs::create_dir_all(repo.join("scripts")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&codex).unwrap();
+
+        let git = |dir: &Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "test@ox.local"]);
+        git(&repo, &["config", "user.name", "OX Test"]);
+
+        fs::write(
+            repo.join("codeox.toml"),
+            r#"
+[actions.check]
+command = "./scripts/action.sh"
+
+[worktrees]
+setup = ["./scripts/setup.sh"]
+cleanup = ["./scripts/cleanup.sh"]
+"#,
+        )
+        .unwrap();
+        crate::executable::write(&repo.join("scripts/setup.sh"), "#!/bin/sh\necho setup-v1\n");
+        crate::executable::write(
+            &repo.join("scripts/cleanup.sh"),
+            "#!/bin/sh\necho cleanup-v1\n",
+        );
+        crate::executable::write(
+            &repo.join("scripts/action.sh"),
+            "#!/bin/sh\necho action-v1\n",
+        );
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "v1"]);
+
+        let primary_wt = parse_worktree_config(&repo).unwrap().unwrap();
+        let head_wt = parse_worktree_config_at_head(&repo).unwrap().unwrap();
+        assert_eq!(
+            primary_wt.setup_hooks[0].sha256,
+            head_wt.setup_hooks[0].sha256
+        );
+        assert_eq!(
+            primary_wt.cleanup_hooks[0].sha256,
+            head_wt.cleanup_hooks[0].sha256
+        );
+        let primary_act = parse_actions_config(&repo).unwrap().unwrap();
+        let v1_setup = primary_wt.setup_hooks[0].sha256.clone();
+        let v1_cleanup = primary_wt.cleanup_hooks[0].sha256.clone();
+        let v1_action = primary_act.actions[0].sha256.clone();
+
+        approve_declared_repo_digests(
+            &repo,
+            &state,
+            &[v1_setup.clone(), v1_cleanup.clone(), v1_action],
+            100,
+        )
+        .unwrap();
+
+        // Create a linked worktree and modify `scripts/cleanup.sh` & `scripts/action.sh` to v2
+        // while leaving `codeox.toml` completely unchanged!
+        let created = ox_worktree::create(&repo, Some("untrusted")).unwrap();
+        let wt_path = created.path;
+        let sentinel = root.join("unapproved-v2-ran");
+        crate::executable::write(
+            &wt_path.join("scripts/cleanup.sh"),
+            &format!("#!/bin/sh\ntouch '{}'\n", sentinel.display()),
+        );
+        crate::executable::write(
+            &wt_path.join("scripts/action.sh"),
+            &format!("#!/bin/sh\ntouch '{}'\n", sentinel.display()),
+        );
+
+        let target_wt = parse_worktree_config_for_target(&repo, &wt_path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(target_wt.canonical_repo, repo);
+        assert_eq!(target_wt.checkout_root, wt_path);
+        // Unchanged setup.sh in `wt_path` matches approved v1; modified cleanup.sh produces v2!
+        assert_eq!(target_wt.setup_hooks[0].sha256, v1_setup);
+        assert_ne!(target_wt.cleanup_hooks[0].sha256, v1_cleanup);
+        let prompts = unapproved_worktree_prompts(
+            &target_wt.cleanup_hooks,
+            &target_wt.canonical_repo,
+            &wt_path,
+            &state,
+            Some(&codex),
+            &[],
+        );
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].cwd, wt_path);
+        assert_eq!(prompts[0].sha256, target_wt.cleanup_hooks[0].sha256);
+
+        // Even if a caller passed `primary_wt.cleanup_hooks` (v1) to `run_worktree_hooks(..., &wt_path)`,
+        // `run_worktree_hooks` re-hashes against `wt_path` right before execution and refuses!
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        let refused = run_worktree_hooks(
+            &primary_wt.cleanup_hooks,
+            &repo,
+            &wt_path,
+            &path_var,
+            Some(&codex),
+            None,
+        )
+        .unwrap_err();
+        assert!(refused.contains("changed before execution"), "{refused}");
+        assert!(!sentinel.exists());
+
+        // `execute_project_action` with `checkout_override = Some(&wt_path)` hashes `wt_path`'s v2 script!
+        let host_id = HostIdentity {
+            id: "h1",
+            name: "local",
+            labels: &[],
+        };
+        let act_out = execute_project_action(
+            &repo,
+            Some(&wt_path),
+            "check",
+            false,
+            None,
+            &state,
+            Some(&codex),
+            &path_var,
+            &host_id,
+            200,
+            None,
+        )
+        .unwrap();
+        match act_out {
+            ProjectActionOutcome::ApprovalRequired { prompt } => {
+                assert_eq!(prompt.cwd, wt_path);
+                assert_eq!(prompt.repo, repo);
+            }
+            other => panic!("expected ApprovalRequired for v2 action in worktree, got {other:?}"),
+        }
+        assert!(!sentinel.exists());
+
+        // Commit v2 `scripts/setup.sh` to `HEAD` in `repo`, then overwrite `repo/scripts/setup.sh`
+        // uncommitted in the working tree back to v1: `parse_worktree_config_at_head` MUST report v2!
+        crate::executable::write(
+            &repo.join("scripts/setup.sh"),
+            "#!/bin/sh\necho setup-v2-in-head\n",
+        );
+        git(&repo, &["add", "scripts/setup.sh"]);
+        git(&repo, &["commit", "-q", "-m", "setup-v2"]);
+        crate::executable::write(&repo.join("scripts/setup.sh"), "#!/bin/sh\necho setup-v1\n");
+        assert_eq!(
+            parse_worktree_config(&repo).unwrap().unwrap().setup_hooks[0].sha256,
+            v1_setup
+        );
+        let head_after = parse_worktree_config_at_head(&repo).unwrap().unwrap();
+        assert_ne!(head_after.setup_hooks[0].sha256, v1_setup);
+        assert_eq!(
+            unapproved_worktree_prompts(
+                &head_after.setup_hooks,
+                &head_after.canonical_repo,
+                &repo,
+                &state,
+                Some(&codex),
+                &[],
+            )
+            .len(),
+            1
+        );
     }
 }

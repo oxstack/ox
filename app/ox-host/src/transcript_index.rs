@@ -26,7 +26,7 @@ use std::{
 
 const INDEX_FILE: &str = "transcript-index-v2.json";
 const LEGACY_INDEX_FILE: &str = "transcript-index-v1.json";
-const INDEX_VERSION: u32 = 4;
+const INDEX_VERSION: u32 = 5;
 
 const MAX_DISCOVERED_CANDIDATES: usize = 16_384;
 const MAX_INDEXED_DOCS: usize = 2048;
@@ -586,13 +586,23 @@ fn persist_cache(cache_dir: &Path, cache_path: &Path, docs: &[IndexedDoc]) -> io
 }
 
 #[derive(Clone, Debug)]
+struct ClaudeSubagentMeta {
+    root_session: String,
+    tool_use_id: String,
+    parent_tool_use_id: Option<String>,
+    description: Option<String>,
+    parent_cwd: Option<PathBuf>,
+    parent_model_hints: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
 enum CandidateKind {
     Codex {
         api_profile: bool,
     },
     Claude {
         api_profile: bool,
-        parent_id: Option<String>,
+        subagent: Option<ClaudeSubagentMeta>,
     },
     Antigravity {
         session_id: String,
@@ -831,6 +841,350 @@ fn collect_jsonl_recursive(
     }
 }
 
+fn valid_claude_agent_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 96 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+}
+
+fn extract_claude_agent_calls(row: &Value) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    if row["type"] == "assistant"
+        && let Some(blocks) = row["message"]["content"].as_array()
+    {
+        for block in blocks {
+            if block["type"] == "tool_use"
+                && matches!(block["name"].as_str(), Some("Agent" | "Task"))
+                && let Some(id) = block["id"].as_str().filter(|id| !id.is_empty())
+            {
+                let desc = block["input"]["description"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                out.push((id.to_owned(), desc));
+            }
+        }
+    } else if row["type"] == "stream_event" {
+        let cb = &row["event"]["content_block"];
+        if cb["type"] == "tool_use"
+            && matches!(cb["name"].as_str(), Some("Agent" | "Task"))
+            && let Some(id) = cb["id"].as_str().filter(|id| !id.is_empty())
+        {
+            out.push((id.to_owned(), None));
+        }
+    }
+    out
+}
+
+fn extract_claude_spawned_child(row: &Value) -> Option<(String, String, Option<String>)> {
+    if let Some(tur) = row
+        .get("toolUseResult")
+        .or_else(|| row.get("tool_use_result"))
+        && let Some(agent_id) = tur["agentId"]
+            .as_str()
+            .filter(|id| valid_claude_agent_id(id))
+        && let Some(tool_id) = row["message"]["content"].as_array().and_then(|blocks| {
+            blocks
+                .iter()
+                .find_map(|b| b["tool_use_id"].as_str().filter(|s| !s.is_empty()))
+        })
+    {
+        let desc = tur["description"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        return Some((agent_id.to_owned(), tool_id.to_owned(), desc));
+    }
+    if row["type"] == "system"
+        && row["subtype"] == "task_started"
+        && let Some(agent_id) = row["task_id"]
+            .as_str()
+            .filter(|id| valid_claude_agent_id(id))
+        && let Some(tool_id) = row["tool_use_id"].as_str().filter(|s| !s.is_empty())
+    {
+        let desc = row["description"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        return Some((agent_id.to_owned(), tool_id.to_owned(), desc));
+    }
+    None
+}
+
+fn stream_jsonl_bounded(
+    path: &Path,
+    max_bytes: u64,
+    mut on_row: impl FnMut(Value),
+) -> io::Result<bool> {
+    let file = open_nonblocking_regular(path)?;
+    let file_len = file.metadata()?.len();
+    let truncated = file_len > max_bytes;
+    let mut reader = BufReader::new(file.take(max_bytes));
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        if truncated && line.last() != Some(&b'\n') {
+            break;
+        }
+        if let Ok(row) = serde_json::from_slice::<Value>(&line) {
+            on_row(row);
+        }
+    }
+    Ok(truncated)
+}
+
+/// Resolve `subagents/agent-<id>.jsonl` files under `<proj_path>/<parent_session>/subagents`
+/// to their actual `<owner>/<tool_use_id>` child identities through the parent/enclosing
+/// journals and `agent-<id>.meta.json` sidecars (matching `store/claude.rs` and
+/// `claude/catalog/history.rs`). Unresolved `agent-*.jsonl` files are skipped so search
+/// never synthesizes non-addressable top-level `claude:*:agent-*` sessions.
+fn resolve_claude_subagents_for_session(
+    proj_path: &Path,
+    parent_session: &str,
+    subagents_dir: &Path,
+    canon_root: &Path,
+) -> HashMap<String, (ClaudeSubagentMeta, Option<PathBuf>)> {
+    const MAX_LINK_SCAN_BYTES: u64 = 8 * 1024 * 1024;
+    const MAX_CHILD_LINK_SCAN_BYTES: u64 = 2 * 1024 * 1024;
+    const MAX_SIDECAR_BYTES: u64 = 64 * 1024;
+
+    let parent_journal = proj_path.join(format!("{parent_session}.jsonl"));
+    let parent_journal_exists = stat_regular_within(&parent_journal, canon_root).is_some();
+    let mut parent_truncated = false;
+    let mut parent_cwd: Option<PathBuf> = None;
+    let mut parent_saw_assistant = false;
+    let mut parent_req_model: Option<String> = None;
+    let mut parent_native_model: Option<String> = None;
+
+    struct RawClaudeSubagentLink {
+        tool_use_id: String,
+        parent_tool_use_id: Option<String>,
+        description: Option<String>,
+        enclosing_journal: Option<PathBuf>,
+    }
+
+    // `tool_use_id -> (enclosing_tool_use_id, optional_description)`
+    let mut pending_tools: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    let mut resolved_tools: HashSet<String> = HashSet::new();
+    let mut resolved_raw: HashMap<String, RawClaudeSubagentLink> = HashMap::new();
+
+    if parent_journal_exists {
+        parent_truncated = stream_jsonl_bounded(&parent_journal, MAX_LINK_SCAN_BYTES, |row| {
+            let row_sid = row
+                .get("sessionId")
+                .or_else(|| row.get("session_id"))
+                .and_then(Value::as_str);
+            if row_sid.is_some_and(|sid| sid != parent_session) {
+                return;
+            }
+            let is_sidechain = row["isSidechain"] == true;
+            let rtype = row["type"].as_str().unwrap_or_default();
+            if !is_sidechain && matches!(rtype, "user" | "assistant") {
+                if parent_cwd.is_none()
+                    && let Some(dir) = row["cwd"]
+                        .as_str()
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_absolute())
+                {
+                    parent_cwd = Some(dir);
+                }
+                if rtype == "assistant"
+                    && row["message"]["model"] != "<synthetic>"
+                    && !parent_saw_assistant
+                {
+                    parent_saw_assistant = true;
+                    if let Some(req) = row["requestedModel"].as_str().filter(|s| !s.is_empty()) {
+                        parent_req_model = Some(req.to_owned());
+                    }
+                    if let Some(m) = row["message"]["model"].as_str().filter(|s| !s.is_empty()) {
+                        parent_native_model = Some(m.to_owned());
+                    }
+                }
+            }
+            if !is_sidechain {
+                for (tool_id, desc) in extract_claude_agent_calls(&row) {
+                    if !resolved_tools.contains(&tool_id) {
+                        pending_tools.entry(tool_id).or_insert((None, desc));
+                    }
+                }
+                if let Some((agent_id, tool_id, desc)) = extract_claude_spawned_child(&row) {
+                    let prev = pending_tools.remove(&tool_id);
+                    let merged_desc = desc.or_else(|| prev.and_then(|(_, d)| d));
+                    resolved_tools.insert(tool_id.clone());
+                    resolved_raw
+                        .entry(agent_id)
+                        .or_insert(RawClaudeSubagentLink {
+                            tool_use_id: tool_id,
+                            parent_tool_use_id: None,
+                            description: merged_desc,
+                            enclosing_journal: None,
+                        });
+                }
+            }
+        })
+        .unwrap_or(false);
+    }
+
+    // Discover `agent-<id>.meta.json` sidecars (`{"toolUseId": "..."}`), rejecting symlinks
+    // and duplicate/ambiguous claims on the same `toolUseId` (matching `sidecars.rs`).
+    let mut sidecar_by_agent: HashMap<String, String> = HashMap::new();
+    let mut claims_by_tool: HashMap<String, usize> = HashMap::new();
+    if let Ok(entries) = fs::read_dir(subagents_dir) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(agent_id) = fname
+                .to_str()
+                .and_then(|s| s.strip_prefix("agent-"))
+                .and_then(|s| s.strip_suffix(".meta.json"))
+                .filter(|id| valid_claude_agent_id(id))
+            else {
+                continue;
+            };
+            let mpath = entry.path();
+            if stat_regular_within(&mpath, canon_root).is_none() {
+                continue;
+            }
+            let Ok(bytes) = read_bounded_regular(&mpath, MAX_SIDECAR_BYTES) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            if let Some(tool_id) = val["toolUseId"].as_str().filter(|s| !s.is_empty()) {
+                *claims_by_tool.entry(tool_id.to_owned()).or_insert(0) += 1;
+                sidecar_by_agent.insert(agent_id.to_owned(), tool_id.to_owned());
+            }
+        }
+    }
+
+    let mut scanned_children: HashSet<String> = HashSet::new();
+    for _round in 0..8 {
+        let mut progressed = false;
+
+        for (agent_id, tool_id) in &sidecar_by_agent {
+            if resolved_raw.contains_key(agent_id) || resolved_tools.contains(tool_id) {
+                continue;
+            }
+            if claims_by_tool.get(tool_id).copied() != Some(1) {
+                continue;
+            }
+            if let Some((enclosing_tool, desc)) = pending_tools.remove(tool_id) {
+                let enc_path = enclosing_tool.as_ref().and_then(|et| {
+                    resolved_raw.iter().find_map(|(aid, link)| {
+                        (link.tool_use_id == *et)
+                            .then(|| subagents_dir.join(format!("agent-{aid}.jsonl")))
+                    })
+                });
+                resolved_tools.insert(tool_id.clone());
+                resolved_raw.insert(
+                    agent_id.clone(),
+                    RawClaudeSubagentLink {
+                        tool_use_id: tool_id.clone(),
+                        parent_tool_use_id: enclosing_tool,
+                        description: desc,
+                        enclosing_journal: enc_path,
+                    },
+                );
+                progressed = true;
+            } else if !parent_journal_exists || parent_truncated {
+                // Parent journal was not written yet or exceeded `MAX_LINK_SCAN_BYTES`:
+                // allow an unambiguous `.meta.json` sidecar to resolve directly.
+                resolved_tools.insert(tool_id.clone());
+                resolved_raw.insert(
+                    agent_id.clone(),
+                    RawClaudeSubagentLink {
+                        tool_use_id: tool_id.clone(),
+                        parent_tool_use_id: None,
+                        description: None,
+                        enclosing_journal: None,
+                    },
+                );
+                progressed = true;
+            }
+        }
+
+        let current_agents: Vec<(String, String)> = resolved_raw
+            .iter()
+            .filter(|(aid, _)| !scanned_children.contains(*aid))
+            .map(|(aid, link)| (aid.clone(), link.tool_use_id.clone()))
+            .collect();
+
+        for (aid, enclosing_tid) in current_agents {
+            scanned_children.insert(aid.clone());
+            let cpath = subagents_dir.join(format!("agent-{aid}.jsonl"));
+            if stat_regular_within(&cpath, canon_root).is_none() {
+                continue;
+            }
+            let _ = stream_jsonl_bounded(&cpath, MAX_CHILD_LINK_SCAN_BYTES, |row| {
+                for (nested_tool, desc) in extract_claude_agent_calls(&row) {
+                    if !resolved_tools.contains(&nested_tool) {
+                        pending_tools
+                            .entry(nested_tool)
+                            .or_insert((Some(enclosing_tid.clone()), desc));
+                        progressed = true;
+                    }
+                }
+                if let Some((nested_agent, nested_tool, desc)) = extract_claude_spawned_child(&row)
+                {
+                    let prev = pending_tools.remove(&nested_tool);
+                    let merged_desc = desc.or_else(|| prev.and_then(|(_, d)| d));
+                    resolved_tools.insert(nested_tool.clone());
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        resolved_raw.entry(nested_agent)
+                    {
+                        e.insert(RawClaudeSubagentLink {
+                            tool_use_id: nested_tool,
+                            parent_tool_use_id: Some(enclosing_tid.clone()),
+                            description: merged_desc,
+                            enclosing_journal: Some(cpath.clone()),
+                        });
+                        progressed = true;
+                    }
+                }
+            });
+        }
+
+        if !progressed {
+            break;
+        }
+    }
+
+    let mut parent_model_hints = Vec::new();
+    for m in [parent_req_model, parent_native_model]
+        .into_iter()
+        .flatten()
+    {
+        if !parent_model_hints.contains(&m) {
+            parent_model_hints.push(m);
+        }
+    }
+
+    resolved_raw
+        .into_iter()
+        .map(|(aid, link)| {
+            (
+                aid,
+                (
+                    ClaudeSubagentMeta {
+                        root_session: parent_session.to_owned(),
+                        tool_use_id: link.tool_use_id,
+                        parent_tool_use_id: link.parent_tool_use_id,
+                        description: link.description,
+                        parent_cwd: parent_cwd.clone(),
+                        parent_model_hints: parent_model_hints.clone(),
+                    },
+                    link.enclosing_journal,
+                ),
+            )
+        })
+        .collect()
+}
+
 fn collect_claude_projects(projects_dir: &Path, api_profile: bool, out: &mut Vec<CandidateFile>) {
     let Some(canon_root) = canonical_real_root_dir(projects_dir) else {
         return;
@@ -864,7 +1218,7 @@ fn collect_claude_projects(projects_dir: &Path, api_profile: bool, out: &mut Vec
                 out.push(CandidateFile {
                     kind: CandidateKind::Claude {
                         api_profile,
-                        parent_id: None,
+                        subagent: None,
                     },
                     path,
                     key_override: None,
@@ -878,26 +1232,55 @@ fn collect_claude_projects(projects_dir: &Path, api_profile: bool, out: &mut Vec
                 if is_real_dir_within(&subagents, &canon_root)
                     && let Ok(subs) = fs::read_dir(&subagents)
                 {
+                    let resolved_map = resolve_claude_subagents_for_session(
+                        &proj_path,
+                        &parent_session,
+                        &subagents,
+                        &canon_root,
+                    );
+                    let parent_journal = proj_path.join(format!("{parent_session}.jsonl"));
                     for sub in subs.flatten() {
                         if out.len() >= MAX_DISCOVERED_CANDIDATES {
                             break;
                         }
                         let spath = sub.path();
-                        if spath.extension().and_then(|e| e.to_str()) == Some("jsonl")
-                            && let Some((ms, mn, sz)) = stat_regular_within(&spath, &canon_root)
-                        {
-                            out.push(CandidateFile {
-                                kind: CandidateKind::Claude {
-                                    api_profile,
-                                    parent_id: Some(parent_session.clone()),
-                                },
-                                path: spath,
-                                key_override: None,
-                                mtime_sec: ms,
-                                mtime_nsec: mn,
-                                file_size: sz,
-                            });
+                        if spath.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                            continue;
                         }
+                        let Some(agent_id) = spath
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .and_then(|s| s.strip_prefix("agent-"))
+                            .filter(|id| valid_claude_agent_id(id))
+                        else {
+                            continue;
+                        };
+                        let Some((sub_meta, enc_path)) = resolved_map.get(agent_id) else {
+                            continue;
+                        };
+                        let Some(mut stat) = stat_regular_within(&spath, &canon_root) else {
+                            continue;
+                        };
+                        stat = fold_aux_stat(stat, &parent_journal, &canon_root);
+                        stat = fold_aux_stat(
+                            stat,
+                            &subagents.join(format!("agent-{agent_id}.meta.json")),
+                            &canon_root,
+                        );
+                        if let Some(enc) = enc_path {
+                            stat = fold_aux_stat(stat, enc, &canon_root);
+                        }
+                        out.push(CandidateFile {
+                            kind: CandidateKind::Claude {
+                                api_profile,
+                                subagent: Some(sub_meta.clone()),
+                            },
+                            path: spath,
+                            key_override: None,
+                            mtime_sec: stat.0,
+                            mtime_nsec: stat.1,
+                            file_size: stat.2,
+                        });
                     }
                 }
             }
@@ -1542,7 +1925,11 @@ impl<'a> ApiRouteResolver<'a> {
                     .or_else(|| id.strip_prefix("claude:subscription:"))
                     .unwrap_or(id)
             }
-            let raw_id = strip_claude_prefix(thread_id);
+            fn root_claude_uuid(id: &str) -> &str {
+                let stripped = strip_claude_prefix(id);
+                stripped.split('/').next().unwrap_or(stripped)
+            }
+            let raw_id = root_claude_uuid(thread_id);
             if let Some(alias) = self
                 .claude_bindings
                 .get(&(project.to_path_buf(), raw_id.to_owned()))
@@ -1553,10 +1940,7 @@ impl<'a> ApiRouteResolver<'a> {
             if let Some(parent) = parent_thread_id
                 && let Some(alias) = self
                     .claude_bindings
-                    .get(&(
-                        project.to_path_buf(),
-                        strip_claude_prefix(parent).to_owned(),
-                    ))
+                    .get(&(project.to_path_buf(), root_claude_uuid(parent).to_owned()))
                     .filter(|a| !a.trim().is_empty())
             {
                 return Some(Runtime::Claude.route(Some(alias.clone())));
@@ -1567,6 +1951,12 @@ impl<'a> ApiRouteResolver<'a> {
         }
         if let Some(parent) = parent_thread_id
             && let Some(route) = self.durable_api_route(runtime, project, parent)
+        {
+            return Some(route);
+        }
+        if runtime == Runtime::Claude
+            && let Some((root_owner, _)) = thread_id.split_once('/')
+            && let Some(route) = self.durable_api_route(runtime, project, root_owner)
         {
             return Some(route);
         }
@@ -1599,6 +1989,12 @@ impl<'a> ApiRouteResolver<'a> {
         {
             return Some((route, false));
         }
+        if runtime == Runtime::Claude
+            && let Some((root_owner, _)) = thread_id.split_once('/')
+            && let Some(route) = self.overlay_api_route(runtime, project, root_owner)
+        {
+            return Some((route, false));
+        }
         None
     }
 }
@@ -1615,8 +2011,8 @@ fn parse_candidate(
         }
         CandidateKind::Claude {
             api_profile,
-            parent_id,
-        } => parse_claude_jsonl(candidate, *api_profile, parent_id.clone(), api_resolver),
+            subagent,
+        } => parse_claude_jsonl(candidate, *api_profile, subagent.as_ref(), api_resolver),
         CandidateKind::Antigravity { session_id } => {
             parse_antigravity_jsonl(candidate, session_id, agy_catalog.get(session_id))
                 .map(|d| (d, true))
@@ -1705,18 +2101,64 @@ fn strip_ox_context(text: &str) -> &str {
     text.split("\n\n<ox-context>\n").next().unwrap_or(text)
 }
 
+fn codex_field<'a>(value: &'a Value, camel: &str, snake: &str) -> &'a Value {
+    value
+        .get(camel)
+        .filter(|v| !v.is_null())
+        .unwrap_or(&value[snake])
+}
+
+fn codex_subagent_source(source: &Value) -> Option<&Value> {
+    let subagent = codex_field(source, "subAgent", "subagent");
+    (!subagent.is_null()).then_some(subagent)
+}
+
+fn codex_guardian_source(source: Option<&str>) -> bool {
+    matches!(source, Some("guardian_review" | "guardianReview"))
+}
+
+fn codex_spawn_parent(source: &Value) -> Option<&str> {
+    let spawn = codex_field(
+        codex_subagent_source(source)?,
+        "threadSpawn",
+        "thread_spawn",
+    );
+    codex_field(spawn, "parentThreadId", "parent_thread_id")
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn codex_header_parent(payload: &Value) -> Option<String> {
+    codex_field(payload, "parentThreadId", "parent_thread_id")
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| codex_spawn_parent(&payload["source"]))
+        .map(str::to_owned)
+}
+
+fn codex_header_is_subagent(payload: &Value) -> bool {
+    codex_subagent_source(&payload["source"]).is_some()
+        || codex_guardian_source(codex_field(payload, "threadSource", "thread_source").as_str())
+}
+
 fn parse_codex_jsonl(
     candidate: &CandidateFile,
     api_profile: bool,
     api_resolver: &ApiRouteResolver<'_>,
 ) -> Option<(IndexedDoc, bool)> {
     let lines = read_bounded_jsonl_lines(&candidate.path, candidate.file_size).ok()?;
+    let mut saw_header = false;
     let mut thread_id: Option<String> = None;
     let mut cwd: Option<PathBuf> = None;
     let mut meta_model: Option<String> = None;
     let mut turn_model: Option<String> = None;
     let mut parent_id: Option<String> = None;
-    let mut title: Option<String> = None;
+    let mut is_subagent = false;
+    let mut explicit_title: Option<String> = None;
+    let mut agent_nickname: Option<String> = None;
+    let mut first_user_title: Option<String> = None;
     let mut text = String::new();
 
     for line in &lines {
@@ -1724,7 +2166,11 @@ fn parse_codex_jsonl(
             continue;
         };
         let payload = row.get("payload").unwrap_or(&row);
-        if row["type"] == "session_meta" || payload.get("cwd").is_some() && thread_id.is_none() {
+        if !saw_header
+            && (row["type"] == "session_meta"
+                || (payload.get("cwd").is_some() && thread_id.is_none()))
+        {
+            saw_header = true;
             if let Some(id) = payload["id"].as_str().filter(|s| !s.is_empty()) {
                 thread_id = Some(id.to_owned());
             }
@@ -1740,15 +2186,17 @@ fn parse_codex_jsonl(
             {
                 meta_model = Some(m.to_owned());
             }
-            if let Some(p) = payload["parent_thread_id"]
+            parent_id = codex_header_parent(payload);
+            is_subagent = codex_header_is_subagent(payload);
+            if let Some(name) = payload["name"].as_str().filter(|s| !s.trim().is_empty()) {
+                explicit_title = Some(name.trim().to_owned());
+            }
+            if let Some(nick) = codex_field(payload, "agentNickname", "agent_nickname")
                 .as_str()
-                .or_else(|| payload["parentThreadId"].as_str())
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                parent_id = Some(p.to_owned());
-            }
-            if let Some(name) = payload["name"].as_str().filter(|s| !s.trim().is_empty()) {
-                title = Some(name.trim().to_owned());
+                agent_nickname = Some(nick.to_owned());
             }
         } else if row["type"] == "turn_context" && turn_model.is_none() {
             if cwd.is_none()
@@ -1763,12 +2211,15 @@ fn parse_codex_jsonl(
                 turn_model = Some(m.to_owned());
             }
         }
-        if title.is_none() && (payload["role"] == "user" || row["type"] == "user_message") {
+        if explicit_title.is_none()
+            && first_user_title.is_none()
+            && (payload["role"] == "user" || row["type"] == "user_message")
+        {
             let mut first = String::new();
             extract_json_strings(payload, &mut first);
             let cleaned = strip_ox_context(&first);
             if let Some(line1) = cleaned.lines().map(str::trim).find(|l| !l.is_empty()) {
-                title = Some(line1.chars().take(120).collect());
+                first_user_title = Some(line1.chars().take(120).collect());
             }
         }
         extract_json_strings(payload, &mut text);
@@ -1782,6 +2233,7 @@ fn parse_codex_jsonl(
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
     })?;
+    let parent_id = parent_id.filter(|p| p != &id);
     let mut model_hints = Vec::new();
     if api_profile {
         for m in [turn_model, meta_model].into_iter().flatten() {
@@ -1801,7 +2253,15 @@ fn parse_codex_jsonl(
     } else {
         (Route::CODEX_SUBSCRIPTION, true)
     };
-    let worker = parent_id.is_some();
+    // Match `ox_desk_core::codex::history::catalog_row`: subagents with a resolved
+    // `parent_thread_id` classify as subordinate subagents via `parent_thread_id`,
+    // while parentless subagents (e.g. parentless Guardian reviews / orphan subagent
+    // markers) set `worker = true` so they group as workers instead of independent leads.
+    let worker = parent_id.is_none() && is_subagent;
+    let title = explicit_title
+        .or(agent_nickname)
+        .or(first_user_title)
+        .unwrap_or_else(|| "Untitled thread".into());
     Some((
         IndexedDoc {
             source_key: candidate.key(),
@@ -1815,7 +2275,7 @@ fn parse_codex_jsonl(
             parent_thread_id: parent_id,
             worker,
             model_hints,
-            title: title.unwrap_or_else(|| "Untitled thread".into()),
+            title,
             updated_at: candidate.mtime_sec,
             text,
         },
@@ -1826,7 +2286,7 @@ fn parse_codex_jsonl(
 fn parse_claude_jsonl(
     candidate: &CandidateFile,
     api_profile: bool,
-    subagent_parent: Option<String>,
+    subagent: Option<&ClaudeSubagentMeta>,
     api_resolver: &ApiRouteResolver<'_>,
 ) -> Option<(IndexedDoc, bool)> {
     let lines = read_bounded_jsonl_lines(&candidate.path, candidate.file_size).ok()?;
@@ -1844,7 +2304,7 @@ fn parse_claude_jsonl(
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if subagent_parent.is_none()
+        if subagent.is_none()
             && let Some(sid) = row["sessionId"].as_str().filter(|s| !s.is_empty())
         {
             session_id = sid.to_owned();
@@ -1895,25 +2355,39 @@ fn parse_claude_jsonl(
         }
     }
 
-    let raw_cwd = cwd?;
+    let raw_cwd = subagent.and_then(|s| s.parent_cwd.clone()).or(cwd)?;
     let project = raw_cwd.canonicalize().unwrap_or(raw_cwd);
     let scope_tag = if api_profile { "api" } else { "subscription" };
-    let thread_id = if session_id.starts_with("claude:") {
-        session_id
-    } else {
-        format!("claude:{scope_tag}:{session_id}")
-    };
-    let worker = subagent_parent.is_some();
-    let parent_thread_id = subagent_parent.map(|p| {
-        if p.starts_with("claude:") {
-            p
-        } else {
-            format!("claude:{scope_tag}:{p}")
+    let (thread_id, parent_thread_id, worker, sub_desc) = match subagent {
+        Some(sub) => {
+            let owner = if sub.root_session.starts_with("claude:") {
+                sub.root_session.clone()
+            } else {
+                format!("claude:{scope_tag}:{}", sub.root_session)
+            };
+            let child_id = format!("{owner}/{}", sub.tool_use_id);
+            let parent_id = match &sub.parent_tool_use_id {
+                Some(pt) => format!("{owner}/{pt}"),
+                None => owner,
+            };
+            (child_id, Some(parent_id), true, sub.description.clone())
         }
-    });
+        None => {
+            let tid = if session_id.starts_with("claude:") {
+                session_id
+            } else {
+                format!("claude:{scope_tag}:{session_id}")
+            };
+            (tid, None, false, None)
+        }
+    };
     let mut model_hints = Vec::new();
     if api_profile {
-        for m in [requested_model, native_model].into_iter().flatten() {
+        for m in [requested_model, native_model].into_iter().flatten().chain(
+            subagent
+                .into_iter()
+                .flat_map(|s| s.parent_model_hints.iter().cloned()),
+        ) {
             if !model_hints.contains(&m) {
                 model_hints.push(m);
             }
@@ -1930,6 +2404,13 @@ fn parse_claude_jsonl(
     } else {
         (Runtime::Claude.route(None), true)
     };
+    let resolved_title = title.or(sub_desc).or(first_user).unwrap_or_else(|| {
+        if worker {
+            "Claude agent".into()
+        } else {
+            "Untitled thread".into()
+        }
+    });
     Some((
         IndexedDoc {
             source_key: candidate.key(),
@@ -1943,9 +2424,7 @@ fn parse_claude_jsonl(
             parent_thread_id,
             worker,
             model_hints,
-            title: title
-                .or(first_user)
-                .unwrap_or_else(|| "Untitled thread".into()),
+            title: resolved_title,
             updated_at: candidate.mtime_sec,
             text,
         },
@@ -2493,10 +2972,14 @@ fn cap_utf8_tail(text: &str, max_bytes: usize) -> String {
     text[start..].to_owned()
 }
 
+fn is_token_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '-'
+}
+
 fn tokenize_with_compounds(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let lower = text.to_lowercase();
-    for compound in lower.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')) {
+    for compound in lower.split(|c: char| !is_token_char(c)) {
         if compound.len() >= 2 && compound.len() <= 64 {
             tokens.push(compound.to_owned());
         }
@@ -2511,17 +2994,61 @@ fn tokenize_with_compounds(text: &str) -> Vec<String> {
     tokens
 }
 
+/// Tokenize search queries consistently with [`tokenize_with_compounds`] (splitting at `/`, `.`,
+/// `:` and whitespace so multi-segment file paths like `app/ox-host/src/engine` and
+/// `src/transcript_index.rs` match indexed tokens and trigrams cleanly).
 fn query_terms(query: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     let lower = query.to_lowercase();
-    for word in lower.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-' || c == '/')) {
-        let trimmed = word.trim_matches(['_', '-', '/']);
-        if trimmed.len() >= 2 && seen.insert(trimmed.to_owned()) {
-            out.push(trimmed.to_owned());
+    for word in lower.split(|c: char| !is_token_char(c)) {
+        let trimmed = word.trim_matches(['_', '-']);
+        if trimmed.len() >= 2 && trimmed.len() <= 64 {
+            if seen.insert(trimmed.to_owned()) {
+                out.push(trimmed.to_owned());
+            }
+        } else if trimmed.len() > 64 && trimmed.contains(['_', '-']) {
+            for part in trimmed.split(['_', '-']) {
+                if part.len() >= 2 && part.len() <= 48 && seen.insert(part.to_owned()) {
+                    out.push(part.to_owned());
+                }
+            }
         }
     }
     out
+}
+
+/// Extract contiguous multi-segment path / dotted / multi-word phrases from `raw_query`
+/// so transcripts containing the literal path (`app/ox-host/src/engine` or
+/// `src/transcript_index.rs`) rank highest, center snippets on the path, and highlight
+/// the full contiguous path cleanly.
+fn query_contiguous_phrases(raw_query: &str, terms_count: usize) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut phrases = Vec::new();
+    let lower = raw_query.trim().to_lowercase();
+    if lower.len() >= 3 && (terms_count > 1 || lower.contains(['/', '.'])) {
+        seen.insert(lower.clone());
+        phrases.push(lower.clone());
+    }
+    for chunk in lower.split_whitespace() {
+        let cleaned = chunk.trim_matches([
+            '\'', '"', '`', '(', ')', '[', ']', '{', '}', '<', '>', ',', ';',
+        ]);
+        if cleaned.len() >= 3 && cleaned.contains(['/', '.']) {
+            if seen.insert(cleaned.to_owned()) {
+                phrases.push(cleaned.to_owned());
+            }
+            if let Some((before_colon, _)) = cleaned.split_once(':')
+                && before_colon.len() >= 3
+                && before_colon.contains(['/', '.'])
+                && seen.insert(before_colon.to_owned())
+            {
+                phrases.push(before_colon.to_owned());
+            }
+        }
+    }
+    phrases.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    phrases
 }
 
 fn trigrams_of(word: &str) -> Vec<[u8; 3]> {
@@ -2627,14 +3154,30 @@ impl InvertedIndex {
         if terms.is_empty() {
             return Vec::new();
         }
+        let term_to_idx: HashMap<&str, usize> = terms
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| (t.as_str(), idx))
+            .collect();
+        let query_groups: Vec<Vec<usize>> = raw_query
+            .split_whitespace()
+            .filter_map(|chunk| {
+                let idxs: Vec<usize> = query_terms(chunk)
+                    .into_iter()
+                    .filter_map(|t| term_to_idx.get(t.as_str()).copied())
+                    .collect();
+                (!idxs.is_empty()).then_some(idxs)
+            })
+            .collect();
+
         let n = self.docs.len() as f64;
         let k1 = 1.2_f64;
         let b = 0.75_f64;
 
         let mut scores: HashMap<u32, f64> = HashMap::new();
-        let mut matched_terms_count: HashMap<u32, usize> = HashMap::new();
+        let mut matched_term_idxs: HashMap<u32, HashSet<usize>> = HashMap::new();
 
-        for term in &terms {
+        for (term_idx, term) in terms.iter().enumerate() {
             let mut term_scored_docs: HashSet<u32> = HashSet::new();
 
             // 1. Exact token BM25 postings
@@ -2686,26 +3229,47 @@ impl InvertedIndex {
             }
 
             for doc_id in term_scored_docs {
-                *matched_terms_count.entry(doc_id).or_insert(0) += 1;
+                matched_term_idxs
+                    .entry(doc_id)
+                    .or_default()
+                    .insert(term_idx);
             }
         }
 
-        // Exact phrase bonus
-        let lower_phrase = raw_query.trim().to_lowercase();
-        if lower_phrase.len() >= 3 && terms.len() > 1 {
+        // Every contiguous path/dotted query token (e.g. `src/transcript_index.rs` or
+        // `app/ox-host/src/engine`) forms one whitespace-delimited group whose sub-segments
+        // must all match so generic tokens like `src` or `rs` alone do not match unrelated docs.
+        if !query_groups.is_empty() {
+            scores.retain(|doc_id, _| {
+                let Some(doc_terms) = matched_term_idxs.get(doc_id) else {
+                    return false;
+                };
+                query_groups
+                    .iter()
+                    .any(|group| group.iter().all(|idx| doc_terms.contains(idx)))
+            });
+        }
+
+        // Exact phrase / contiguous multi-segment path bonus
+        let phrases = query_contiguous_phrases(raw_query, terms.len());
+        if !phrases.is_empty() {
             for (&doc_id, score) in &mut scores {
                 let doc = &self.docs[doc_id as usize];
-                if contains_case_insensitive(&doc.title, &lower_phrase) {
-                    *score += 2.5;
-                } else if contains_case_insensitive(&doc.text, &lower_phrase) {
-                    *score += 1.25;
+                for phrase in &phrases {
+                    if contains_case_insensitive(&doc.title, phrase) {
+                        *score += 2.5;
+                        break;
+                    } else if contains_case_insensitive(&doc.text, phrase) {
+                        *score += 1.5;
+                        break;
+                    }
                 }
             }
         }
 
         // Multi-term coverage boost so documents matching ALL query words rank first.
         for (&doc_id, score) in &mut scores {
-            let covered = matched_terms_count.get(&doc_id).copied().unwrap_or(0);
+            let covered = matched_term_idxs.get(&doc_id).map_or(0, HashSet::len);
             if covered == terms.len() && terms.len() > 1 {
                 *score *= 1.35;
             }
@@ -2729,7 +3293,7 @@ impl InvertedIndex {
             .map(|(doc_id, score)| {
                 let doc = &self.docs[doc_id as usize];
                 let (snippet, highlights) =
-                    build_highlighted_snippet(&doc.text, &doc.title, &terms);
+                    build_highlighted_snippet(&doc.text, &doc.title, &terms, &phrases);
                 TranscriptSearchHit {
                     scope: Scope {
                         project: doc.project.clone(),
@@ -2765,6 +3329,7 @@ fn build_highlighted_snippet(
     body: &str,
     title: &str,
     terms: &[String],
+    phrases: &[String],
 ) -> (String, Vec<TranscriptHighlightSpan>) {
     let clean_body = body.split_whitespace().collect::<Vec<_>>().join(" ");
     let source = if clean_body.is_empty() {
@@ -2780,14 +3345,24 @@ fn build_highlighted_snippet(
     let total_chars = chars.len();
 
     let lower_source = source.to_lowercase();
-    let mut best_char_pos = 0usize;
-    for term in terms {
-        if let Some(byte_idx) = lower_source.find(term.as_str()) {
-            let char_pos = lower_source[..byte_idx].chars().count();
-            best_char_pos = char_pos;
+    let mut best_char_pos = None;
+    for phrase in phrases {
+        if let Some(byte_idx) = lower_source.find(phrase.as_str()) {
+            best_char_pos = Some(lower_source[..byte_idx].chars().count());
             break;
         }
     }
+    if best_char_pos.is_none() {
+        let mut terms_by_specificity: Vec<&String> = terms.iter().collect();
+        terms_by_specificity.sort_by_key(|t| std::cmp::Reverse(t.len()));
+        for term in terms_by_specificity {
+            if let Some(byte_idx) = lower_source.find(term.as_str()) {
+                best_char_pos = Some(lower_source[..byte_idx].chars().count());
+                break;
+            }
+        }
+    }
+    let best_char_pos = best_char_pos.unwrap_or(0);
 
     let half = SNIPPET_WINDOW_CHARS / 2;
     let start_char = best_char_pos.saturating_sub(half / 2);
@@ -2811,7 +3386,10 @@ fn build_highlighted_snippet(
         snippet.push('…');
     }
 
-    let highlights = compute_utf8_highlights(&snippet, terms);
+    let mut highlight_terms: Vec<String> = Vec::with_capacity(phrases.len() + terms.len());
+    highlight_terms.extend(phrases.iter().cloned());
+    highlight_terms.extend(terms.iter().cloned());
+    let highlights = compute_utf8_highlights(&snippet, &highlight_terms);
     (snippet, highlights)
 }
 
@@ -3842,6 +4420,583 @@ mod tests {
             )
             .is_empty(),
             "removed Claude binding alias must evict stale cached API route"
+        );
+    }
+
+    #[test]
+    fn resolves_claude_subagent_child_keys_via_parent_journal_and_sidecars_and_deduplicates_overlays()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let cache_dir = root.join("cache");
+        let state_dir = root.join("state");
+        let desktop_dir = root.join("desktop");
+        let home = root.join("home");
+        let proj = root.join("proj");
+        for dir in [&cache_dir, &state_dir, &desktop_dir, &home, &proj] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let parent_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let claude_proj = home.join(".claude/projects/-proj");
+        let subagents = claude_proj.join(parent_uuid).join("subagents");
+        fs::create_dir_all(&subagents).unwrap();
+
+        // Parent journal spawns `agent-a0` via `toolUseResult.agentId` (`toolu_parent_0`)
+        // and also starts foreground `toolu_sidecar_1` (resolved via `agent-a1.meta.json`),
+        // plus a `Bash` tool (`toolu_bash_not_agent`) that an invalid sidecar tries to claim.
+        fs::write(
+            claude_proj.join(format!("{parent_uuid}.jsonl")),
+            format!(
+                "{}\n{}\n{}\n",
+                json!({
+                    "type": "user",
+                    "sessionId": parent_uuid,
+                    "cwd": proj,
+                    "message": {"role": "user", "content": "Delegate two subagent checks"}
+                }),
+                json!({
+                    "type": "assistant",
+                    "sessionId": parent_uuid,
+                    "cwd": proj,
+                    "message": {
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-6",
+                        "content": [
+                            {"type": "tool_use", "name": "Agent", "id": "toolu_parent_0", "input": {"description": "Audit hooks"}},
+                            {"type": "tool_use", "name": "Task", "id": "toolu_sidecar_1", "input": {"description": "Sidecar worker"}},
+                            {"type": "tool_use", "name": "Bash", "id": "toolu_bash_not_agent", "input": {"command": "ls"}}
+                        ]
+                    }
+                }),
+                json!({
+                    "type": "user",
+                    "sessionId": parent_uuid,
+                    "cwd": proj,
+                    "toolUseResult": {"agentId": "a0", "description": "Audit hooks", "status": "completed"},
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "tool_result", "tool_use_id": "toolu_parent_0", "content": "Done"}]
+                    }
+                }),
+            ),
+        )
+        .unwrap();
+
+        // 1. `subagents/agent-a0.jsonl` (linked via parent journal `toolUseResult.agentId`)
+        //    which itself spawns nested `agent-nested2` (`toolu_nested_2`)!
+        fs::write(
+            subagents.join("agent-a0.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "type": "assistant",
+                    "isSidechain": true,
+                    "agentId": "a0",
+                    "sessionId": parent_uuid,
+                    "cwd": proj,
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "text", "text": "Found claude_subagent_a0_marker and shared_child_overlay_token"},
+                            {"type": "tool_use", "name": "Agent", "id": "toolu_nested_2", "input": {"description": "Nested helper"}}
+                        ]
+                    }
+                }),
+                json!({
+                    "type": "user",
+                    "isSidechain": true,
+                    "agentId": "a0",
+                    "sessionId": parent_uuid,
+                    "cwd": proj,
+                    "toolUseResult": {"agentId": "nested2", "description": "Nested helper"},
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "tool_result", "tool_use_id": "toolu_nested_2", "content": "Nested done"}]
+                    }
+                }),
+            ),
+        )
+        .unwrap();
+
+        // 2. `subagents/agent-a1.jsonl` + `agent-a1.meta.json` (linked via sidecar `toolUseId`)
+        fs::write(
+            subagents.join("agent-a1.meta.json"),
+            r#"{"toolUseId":"toolu_sidecar_1"}"#,
+        )
+        .unwrap();
+        fs::write(
+            subagents.join("agent-a1.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "type": "assistant",
+                    "isSidechain": true,
+                    "agentId": "a1",
+                    "sessionId": parent_uuid,
+                    "cwd": proj,
+                    "message": {"role": "assistant", "content": "Found claude_subagent_sidecar_marker"}
+                }),
+            ),
+        )
+        .unwrap();
+
+        // 3. `subagents/agent-nested2.jsonl` (nested subagent under `toolu_parent_0`)
+        fs::write(
+            subagents.join("agent-nested2.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "type": "assistant",
+                    "isSidechain": true,
+                    "agentId": "nested2",
+                    "sessionId": parent_uuid,
+                    "cwd": proj,
+                    "message": {"role": "assistant", "content": "Found claude_nested_subagent_marker"}
+                }),
+            ),
+        )
+        .unwrap();
+
+        // 4. Unresolved orphan `agent-orphan.jsonl` and non-Agent `agent-bash.jsonl` MUST NOT
+        //    produce fake `claude:subscription:agent-*` top-level sessions!
+        fs::write(
+            subagents.join("agent-orphan.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "type": "assistant",
+                    "isSidechain": true,
+                    "agentId": "orphan",
+                    "sessionId": parent_uuid,
+                    "cwd": proj,
+                    "message": {"role": "assistant", "content": "unresolved_orphan_subagent_sentinel"}
+                }),
+            ),
+        )
+        .unwrap();
+        fs::write(
+            subagents.join("agent-bash.meta.json"),
+            r#"{"toolUseId":"toolu_bash_not_agent"}"#,
+        )
+        .unwrap();
+        fs::write(
+            subagents.join("agent-bash.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "type": "assistant",
+                    "isSidechain": true,
+                    "agentId": "bash",
+                    "sessionId": parent_uuid,
+                    "cwd": proj,
+                    "message": {"role": "assistant", "content": "non_agent_bash_sidecar_sentinel"}
+                }),
+            ),
+        )
+        .unwrap();
+
+        let sources = TranscriptSources {
+            cache_dir,
+            state_dir,
+            desktop_dir,
+            home: Some(home),
+            codex_home: None,
+        };
+        let parent_key = format!("claude:subscription:{parent_uuid}");
+        let expected_a0_key = format!("{parent_key}/toolu_parent_0");
+        let expected_a1_key = format!("{parent_key}/toolu_sidecar_1");
+        let expected_nested_key = format!("{parent_key}/toolu_nested_2");
+
+        let hits_a0 = search(
+            &sources,
+            &[],
+            &TranscriptSearchQuery {
+                query: "claude_subagent_a0_marker".into(),
+                project: Some(proj.clone()),
+                limit: Some(10),
+                ..Default::default()
+            },
+            Some(std::slice::from_ref(&proj)),
+            std::slice::from_ref(&proj),
+        );
+        assert_eq!(hits_a0.len(), 1);
+        assert_eq!(hits_a0[0].thread_id, expected_a0_key);
+        assert_eq!(
+            hits_a0[0].parent_thread_id.as_deref(),
+            Some(parent_key.as_str())
+        );
+        assert!(hits_a0[0].worker);
+
+        let hits_a1 = search(
+            &sources,
+            &[],
+            &TranscriptSearchQuery {
+                query: "claude_subagent_sidecar_marker".into(),
+                project: Some(proj.clone()),
+                limit: Some(10),
+                ..Default::default()
+            },
+            Some(std::slice::from_ref(&proj)),
+            std::slice::from_ref(&proj),
+        );
+        assert_eq!(hits_a1.len(), 1);
+        assert_eq!(hits_a1[0].thread_id, expected_a1_key);
+        assert_eq!(
+            hits_a1[0].parent_thread_id.as_deref(),
+            Some(parent_key.as_str())
+        );
+        assert!(hits_a1[0].worker);
+
+        let hits_nested = search(
+            &sources,
+            &[],
+            &TranscriptSearchQuery {
+                query: "claude_nested_subagent_marker".into(),
+                project: Some(proj.clone()),
+                limit: Some(10),
+                ..Default::default()
+            },
+            Some(std::slice::from_ref(&proj)),
+            std::slice::from_ref(&proj),
+        );
+        assert_eq!(hits_nested.len(), 1);
+        assert_eq!(hits_nested[0].thread_id, expected_nested_key);
+        assert_eq!(
+            hits_nested[0].parent_thread_id.as_deref(),
+            Some(expected_a0_key.as_str())
+        );
+        assert!(hits_nested[0].worker);
+
+        for unlinked in [
+            "unresolved_orphan_subagent_sentinel",
+            "non_agent_bash_sidecar_sentinel",
+        ] {
+            assert!(
+                search(
+                    &sources,
+                    &[],
+                    &TranscriptSearchQuery {
+                        query: unlinked.into(),
+                        include_all_projects: true,
+                        ..Default::default()
+                    },
+                    None,
+                    std::slice::from_ref(&proj),
+                )
+                .is_empty(),
+                "unresolved subagent {unlinked} must not synthesize fake top-level Claude session"
+            );
+        }
+
+        // Deduplicates cleanly against a live child overlay addressed by `<parent-key>/<tool-use-id>`!
+        let overlays = vec![LiveSessionOverlay {
+            scope: Scope {
+                project: proj.clone(),
+                route: Runtime::Claude.route(None),
+            },
+            thread_id: expected_a0_key.clone(),
+            parent_thread_id: Some(parent_key.clone()),
+            worker: true,
+            title: "Audit hooks (live)".into(),
+            updated_at: 1_800_000_000,
+            text: "shared_child_overlay_token live_only_child_stream_marker".into(),
+        }];
+        let dedup = search(
+            &sources,
+            &overlays,
+            &TranscriptSearchQuery {
+                query: "shared_child_overlay_token".into(),
+                project: Some(proj.clone()),
+                limit: Some(10),
+                ..Default::default()
+            },
+            Some(std::slice::from_ref(&proj)),
+            std::slice::from_ref(&proj),
+        );
+        assert_eq!(
+            dedup.len(),
+            1,
+            "saved subagent and live child overlay must deduplicate to 1 hit: {dedup:?}"
+        );
+        assert_eq!(dedup[0].thread_id, expected_a0_key);
+        assert_eq!(
+            dedup[0].parent_thread_id.as_deref(),
+            Some(parent_key.as_str())
+        );
+        assert!(dedup[0].worker);
+        assert_eq!(dedup[0].title, "Audit hooks (live)");
+    }
+
+    #[test]
+    fn preserves_codex_source_thread_spawn_lineage_and_parentless_guardian_worker_grouping() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let cache_dir = root.join("cache");
+        let state_dir = root.join("state");
+        let desktop_dir = root.join("desktop");
+        let codex_home = root.join("codex");
+        let proj = root.join("proj");
+        let sessions = codex_home.join("sessions/2026/12/31");
+        for dir in [&cache_dir, &state_dir, &desktop_dir, &sessions, &proj] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        // 1. Codex subagent whose parent is recorded in `source.subagent.thread_spawn.parent_thread_id`
+        fs::write(
+            sessions.join("rollout-spawned.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "type": "session_meta",
+                    "payload": {
+                        "id": "codex-sub-1",
+                        "cwd": proj,
+                        "agent_nickname": "Indexer Explorer",
+                        "source": {
+                            "subagent": {
+                                "thread_spawn": {
+                                    "parent_thread_id": "codex-lead-root"
+                                }
+                            }
+                        }
+                    }
+                }),
+                json!({
+                    "type": "message",
+                    "payload": {"role": "assistant", "text": "codex_thread_spawn_lineage_marker"}
+                }),
+            ),
+        )
+        .unwrap();
+
+        // 2. Parentless Guardian review (`source: {"subagent": {"other": "guardian"}}`)
+        fs::write(
+            sessions.join("rollout-guardian-orphan.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "type": "session_meta",
+                    "payload": {
+                        "id": "codex-guardian-orphan",
+                        "cwd": proj,
+                        "name": "Guardian review",
+                        "source": {
+                            "subagent": {
+                                "other": "guardian"
+                            }
+                        }
+                    }
+                }),
+                json!({
+                    "type": "message",
+                    "payload": {"role": "assistant", "text": "codex_parentless_guardian_marker"}
+                }),
+            ),
+        )
+        .unwrap();
+
+        // 3. `thread_source: "guardian_review"` subagent marker without parent
+        fs::write(
+            sessions.join("rollout-thread-source-guardian.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "type": "session_meta",
+                    "payload": {
+                        "id": "codex-ts-guardian",
+                        "cwd": proj,
+                        "thread_source": "guardian_review"
+                    }
+                }),
+                json!({
+                    "type": "message",
+                    "payload": {"role": "assistant", "text": "codex_thread_source_guardian_marker"}
+                }),
+            ),
+        )
+        .unwrap();
+
+        let sources = TranscriptSources {
+            cache_dir,
+            state_dir,
+            desktop_dir,
+            home: None,
+            codex_home: Some(codex_home),
+        };
+
+        let spawn_hits = search(
+            &sources,
+            &[],
+            &TranscriptSearchQuery {
+                query: "codex_thread_spawn_lineage_marker".into(),
+                project: Some(proj.clone()),
+                limit: Some(10),
+                ..Default::default()
+            },
+            Some(std::slice::from_ref(&proj)),
+            std::slice::from_ref(&proj),
+        );
+        assert_eq!(spawn_hits.len(), 1);
+        assert_eq!(spawn_hits[0].thread_id, "codex-sub-1");
+        assert_eq!(
+            spawn_hits[0].parent_thread_id.as_deref(),
+            Some("codex-lead-root")
+        );
+        assert!(!spawn_hits[0].worker);
+        assert_eq!(spawn_hits[0].title, "Indexer Explorer");
+
+        for (query_str, expected_id) in [
+            ("codex_parentless_guardian_marker", "codex-guardian-orphan"),
+            ("codex_thread_source_guardian_marker", "codex-ts-guardian"),
+        ] {
+            let g_hits = search(
+                &sources,
+                &[],
+                &TranscriptSearchQuery {
+                    query: query_str.into(),
+                    project: Some(proj.clone()),
+                    limit: Some(10),
+                    ..Default::default()
+                },
+                Some(std::slice::from_ref(&proj)),
+                std::slice::from_ref(&proj),
+            );
+            assert_eq!(g_hits.len(), 1);
+            assert_eq!(g_hits[0].thread_id, expected_id);
+            assert_eq!(g_hits[0].parent_thread_id, None);
+            assert!(
+                g_hits[0].worker,
+                "parentless guardian / subagent {expected_id} must set worker = true so it is not grouped as an independent lead"
+            );
+        }
+    }
+
+    #[test]
+    fn path_queries_match_multi_segment_file_paths_and_highlight_snippets_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let cache_dir = root.join("cache");
+        let state_dir = root.join("state");
+        let desktop_dir = root.join("desktop");
+        let codex_home = root.join("codex");
+        let proj = root.join("proj");
+        let sessions = codex_home.join("sessions/2026/12/31");
+        for dir in [&cache_dir, &state_dir, &desktop_dir, &sessions, &proj] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let long_intro =
+            "The desktop app happened to load src/main.rs earlier during startup checks. "
+                .repeat(6);
+        fs::write(
+            sessions.join("rollout-paths.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "type": "session_meta",
+                    "payload": {"id": "path-hit-1", "cwd": proj, "name": "Fix hook and search paths"}
+                }),
+                json!({
+                    "type": "message",
+                    "payload": {
+                        "role": "assistant",
+                        "text": format!(
+                            "{long_intro}Patched app/ox-host/src/engine.rs:2746 and updated tokenizer in src/transcript_index.rs for path queries."
+                        )
+                    }
+                }),
+            ),
+        )
+        .unwrap();
+
+        fs::write(
+            sessions.join("rollout-scattered.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "type": "session_meta",
+                    "payload": {"id": "scattered-2", "cwd": proj, "name": "Scattered words"}
+                }),
+                json!({
+                    "type": "message",
+                    "payload": {
+                        "role": "assistant",
+                        "text": "The app uses ox-host crate where src holds the engine loop."
+                    }
+                }),
+            ),
+        )
+        .unwrap();
+
+        let sources = TranscriptSources {
+            cache_dir,
+            state_dir,
+            desktop_dir,
+            home: None,
+            codex_home: Some(codex_home),
+        };
+
+        // 1. Multi-segment path query `app/ox-host/src/engine` matches and ranks contiguous path first!
+        let engine_hits = search(
+            &sources,
+            &[],
+            &TranscriptSearchQuery {
+                query: "app/ox-host/src/engine".into(),
+                project: Some(proj.clone()),
+                limit: Some(10),
+                ..Default::default()
+            },
+            Some(std::slice::from_ref(&proj)),
+            std::slice::from_ref(&proj),
+        );
+        assert!(!engine_hits.is_empty());
+        assert_eq!(engine_hits[0].thread_id, "path-hit-1");
+        assert!(
+            engine_hits[0].snippet.contains("app/ox-host/src/engine"),
+            "snippet must center on the matched path rather than early 'app'/'src' tokens: {:?}",
+            engine_hits[0].snippet
+        );
+        let highlighted_engine: Vec<&str> = engine_hits[0]
+            .highlights
+            .iter()
+            .map(|sp| &engine_hits[0].snippet[sp.start..sp.end])
+            .collect();
+        assert!(
+            highlighted_engine
+                .iter()
+                .any(|s| s.starts_with("app/ox-host/src/engine")),
+            "expected contiguous path highlight in {highlighted_engine:?}"
+        );
+
+        // 2. Path with extension `src/transcript_index.rs` matches and highlights cleanly!
+        let idx_hits = search(
+            &sources,
+            &[],
+            &TranscriptSearchQuery {
+                query: "src/transcript_index.rs".into(),
+                project: Some(proj.clone()),
+                limit: Some(10),
+                ..Default::default()
+            },
+            Some(std::slice::from_ref(&proj)),
+            std::slice::from_ref(&proj),
+        );
+        assert_eq!(idx_hits.len(), 1);
+        assert_eq!(idx_hits[0].thread_id, "path-hit-1");
+        assert!(
+            idx_hits[0].snippet.contains("src/transcript_index.rs"),
+            "snippet must contain src/transcript_index.rs, got {:?}",
+            idx_hits[0].snippet
+        );
+        let highlighted_idx: Vec<&str> = idx_hits[0]
+            .highlights
+            .iter()
+            .map(|sp| &idx_hits[0].snippet[sp.start..sp.end])
+            .collect();
+        assert!(
+            highlighted_idx.contains(&"src/transcript_index.rs"),
+            "expected full src/transcript_index.rs highlight in {highlighted_idx:?}"
         );
     }
 }

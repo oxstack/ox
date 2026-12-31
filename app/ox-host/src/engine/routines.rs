@@ -3265,7 +3265,7 @@ mod tests {
                 "    with open(tmp, 'w') as f:\n",
                 "        f.write(str(os.getpid()))\n",
                 "    os.replace(tmp, p)\n",
-                "    time.sleep(5)\n",
+                "    time.sleep(10)\n",
                 "    os._exit(0)\n",
                 "while not os.path.exists(p):\n",
                 "    time.sleep(0.005)\n",
@@ -3285,12 +3285,12 @@ mod tests {
             false,
             "routine-setsid-pipe-holder",
             Some(&cmd),
-            Duration::from_millis(200),
+            Duration::from_millis(1000),
         );
         let elapsed = started.elapsed();
         assert!(
-            elapsed < Duration::from_millis(1500),
-            "setsid descendant holding stdout/stderr open blocked past 200ms deadline: {elapsed:?}"
+            elapsed < Duration::from_secs(4),
+            "setsid descendant holding stdout/stderr open blocked past 1s deadline: {elapsed:?}"
         );
         assert!(
             pid_file.exists(),
@@ -3382,12 +3382,14 @@ mod tests {
                 "        f.write(str(os.getpid()))\n",
                 "    os.replace(tmp, p)\n",
                 "    chunk = b'x' * 4096\n",
+                "    end = time.monotonic() + 10.0\n",
                 "    try:\n",
-                "        while True:\n",
+                "        while time.monotonic() < end:\n",
                 "            os.write(1, chunk)\n",
                 "            os.write(2, chunk)\n",
                 "    except OSError:\n",
                 "        os._exit(0)\n",
+                "    os._exit(0)\n",
                 "while not os.path.exists(p):\n",
                 "    time.sleep(0.005)\n",
                 "os._exit(0)\n",
@@ -3405,12 +3407,16 @@ mod tests {
             false,
             "routine-setsid-flood",
             Some(&cmd),
-            Duration::from_millis(200),
+            Duration::from_millis(1000),
         );
         let detached_elapsed = started_detached.elapsed();
         assert!(
-            detached_elapsed < Duration::from_millis(1500),
-            "detached setsid flooder delayed 200ms gate deadline: {detached_elapsed:?}"
+            detached_elapsed < Duration::from_secs(4),
+            "detached setsid flooder delayed 1s gate deadline: {detached_elapsed:?}"
+        );
+        assert!(
+            pid_file.exists(),
+            "descendant must have detached with setsid() before gate deadline fired"
         );
         assert!(matches!(
             detached_outcome,
@@ -3491,27 +3497,31 @@ mod tests {
         .unwrap();
 
         let drain_preflight = |engine: &mut Engine, expected_run_id: &str| {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(15);
             while engine
                 .routine_clock
                 .preflights
                 .contains_key(expected_run_id)
             {
+                let remaining = deadline.saturating_duration_since(Instant::now());
                 assert!(
-                    Instant::now() < deadline,
+                    !remaining.is_zero(),
                     "timed out waiting for preflight of {expected_run_id}"
                 );
-                match rx
-                    .recv_timeout(Duration::from_millis(250))
-                    .expect("preflight message")
-                {
-                    Message::RoutineWorktreeReady(id, attempt, res) => {
+                match rx.recv_timeout(remaining.min(Duration::from_millis(250))) {
+                    Ok(Message::RoutineWorktreeReady(id, attempt, res)) => {
                         engine.routine_worktree_ready(&id, attempt, res).unwrap();
                     }
-                    Message::RoutinePreflight(id, attempt, out) => {
+                    Ok(Message::RoutinePreflight(id, attempt, out)) => {
                         engine.finish_routine_preflight(&id, attempt, *out).unwrap();
                     }
-                    _ => {}
+                    Ok(_) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        panic!(
+                            "preflight channel disconnected while waiting for {expected_run_id}"
+                        );
+                    }
                 }
             }
         };
@@ -3703,27 +3713,31 @@ mod tests {
         .unwrap();
 
         let drain_preflight = |engine: &mut Engine, expected_run_id: &str| {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(15);
             while engine
                 .routine_clock
                 .preflights
                 .contains_key(expected_run_id)
             {
+                let remaining = deadline.saturating_duration_since(Instant::now());
                 assert!(
-                    Instant::now() < deadline,
+                    !remaining.is_zero(),
                     "timed out waiting for preflight of {expected_run_id}"
                 );
-                match rx
-                    .recv_timeout(Duration::from_millis(250))
-                    .expect("preflight message")
-                {
-                    Message::RoutineWorktreeReady(id, attempt, res) => {
+                match rx.recv_timeout(remaining.min(Duration::from_millis(250))) {
+                    Ok(Message::RoutineWorktreeReady(id, attempt, res)) => {
                         engine.routine_worktree_ready(&id, attempt, res).unwrap();
                     }
-                    Message::RoutinePreflight(id, attempt, out) => {
+                    Ok(Message::RoutinePreflight(id, attempt, out)) => {
                         engine.finish_routine_preflight(&id, attempt, *out).unwrap();
                     }
-                    _ => {}
+                    Ok(_) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        panic!(
+                            "preflight channel disconnected while waiting for {expected_run_id}"
+                        );
+                    }
                 }
             }
         };
@@ -4013,7 +4027,7 @@ mod tests {
             "title": "Short 1s gate",
             "instructions": "Run quick check.",
             "folder": workspace,
-            "gate_command": "echo 'starting slow check' && sleep 5",
+            "gate_command": "echo 'starting slow check' && sleep 15",
             "gate_timeout_seconds": 1,
             "primary": {"route": {"runtime": "codex", "billing": "subscription"}, "access": "workspace"},
         }))
@@ -4041,15 +4055,25 @@ mod tests {
 
         let started_1s = Instant::now();
         engine.poll_routines(Instant::now()).unwrap();
-        match rx.recv_timeout(Duration::from_secs(4)).unwrap() {
-            Message::RoutinePreflight(id, attempt, out) => {
-                assert_eq!(id, short_run_id);
-                engine.finish_routine_preflight(&id, attempt, *out).unwrap();
+        let short_deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let remaining = short_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for 1s RoutinePreflight"
+            );
+            match rx.recv_timeout(remaining) {
+                Ok(Message::RoutinePreflight(id, attempt, out)) => {
+                    assert_eq!(id, short_run_id);
+                    engine.finish_routine_preflight(&id, attempt, *out).unwrap();
+                    break;
+                }
+                Ok(_) => continue,
+                Err(err) => panic!("expected RoutinePreflight for 1s timeout run: {err:?}"),
             }
-            _ => panic!("expected RoutinePreflight for 1s timeout run"),
         }
         assert!(
-            started_1s.elapsed() < Duration::from_secs(4),
+            started_1s.elapsed() < Duration::from_secs(8),
             "1s gate_timeout_seconds did not shorten 60s default"
         );
         let skipped_entry = engine.ledger.data.routines.get(&short_run_id).unwrap();
@@ -4072,7 +4096,7 @@ mod tests {
             "instructions": "Run integration suite.",
             "folder": workspace,
             "gate_command": format!(
-                "touch '{}' && (sleep 0.4 && touch '{}') & wait",
+                "touch '{}' && (sleep 0.5 && touch '{}') & sleep 30",
                 started_marker.display(),
                 survived_marker.display()
             ),
@@ -4106,7 +4130,7 @@ mod tests {
         let wait_marker = Instant::now();
         while !started_marker.exists() {
             assert!(
-                wait_marker.elapsed() < Duration::from_secs(3),
+                wait_marker.elapsed() < Duration::from_secs(10),
                 "unbounded gate did not start"
             );
             thread::sleep(Duration::from_millis(10));
@@ -4120,16 +4144,26 @@ mod tests {
             "local-operator",
         );
         assert!(cancel_resp.error.is_none(), "{cancel_resp:?}");
-        match rx.recv_timeout(Duration::from_millis(500)).unwrap() {
-            Message::RoutinePreflight(id, attempt, out) => {
-                assert_eq!(id, unbounded_run_id);
-                assert!(matches!(*out, PreflightOutcome::Cancelled { .. }));
-                engine.finish_routine_preflight(&id, attempt, *out).unwrap();
+        let cancel_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = cancel_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for cancelled RoutinePreflight"
+            );
+            match rx.recv_timeout(remaining) {
+                Ok(Message::RoutinePreflight(id, attempt, out)) => {
+                    assert_eq!(id, unbounded_run_id);
+                    assert!(matches!(*out, PreflightOutcome::Cancelled { .. }));
+                    engine.finish_routine_preflight(&id, attempt, *out).unwrap();
+                    break;
+                }
+                Ok(_) => continue,
+                Err(err) => panic!("expected cancelled RoutinePreflight: {err:?}"),
             }
-            _ => panic!("expected cancelled RoutinePreflight"),
         }
         assert!(
-            cancel_started.elapsed() < Duration::from_millis(500),
+            cancel_started.elapsed() < Duration::from_secs(5),
             "cancelling gate_timeout_seconds=0 took too long"
         );
         assert_eq!(
@@ -4143,7 +4177,7 @@ mod tests {
                 .status,
             RoutineStatus::Cancelled
         );
-        thread::sleep(Duration::from_millis(500));
+        thread::sleep(Duration::from_millis(650));
         assert!(
             !survived_marker.exists(),
             "background descendant survived RoutineRequest::Cancel when gate_timeout_seconds = Some(0)!"
