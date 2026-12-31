@@ -67,6 +67,8 @@
     cell.contentConfiguration = content;
     cell.isAccessibilityElement = YES;
     cell.accessibilityTraits = UIAccessibilityTraitStaticText;
+    cell.accessibilityValue = [NSString stringWithFormat:@"Message %ld of %ld",
+        (long)indexPath.row + 1, (long)[tableView numberOfRowsInSection:indexPath.section]];
     cell.accessibilityLabel = content.secondaryText.length
         ? [NSString stringWithFormat:@"%@. %@", content.text, content.secondaryText]
         : content.text;

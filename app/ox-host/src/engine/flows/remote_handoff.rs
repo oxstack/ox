@@ -85,6 +85,7 @@ impl Engine {
             return Err(io::Error::other(reason));
         }
         self.preparing.push(Preparing {
+            checkpoint: None,
             export_to: Some((
                 target_host,
                 uuid::Uuid::parse_str(key).unwrap_or_else(|_| uuid::Uuid::new_v4()),

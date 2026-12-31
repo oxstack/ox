@@ -19,6 +19,7 @@ pub(super) enum Activation {
         packet: Box<ox_desk_core::handoff::HandoffTransfer>,
     },
     Handoff {
+        checkpoint: Option<(String, wire::CheckpointOperation)>,
         client: u64,
         key: String,
         start: HandoffStart,
@@ -443,6 +444,7 @@ impl Engine {
                     client: owner,
                     key,
                     mut start,
+                    checkpoint,
                 },
                 answer,
             ) => {
@@ -454,7 +456,7 @@ impl Engine {
                     request: format!("{}{job}", crate::yolo::PREFIX),
                     device: format!("client-{client}"),
                 };
-                self.start_handoff_checked(owner, &key, scope, start, Some(approval))
+                self.start_handoff_checked(owner, &key, scope, start, Some(approval), checkpoint)
             }
         }
     }

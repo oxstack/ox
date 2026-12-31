@@ -228,6 +228,7 @@ impl Asking {
 
 /// A handoff waiting for its source's older history to load.
 struct Preparing {
+    checkpoint: Option<(String, wire::CheckpointOperation)>,
     export_to: Option<(String, uuid::Uuid)>,
     source: Scope,
     start: HandoffStart,
@@ -504,7 +505,8 @@ fn trim_allocator() {
 
 fn action_thread(action: &Action) -> Option<&str> {
     match action {
-        Action::QueuePrompt(id, _)
+        Action::Checkpoint(id, ..)
+        | Action::QueuePrompt(id, _)
         | Action::EditQueuedPrompt(id, ..)
         | Action::ReorderQueuedPrompt(id, ..)
         | Action::RemoveQueuedPrompt(id, _)
@@ -600,6 +602,7 @@ pub(crate) struct Engine {
     host_queries: HashMap<PathBuf, Vec<HostQuery>>,
     in_flows: bool,
     draining: Option<Instant>,
+    checkpoints: crate::worktrees::checkpoints::History,
     state_dir: PathBuf,
     host_dir: PathBuf,
     session_owner: Option<(
@@ -774,6 +777,7 @@ impl Engine {
             host_queries: Default::default(),
             in_flows: false,
             draining: None,
+            checkpoints: Default::default(),
             state_dir: dir.to_owned(),
             host_dir: host_dir.to_owned(),
             session_owner: if std::env::current_exe()
@@ -1346,6 +1350,8 @@ impl Engine {
                 ]
                 .map(str::to_owned)
                 .into();
+                capabilities.push(wire::TURN_CHECKPOINTS.into());
+                capabilities.push(wire::OUTBOX_DEDUPE.into());
                 capabilities.push(wire::PROMPT_QUEUE_CAPABILITY.into());
                 capabilities.push("worker_inventory".into());
                 capabilities.push("worker_codex_subscription".into());
@@ -1741,12 +1747,22 @@ impl Engine {
                             thread::Builder::new()
                                 .name("ox-git-diff".into())
                                 .spawn(move || {
-                                    let view = crate::worktrees::read_git_diff(
-                                        &scope.project,
-                                        &request,
-                                        targets,
-                                        &policy,
-                                    );
+                                    let view = if let (
+                                        Some(owner),
+                                        wire::GitDiffScope::Checkpoint { turn },
+                                    ) = (&thread, &request)
+                                    {
+                                        crate::worktrees::checkpoints::inspect(
+                                            &scope, owner, turn, &policy,
+                                        )
+                                    } else {
+                                        crate::worktrees::read_git_diff(
+                                            &scope.project,
+                                            &request,
+                                            targets,
+                                            &policy,
+                                        )
+                                    };
                                     let frame = Server::GitDiff {
                                         id: key,
                                         scope,
@@ -3108,6 +3124,9 @@ impl Engine {
             }
         }
         let mut state = store.host_snapshot(scope);
+        for row in &mut state.sessions {
+            self.checkpoints.project(&self.state_dir, scope, row);
+        }
         restore(&mut state.sessions, &recovered);
         let mut changes = vec![
             Change::State {
@@ -3431,6 +3450,18 @@ impl Engine {
         match action {
             Action::EndSession(thread) => return self.end_thread(scope, &thread, false),
             Action::ForceEndSession(thread) => return self.end_thread(scope, &thread, true),
+            Action::Checkpoint(source, turn, op) => {
+                let model = match &scope.route.billing {
+                    ox_desk_core::runtime::Billing::Api(alias) => Some(alias.clone()),
+                    _ => None,
+                };
+                let start = ox_desk_core::handoff::HandoffStart {
+                    source, model, runtime: scope.route.runtime, host: None,
+                    mode: Default::default(), yolo_confirmed: false,
+                    request: "Resume from the supplied checkpoint history. Wait for my next instruction without changing files.".into(),
+                };
+                return self.start_handoff_checked(id, key, scope, start, None, Some((turn, op)));
+            }
             Action::StartHandoff(start) => return self.start_handoff(id, key, scope, start),
             Action::YoloGrant(session, on) => return self.set_grant(scope, &session, on),
             Action::LinkedShellGrant(session, on) => {
@@ -3694,6 +3725,32 @@ impl Engine {
             Some((prompt, batch)) => (prompt, Some(batch)),
             None => (action, None),
         };
+        if !running
+            && matches!(
+                action,
+                Action::SendText(..) | Action::SendImages(..) | Action::Submit(..)
+            )
+        {
+            let owner = action_thread(&action);
+            let previous = owner
+                .and_then(|id| live.store.last_result(id))
+                .map(|r| r.turn.clone());
+            let summary = match &action {
+                Action::SendText(_, s) | Action::SendImages(_, s, _) => s.as_str(),
+                _ => live.store.draft(owner),
+            };
+            self.checkpoints.begin(
+                scope,
+                owner.map(str::to_owned),
+                previous,
+                summary,
+                &crate::worktrees::GitDiffPolicy {
+                    state_dir: self.state_dir.clone(),
+                    codex_home: self.config.codex_home.clone(),
+                    allow_outside_workspace: false,
+                },
+            );
+        }
         let antigravity_images = scope.route.runtime == Runtime::Antigravity
             && matches!(&action, Action::SendImages(_, _, images) if images.iter().any(|image| matches!(image, ox_desk_core::mentions::ImageInput::Clipboard(..))));
         let sent = if let Some((move_id, native, request)) = first_moved_input {
@@ -3973,6 +4030,9 @@ impl Engine {
             live.terminal = None;
         }
         let opened = live.store.take_opened();
+        if let Some(id) = &opened {
+            self.checkpoints.opened(scope, id);
+        }
         if let (Some(thread), Some((owners, slot))) = (&opened, &self.session_owner) {
             owners.ensure_writer(scope, thread, *slot)?;
         }
@@ -4272,6 +4332,7 @@ impl Engine {
         let mut changes = live
             .store
             .host_project_rows(&dirty, &mut live.state, |row| {
+                self.checkpoints.project(&self.state_dir, scope, row);
                 let messages = self.ledger.data.worker_notices.outgoing(scope, &row.id);
                 if !messages.is_null() {
                     row.detail["session_messages"] = messages;

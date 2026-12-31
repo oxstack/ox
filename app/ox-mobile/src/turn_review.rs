@@ -224,6 +224,8 @@ enum LineSelection {
 pub(crate) struct State {
     pub binding: Binding,
     pub scope: ReviewScope,
+    pub checkpoint: Option<String>,
+    pub inspecting: bool,
     pub branch_base: Option<String>,
     pub worker_job: Option<String>,
     instance: Uuid,
@@ -243,6 +245,8 @@ impl State {
         Self {
             binding,
             scope: ReviewScope::Turn,
+            checkpoint: None,
+            inspecting: false,
             branch_base: None,
             worker_job: None,
             instance: Uuid::new_v4(),
@@ -258,6 +262,7 @@ impl State {
     }
 
     pub(crate) fn set_scope(&mut self, scope: ReviewScope) {
+        self.inspecting = false;
         if self.scope != scope {
             self.scope = scope;
             self.instance = Uuid::new_v4();
@@ -271,6 +276,10 @@ impl State {
     pub(crate) fn git_diff_request(&self) -> Option<GitDiffScope> {
         match self.scope {
             ReviewScope::Turn => None,
+            ReviewScope::Uncommitted if self.inspecting => self
+                .checkpoint
+                .clone()
+                .map(|turn| GitDiffScope::Checkpoint { turn }),
             ReviewScope::Uncommitted => Some(GitDiffScope::Uncommitted),
             ReviewScope::Branch => Some(GitDiffScope::Branch {
                 base: self.branch_base.clone(),

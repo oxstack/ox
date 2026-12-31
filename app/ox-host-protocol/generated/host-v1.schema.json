@@ -237,6 +237,31 @@
         {
           "additionalProperties": false,
           "properties": {
+            "checkpoint": {
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "$ref": "#/$defs/CheckpointOperation"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "checkpoint"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "read_git_diff": {
               "maxItems": 2,
               "minItems": 2,
@@ -1452,6 +1477,37 @@
           "required": [
             "kind",
             "thread"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "CheckpointOperation": {
+      "oneOf": [
+        {
+          "enum": [
+            "fork",
+            "conversation"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "restore": {
+              "properties": {
+                "allow_shared": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "allow_shared"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "restore"
           ],
           "type": "object"
         }
@@ -2691,6 +2747,22 @@
     "GitDiffScope": {
       "description": "Which Git diff a client requests from the host for the subscribed checkout or lead.",
       "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "checkpoint",
+              "type": "string"
+            },
+            "turn": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "turn"
+          ],
+          "type": "object"
+        },
         {
           "description": "Working tree + staged changes vs `HEAD`, plus bounded untracked file summaries.",
           "properties": {

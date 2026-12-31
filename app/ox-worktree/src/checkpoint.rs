@@ -1,0 +1,155 @@
+//! Working-tree snapshots. The caller supplies an isolated index and bounded Git runner.
+use std::{
+    fs, io,
+    path::{Component, Path},
+    time::{Duration, Instant},
+};
+
+pub struct Checkout<'a> {
+    pub root: &'a Path,
+    pub index: &'a Path,
+    pub deadline: Instant,
+    pub run: Runner,
+    pub protected: &'a dyn Fn(&Path) -> bool,
+}
+pub type Runner = fn(&Path, &Path, &[&str], Duration) -> io::Result<Vec<u8>>;
+pub struct Snapshot {
+    pub oid: String,
+    pub dirty: bool,
+}
+impl Checkout<'_> {
+    pub fn git(&self, args: &[&str]) -> io::Result<String> {
+        let remaining = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| io::Error::other("Git checkpoint timed out"))?;
+        String::from_utf8((self.run)(self.root, self.index, args, remaining)?)
+            .map(|v| v.trim_end_matches('\n').to_owned())
+            .map_err(io::Error::other)
+    }
+    fn path(&self, name: &str) -> io::Result<std::path::PathBuf> {
+        let mut path = self.root.to_owned();
+        for part in Path::new(name).components() {
+            let Component::Normal(part) = part else {
+                return Err(io::Error::other("Invalid checkpoint path"));
+            };
+            path.push(part);
+            if part == ".git"
+                || part == ".worktrees"
+                || path.is_symlink()
+                || (self.protected)(&path)
+            {
+                return Err(io::Error::other("Protected path in checkpoint"));
+            }
+        }
+        Ok(path)
+    }
+    pub fn verify_root(&self) -> io::Result<()> {
+        if !self.root.join(".git").exists()
+            || self.root.canonicalize()? != self.root
+            || Path::new(&self.git(&["rev-parse", "--show-toplevel"])?) != self.root
+        {
+            return Err(io::Error::other("Checkpoints require the repository root"));
+        }
+        Ok(())
+    }
+    pub fn snapshot(&self) -> io::Result<Snapshot> {
+        self.verify_root()?;
+        let head = self.git(&["rev-parse", "--verify", "HEAD^{commit}"])?;
+        self.git(&["read-tree", &head])?;
+        let status = self.git(&[
+            "status",
+            "--porcelain=v1",
+            "--no-renames",
+            "-z",
+            "--untracked-files=all",
+        ])?;
+        if status.is_empty() {
+            return Ok(Snapshot {
+                oid: head,
+                dirty: false,
+            });
+        }
+        let mut total = 0;
+        let mut names = Vec::new();
+        for entry in status.split_terminator('\0') {
+            let name = entry
+                .get(3..)
+                .ok_or_else(|| io::Error::other("Invalid Git status"))?;
+            // Git reports linked worktrees as untracked directories when
+            // the project has no .worktrees entry in its ignore file.
+            if name.starts_with(".worktrees/") {
+                continue;
+            }
+            let path = self.path(name)?;
+            match fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    if !meta.is_file()
+                        || meta.len() > 8 * 1024 * 1024
+                        || total + meta.len() > 32 * 1024 * 1024
+                    {
+                        return Err(io::Error::other(
+                            "Checkpoint exceeds capture limits or includes a nested checkout",
+                        ));
+                    }
+                    total += meta.len();
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            names.push(name)
+        }
+        if names.is_empty() {
+            return Ok(Snapshot {
+                oid: head,
+                dirty: false,
+            });
+        }
+        for chunk in names.chunks(32) {
+            let mut args = vec!["add", "-A", "--"];
+            args.extend_from_slice(chunk);
+            self.git(&args)?;
+        }
+        let tree = self.git(&["write-tree"])?;
+        let oid = self.git(&[
+            "commit-tree",
+            &tree,
+            "-p",
+            &head,
+            "-m",
+            "OX turn checkpoint",
+        ])?;
+        Ok(Snapshot { oid, dirty: true })
+    }
+    /// The private index contains the current snapshot, including untracked files.
+    /// Only touch paths in the delta. Never replace an ignored file.
+    pub fn restore(&self, current: &str, target: &str) -> io::Result<()> {
+        self.verify_root()?;
+        let changes = self.git(&[
+            "diff",
+            "--no-renames",
+            "--name-status",
+            "-z",
+            current,
+            target,
+        ])?;
+        let mut fields = changes.split_terminator('\0');
+        let mut paths = Vec::new();
+        while let Some(status) = fields.next() {
+            let name = fields
+                .next()
+                .ok_or_else(|| io::Error::other("Missing Git path"))?;
+            let path = self.path(name)?;
+            if status == "A" && path.try_exists()? || path.is_dir() {
+                return Err(io::Error::other("Restore would overwrite uncaptured files"));
+            }
+            paths.push(name);
+        }
+        for chunk in paths.chunks(32) {
+            let mut args = vec!["restore", "--worktree", "--source", target, "--"];
+            args.extend_from_slice(chunk);
+            self.git(&args)?;
+        }
+        Ok(())
+    }
+}

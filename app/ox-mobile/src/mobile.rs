@@ -517,6 +517,7 @@ pub(crate) struct Mobile {
     // Read on the event loop. Android must call Java from the native stack.
     phone_motion_allowed: Option<bool>,
     queue_next: bool,
+    allow_shared_checkout_rewind: bool,
     enter_key: EnterKey,
     enter_key_back: Screen,
     conversation_back: Screen,
@@ -1168,6 +1169,7 @@ impl Mobile {
             confirm_host_removal,
             phone_motion_allowed,
             queue_next: preferences::queue_next(),
+            allow_shared_checkout_rewind: preferences::allow_shared_checkout_rewind(),
             enter_key,
             enter_key_back: Screen::Pair,
             conversation_back: Screen::Sessions,
@@ -1769,6 +1771,31 @@ impl Mobile {
         storage.flush();
     }
 
+    fn persist_outbox(&mut self, action: &Action) -> io::Result<()> {
+        let (owner, queue) = match action {
+            Action::QueuePrompt(id, p) => (Some(id.as_str()), Some(p.clone())),
+            Action::Submit(id) => (id.as_deref(), None),
+            _ => return Ok(()),
+        };
+        let (Some(storage), Some(scope), Some(session)) =
+            (&self.draft_storage, &self.scope, &mut self.session)
+        else {
+            return Ok(());
+        };
+        let store = &mut session.store;
+        let nonce = getrandom::u64().map_err(io::Error::other)?;
+        let Some(entry) = store.prepare_outbox(owner, nonce, queue) else {
+            return Ok(());
+        };
+        let mut sends = store.unconfirmed_sends();
+        sends.retain(|s| s.thread != entry.thread || s.text != entry.text);
+        sends.push(entry);
+        let mut drafts = store.unsent_drafts();
+        drafts.retain(|(o, _)| o.as_deref() != owner);
+        storage.flush();
+        storage.write_before_send(scope, drafts, store.applied_restores(), sends)
+    }
+
     fn begin_new_draft(&mut self) {
         self.creating = true;
         if let Some(store) = self.store_mut() {
@@ -2200,11 +2227,11 @@ impl Mobile {
             .is_some_and(|preview| preview.is_shown());
         let opted_in = self.preview.is_some();
         let caption = if showing {
-            "Showing this open conversation's status. Not saved; iOS Settings can turn Live Activities off."
+            "Live Activity is on for this thread. Not saved. Manage Live Activities in iOS Settings."
         } else if opted_in {
             "Tracking this open conversation. The lock screen updates when it runs."
         } else {
-            "Show this open conversation's running or approval status. Not saved."
+            "Use a Live Activity to see progress and approval requests on the lock screen. Not saved."
         };
         Some(
             column()
@@ -2219,6 +2246,11 @@ impl Mobile {
                         },
                     )
                     .w_full()
+                    .accessibility_label(if opted_in {
+                        "Stop Live Activity for this thread"
+                    } else {
+                        "Start Live Activity for this thread"
+                    })
                     .on_click(
                         cx.listener(|app, _, window, cx| app.toggle_live_activity(window, cx)),
                     ),
@@ -5650,7 +5682,12 @@ impl Mobile {
     }
 
     fn can_submit(&self) -> bool {
-        self.can_compose_turn() && !self.attachment_on_its_way()
+        (self.can_compose_turn()
+            || self.draft_storage.is_some()
+                && self
+                    .store()
+                    .is_some_and(|s| s.can_save_offline(self.owner())))
+            && !self.attachment_on_its_way()
     }
 
     /// Slash commands the phone can run from the conversation itself. The
@@ -6013,6 +6050,10 @@ impl Mobile {
         self.submit_as(self.queue_next, w, cx);
     }
     fn submit_as(&mut self, queue: bool, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "android")]
+        if self.android_composing {
+            return;
+        }
         if self.attachment_on_its_way() {
             return;
         }
@@ -6027,6 +6068,42 @@ impl Mobile {
             {
                 self.action(action, window, cx);
             }
+            return;
+        }
+        if store.can_save_offline(owner.as_deref()) {
+            if self.draft_storage.is_none() {
+                return;
+            }
+            let action = if let Some(id) = owner.as_deref()
+                && store.was_running(id)
+                && (queue || !store.can_steer(id))
+                && store.has_capability(id, ox_desk_core::host_protocol::PROMPT_QUEUE_CAPABILITY)
+            {
+                let Some(mut prompt) = store.offline_prompt(id) else {
+                    return;
+                };
+                prompt.id = uuid::Uuid::new_v4().to_string();
+                Action::QueuePrompt(id.into(), prompt)
+            } else {
+                Action::Submit(owner.clone())
+            };
+            if let Err(e) = self.persist_outbox(&action) {
+                if let Some(s) = self.store_mut() {
+                    s.clear_prepared();
+                }
+                self.failure(e, cx);
+                return;
+            }
+            let queue = if let Action::QueuePrompt(_, p) = action {
+                Some(p)
+            } else {
+                None
+            };
+            if let Some(s) = self.store_mut() {
+                s.hold_offline(owner.as_deref(), queue);
+            }
+            self.refresh_conversation(window, cx);
+            cx.notify();
             return;
         }
         let draft = store.draft(owner.as_deref());
@@ -6073,12 +6150,19 @@ impl Mobile {
                 };
                 action
             }
-            None => {
-                self.persist_send(owner.as_deref());
-                Action::Submit(owner)
-            }
+            None => Action::Submit(owner),
         };
+        if let Err(error) = self.persist_outbox(&action) {
+            if let Some(store) = self.store_mut() {
+                store.clear_prepared();
+            }
+            self.failure(error, cx);
+            return;
+        }
         let sent = self.action(action, window, cx);
+        if let Some(store) = self.store_mut() {
+            store.clear_prepared();
+        }
         // A refused send put the draft back in memory; save it again.
         self.flush_drafts();
         if sent {
@@ -12257,6 +12341,22 @@ impl Mobile {
                     cx.notify();
                 }),
             ))
+            .child(Self::settings_switch(
+                "shared-checkout-rewind",
+                "Allow rewind in shared checkouts",
+                "Restoring files can overwrite changes from other active sessions.",
+                self.allow_shared_checkout_rewind,
+                false,
+                palette,
+                cx.listener(|app, _: &bool, _, cx| {
+                    let next = !app.allow_shared_checkout_rewind;
+                    match preferences::save_shared_restore(next) {
+                        Ok(()) => app.allow_shared_checkout_rewind = next,
+                        Err(e) => app.error = Some(e.to_string()),
+                    }
+                    cx.notify();
+                }),
+            ))
             .child(self.terminal_settings(palette, cx))
             .child(worktree_card)
             .child(security_controls)
@@ -14597,7 +14697,100 @@ impl Mobile {
                             && s.parse_command(owner, s.draft(owner)).is_none()
                     })
                 });
-                view.when(!tools.is_empty() || alternate, |view| {
+                view.when_some(
+                    store.and_then(|s| s.outbox_status(owner)),
+                    |view, (count, uncertain, queued)| {
+                        let offline =
+                            store.is_some_and(|s| matches!(s.state(), Connection::Closed(_)));
+                        let label = format!(
+                            "Outbox {count} - {}",
+                            if uncertain {
+                                if queued {
+                                    "Follow-up delivery uncertain"
+                                } else {
+                                    "Delivery uncertain"
+                                }
+                            } else {
+                                if offline { "Offline" } else { "Pending" }
+                            }
+                        );
+                        view.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(if uncertain {
+                                            palette.warning
+                                        } else {
+                                            palette.muted
+                                        }))
+                                        .id("outbox-status")
+                                        .role(gpui::Role::Label)
+                                        .aria_label(label.clone())
+                                        .child(label),
+                                )
+                                .when(offline && !uncertain, |row| {
+                                    row.child(
+                                        button("cancel-outbox", "Cancel retry")
+                                            .min_h(px(arcade::TOUCH_TARGET))
+                                            .on_click(cx.listener(|app, _, w, cx| {
+                                                let id = app.owner().map(str::to_owned);
+                                                if let Some(s) = app.store_mut() {
+                                                    s.cancel_offline(id.as_deref());
+                                                }
+                                                app.flush_drafts_sync();
+                                                app.refresh_conversation(w, cx);
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .when(uncertain && !offline, |row| {
+                                    row.child(
+                                        button(
+                                            "retry-outbox",
+                                            if queued { "Retry queue" } else { "Retry send" },
+                                        )
+                                        .min_h(px(arcade::TOUCH_TARGET))
+                                        .on_click(
+                                            cx.listener(move |app, _, w, cx| {
+                                                if queued
+                                                    && !app.owner().is_some_and(|id| {
+                                                        app.store().is_some_and(|s| s.can_queue(id))
+                                                    })
+                                                {
+                                                    app.failure(
+                                                    io::Error::other(
+                                                        "The session cannot queue a follow-up now.",
+                                                    ),
+                                                    cx,
+                                                );
+                                                    return;
+                                                }
+                                                app.submit_as(queued, w, cx)
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        button("dismiss-outbox", "Dismiss")
+                                            .min_h(px(arcade::TOUCH_TARGET))
+                                            .on_click(cx.listener(|app, _, _, cx| {
+                                                let id = app.owner().map(str::to_owned);
+                                                if let Some(s) = app.store_mut() {
+                                                    s.dismiss_returned(id.as_deref());
+                                                }
+                                                app.flush_drafts_sync();
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
+                        )
+                    },
+                )
+                .when(!tools.is_empty() || alternate, |view| {
                     view.child(
                         column()
                             .id("composer-tools")
@@ -15131,7 +15324,10 @@ impl Mobile {
                     )
                     .child(
                         decision_btn
-                            .accessibility_label(label)
+                            .accessibility_label(format!(
+                                "Request {position} of {total}. {}. {label}",
+                                ask.title()
+                            ))
                             .disabled(review.is_none() || answering)
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 if let Some(review) = &review
@@ -17460,6 +17656,72 @@ impl Mobile {
             view = view.child(div().flex().flex_wrap().gap_2().children(scope_chips));
         }
 
+        if active_scope == turn_review::ReviewScope::Turn
+            && let Some(store) = self.store()
+        {
+            use ox_desk_core::host_protocol::CheckpointOperation as Op;
+            let points = store.checkpoints(&thread);
+            let st = self.turn_review.as_ref().unwrap();
+            let pick = |at: usize| {
+                let turn = points[at].0.clone();
+                cx.listener(move |app: &mut Self, _: &gpui::ClickEvent, _, cx| {
+                    if let Some(st) = &mut app.turn_review {
+                        st.checkpoint = Some(turn.clone());
+                    }
+                    cx.notify();
+                })
+            };
+            if let Some(i) = points
+                .iter()
+                .position(|(id, _)| Some(id) == st.checkpoint.as_ref())
+            {
+                let (turn, summary) = &points[i];
+                let action = |op| {
+                    let req = Action::Checkpoint(thread.clone(), turn.clone(), op);
+                    cx.listener(move |app: &mut Self, _: &gpui::ClickEvent, w, cx| {
+                        app.action(req.clone(), w, cx);
+                    })
+                };
+                let allow_shared = self.allow_shared_checkout_rewind;
+                view=view.child(column().gap_2()
+                    .child(arcade::status_pill(palette,Tone::Muted,format!("CHECKPOINT {} / {}",i+1,points.len()),cx))
+                    .child(div().min_w_0().truncate().child(summary.clone()))
+                    .child(div().flex().flex_wrap().gap_2()
+                    .when(i+1<points.len(),|row|row.child(button("older-checkpoint","Older").on_click(pick(i+1))))
+                    .when(i>0,|row|row.child(button("newer-checkpoint","Newer").on_click(pick(i-1))))
+                    .child(button("close-checkpoint","Close").on_click(cx.listener(|app,_,_,cx|{if let Some(s)=&mut app.turn_review{s.checkpoint=None;}cx.notify();}))))
+                    .child(button("inspect-checkpoint","Inspect before turn").on_click(cx.listener(|app,_,_,cx|{
+                        if let Some(st)=&mut app.turn_review{
+                            st.set_scope(turn_review::ReviewScope::Uncommitted);
+                            st.inspecting=true;
+                            let owner=st.binding.thread.clone();
+                            if let Some(req)=st.git_diff_request() && let Some(s)=app.store_mut(){let _=s.request_git_diff(Some(owner),req);}
+                        }
+                        cx.notify();
+                    })))
+                    .child(button("fork-checkpoint","Fork into worktree").on_click(action(Op::Fork)))
+                    .child(arcade::banner(palette,Tone::Warning,"REWIND",if allow_shared{"Shared restore enabled. Other sessions can lose edits."}else{"Continue in a new thread. Restore stops if another session shares this checkout."},cx))
+                    .child(button("rewind-chat","Conversation only").on_click(action(Op::Conversation)))
+                    .child(button("rewind-files","Conversation + restore files").danger().on_click(action(Op::Restore{allow_shared}))));
+                if !allow_shared
+                    && store.notice().is_some_and(|n| {
+                        n.contains(ox_desk_core::host_protocol::SHARED_CHECKOUT_WARNING)
+                    })
+                {
+                    view = view.child(
+                        button("confirm-shared-restore", "Restore shared files once")
+                            .danger()
+                            .on_click(action(Op::Restore { allow_shared: true })),
+                    );
+                }
+            } else if !points.is_empty() {
+                let at = points
+                    .iter()
+                    .position(|(t, _)| Some(t) == st.binding.turn.as_ref())
+                    .unwrap_or(0);
+                view = view.child(button("open-checkpoint", "Checkpoint").on_click(pick(at)));
+            }
+        }
         if active_scope != turn_review::ReviewScope::Turn {
             return self.render_mobile_git_review_scope(view, palette, &thread, active_scope, cx);
         }

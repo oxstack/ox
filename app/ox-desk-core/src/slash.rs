@@ -10,6 +10,8 @@ pub struct Capabilities {
     pub methods: Arc<BTreeSet<String>>,
     pub goals: bool,
     pub session_commands: Option<Arc<std::collections::BTreeMap<String, String>>>,
+    #[serde(skip)]
+    pub fork_before_turn: bool,
     pub speed: bool,
     pub models: Arc<HashMap<String, crate::store::routes_thread::ModelInfo>>,
     pub catalog: Arc<HashMap<String, Vec<Tier>>>,
@@ -102,6 +104,10 @@ impl Capabilities {
                     .map(str::to_owned)
             })
             .collect();
+        self.fork_before_turn = self.methods.contains("thread/fork")
+            && schema
+                .pointer("/definitions/ThreadForkParams/properties/beforeTurnId")
+                .is_some();
         self.speed = self.methods.contains("thread/settings/update")
             && schema
                 .pointer("/definitions/ThreadSettingsUpdateParams/properties/serviceTier")

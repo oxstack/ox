@@ -28,7 +28,7 @@ wire_names!(Method {
     Config => "config/read", Models => "model/list", FindFile => "fuzzyFileSearch",
     ThreadStart => "thread/start", Resume => "thread/resume", List => "thread/list",
     Unsubscribe => "thread/unsubscribe", Read => "thread/read", Turns => "thread/turns/list", Settings => "thread/settings/update",
-    Rename => "thread/name/set", Archive => "thread/archive", Fork => "thread/fork",
+    Rename => "thread/name/set", Archive => "thread/archive", Fork => "thread/fork", Rollback => "thread/rollback",
     Compact => "thread/compact/start", GetGoal => "thread/goal/get", SetGoal => "thread/goal/set",
     ClearGoal => "thread/goal/clear", TurnStart => "turn/start", Steer => "turn/steer",
     Interrupt => "turn/interrupt", CallTool => "mcpServer/tool/call",

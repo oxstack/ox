@@ -21,8 +21,8 @@ use std::{
 const VERSION: u32 = 1;
 /// The most sends without an answer kept for one pairing.
 pub const MAX_SENDS: usize = 8;
-/// Room for the most sends even when every byte of their text is escaped.
-const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Include serialized attachments in the mobile outbox.
+const MAX_FILE_BYTES: u64 = 300 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
@@ -86,23 +86,54 @@ impl UnconfirmedFile {
         if self.sends.is_empty() {
             return crate::conversation_drafts::remove(path);
         }
-        crate::state_file::write_json(
-            path,
-            &Saved {
-                version: VERSION,
-                identity: self.identity.clone(),
-                sends: self.sends.clone(),
-            },
-        )
+        // Do not replace the last readable outbox with a file the next
+        // launch would reject. Commit the payload before the network write.
+        let dir = path.parent().unwrap();
+        fs::create_dir_all(dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        {
+            use std::io::Write;
+            let mut writer = io::BufWriter::new(&mut tmp);
+            serde_json::to_writer(
+                &mut writer,
+                &Saved {
+                    version: VERSION,
+                    identity: self.identity.clone(),
+                    sends: self.sends.clone(),
+                },
+            )?;
+            writer.flush()?;
+        }
+        if tmp.as_file().metadata()?.len() > MAX_FILE_BYTES {
+            return Err(io::Error::other(
+                "The outbox is full. Wait for pending sends to finish.",
+            ));
+        }
+        tmp.as_file().sync_all()?;
+        tmp.persist(path)?;
+        Ok(())
     }
 
     fn bound(&mut self) {
         self.sends.retain(|Entry { send, .. }| {
-            send.text.len() <= MAX_TEXT_BYTES
+            (send.outbox.is_some() || send.text.len() <= MAX_TEXT_BYTES)
                 && (!send.text.trim().is_empty() || send.attachments > 0)
         });
-        let extra = self.sends.len().saturating_sub(MAX_SENDS);
-        self.sends.drain(..extra);
+        // Legacy draft copies have a history limit. A pending dispatch must
+        // survive until acknowledgement even when other sessions send work.
+        let mut extra = self
+            .sends
+            .iter()
+            .filter(|e| e.send.outbox.is_none())
+            .count()
+            .saturating_sub(MAX_SENDS);
+        self.sends.retain(|e| {
+            if extra == 0 || e.send.outbox.is_some() {
+                return true;
+            }
+            extra -= 1;
+            false
+        });
     }
 }
 
@@ -146,6 +177,7 @@ mod tests {
 
     fn send(text: &str) -> UnconfirmedSend {
         UnconfirmedSend {
+            outbox: None,
             thread: None,
             text: text.into(),
             attachments: 0,

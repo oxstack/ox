@@ -257,6 +257,7 @@ static __weak OXComposer *composer;
     // Send accepts composing text. A grey prediction must never be part of it.
     _editor.inlinePredictionType = UITextInlinePredictionTypeNo;
     _editor.accessibilityLabel = @"Message";
+    _editor.accessibilityHint = @"Type or dictate a draft. Use Send when ready.";
     _editor.backgroundColor = UIColor.clearColor;
     _editor.textColor = OXArcadeForeground();
     _editor.tintColor = OXArcadeAccent();
@@ -1161,7 +1162,8 @@ static __weak OXComposer *composer;
 }
 
 - (void)send {
-    if (_send.enabled) {
+    // Dictation and IMEs own marked text until UIKit commits the final edit.
+    if (_send.enabled && !_editor.markedTextRange) {
         ox_ios_haptic(0);
         [self acceptPendingInput];
         NSString *text = _editor.text;

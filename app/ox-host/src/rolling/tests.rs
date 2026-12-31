@@ -1600,13 +1600,18 @@ fn mixed_generation_git_diff_scopes_tracks_per_owner_capability_and_refuses_unsu
     use ox_desk_core::actions::Action;
     use ox_desk_core::host_protocol::{GIT_DIFF_SCOPES_CAPABILITY, GitDiffScope};
 
-    let root = tempfile::tempdir().unwrap();
-    let socket = root.path().join("new.sock");
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let socket = root.join("new.sock");
     let mut secondary_hello = hello();
-    secondary_hello["capabilities"] = json!([GIT_DIFF_SCOPES_CAPABILITY]);
+    secondary_hello["capabilities"] = json!([
+        GIT_DIFF_SCOPES_CAPABILITY,
+        wire::TURN_CHECKPOINTS,
+        wire::OUTBOX_DEDUPE
+    ]);
     let remote = engine(UnixListener::bind(&socket).unwrap(), secondary_hello);
-    let pool = pool(root.path(), Some(backend(&socket, Slot::Secondary)));
-    let scope = scope(root.path());
+    let pool = pool(&root, Some(backend(&socket, Slot::Secondary)));
+    let scope = scope(&root);
     pool.owners
         .bind(&scope, "native", "primary-old-thread", Slot::Primary)
         .unwrap();
@@ -1694,6 +1699,25 @@ fn mixed_generation_git_diff_scopes_tracks_per_owner_capability_and_refuses_unsu
         "draft admissions target Secondary, which supports git_diff_scopes"
     );
 
+    for (id, action) in [
+        (
+            "checkpoint-old",
+            Action::Checkpoint(
+                "primary-old-thread".into(),
+                "turn".into(),
+                wire::CheckpointOperation::Conversation,
+            ),
+        ),
+        (
+            "outbox-123-1234567890abcdef",
+            Action::SendText(Some("primary-old-thread".into()), "message".into()),
+        ),
+    ] {
+        send(&mut c.public, &act(id, &scope, action));
+        let err = line(&mut c.reader);
+        assert_eq!(err["type"], "error");
+        assert_eq!(err["id"], id);
+    }
     // 1. ReadGitDiff on Primary-owned thread is refused at routing time with correlated Error
     // and never forwarded to the legacy Primary engine.
     send(

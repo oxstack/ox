@@ -115,6 +115,8 @@ pub(super) struct ReviewPane {
     pub(super) open: bool,
     pub(super) scope: ReviewScope,
     pub(super) diff_layout: DiffLayout,
+    checkpoint: Option<(String, String)>,
+    inspecting: bool,
     branch_base: Option<String>,
     worker_job: Option<String>,
     close_button: Option<FocusHandle>,
@@ -232,6 +234,11 @@ impl Workbench {
     fn current_git_diff_request(&self) -> Option<GitDiffScope> {
         match self.review.scope {
             ReviewScope::Turn => None,
+            ReviewScope::Uncommitted if self.review.inspecting => self
+                .review
+                .checkpoint
+                .as_ref()
+                .map(|(_, turn)| GitDiffScope::Checkpoint { turn: turn.clone() }),
             ReviewScope::Uncommitted => Some(GitDiffScope::Uncommitted),
             ReviewScope::Branch => Some(GitDiffScope::Branch {
                 base: self.review.branch_base.clone(),
@@ -253,6 +260,7 @@ impl Workbench {
             .as_ref()
             .is_some_and(|s| s.supports_git_diff_scopes());
         let effective = if supports { next } else { ReviewScope::Turn };
+        self.review.inspecting = false;
         self.review.scope = effective;
         self.clear_review_note(window, cx);
         if let Some(req) = self.current_git_diff_request() {
@@ -358,6 +366,7 @@ impl Workbench {
         {
             return;
         }
+        self.review.inspecting = false;
         self.review.scope = ReviewScope::Turn;
         self.review.pinned.insert(owner.into(), turn.into());
         self.review.selection = None;
@@ -563,6 +572,169 @@ impl Workbench {
             .child(small(p, detail))
     }
 
+    fn checkpoint_controls(
+        &self,
+        p: Palette,
+        owner: &str,
+        points: &[(String, String)],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        use ox_desk_core::host_protocol::CheckpointOperation as Op;
+        let selected = self.review.checkpoint.as_ref().filter(|(o, _)| o == owner);
+        let pos = selected.and_then(|(_, turn)| points.iter().position(|(t, _)| t == turn));
+        let mut controls = col().gap_2();
+        let owner = owner.to_owned();
+        let pick = |at: usize| {
+            let key = (owner.clone(), points[at].0.clone());
+            cx.listener(move |s: &mut Self, _: &ClickEvent, _, cx| {
+                s.review.checkpoint = Some(key.clone());
+                cx.notify();
+            })
+        };
+        let Some(i) = pos else {
+            let at = self
+                .review
+                .pinned
+                .get(&owner)
+                .and_then(|t| points.iter().position(|(id, _)| id == t))
+                .unwrap_or(0);
+            return controls.child(row().child(button(
+                p,
+                "open-checkpoint",
+                "Checkpoint",
+                false,
+                true,
+                pick(at),
+            )));
+        };
+        let (turn, summary) = &points[i];
+        let action = |op| {
+            let request = Action::Checkpoint(owner.clone(), turn.clone(), op);
+            cx.listener(move |s: &mut Self, _: &ClickEvent, _, cx| s.action(cx, request.clone()))
+        };
+        let allow_shared = cx
+            .global::<crate::preferences::behavior::Active>()
+            .allow_shared_checkout_rewind;
+        controls = controls
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(micro_label(
+                        p,
+                        format!("CHECKPOINT {} / {}", i + 1, points.len()),
+                    ))
+                    .child(button(
+                        p,
+                        "checkpoint-older",
+                        "Older",
+                        false,
+                        i + 1 < points.len(),
+                        pick((i + 1).min(points.len() - 1)),
+                    ))
+                    .child(button(
+                        p,
+                        "checkpoint-newer",
+                        "Newer",
+                        false,
+                        i > 0,
+                        pick(i.saturating_sub(1)),
+                    ))
+                    .child(button(
+                        p,
+                        "checkpoint-close",
+                        "Close",
+                        false,
+                        true,
+                        cx.listener(|s, _, _, cx| {
+                            s.review.checkpoint = None;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(small(p, summary.clone()).min_w_0().truncate())
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(button(
+                        p,
+                        "checkpoint-inspect",
+                        "Inspect before turn",
+                        false,
+                        true,
+                        cx.listener(|s, _, w, cx| {
+                            s.clear_review_note(w, cx);
+                            s.review.scope = ReviewScope::Uncommitted;
+                            s.review.inspecting = true;
+                            if let Some(req) = s.current_git_diff_request() {
+                                s.fetch_review_git_diff(req, cx);
+                            }
+                        }),
+                    ))
+                    .child(button(
+                        p,
+                        "checkpoint-fork",
+                        "Fork into worktree",
+                        false,
+                        true,
+                        action(Op::Fork),
+                    )),
+            )
+            .child(micro_label(p, "REWIND"))
+            .child(small(
+                p,
+                "Continue in a new thread with the history before this turn.",
+            ))
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(button(
+                        p,
+                        "checkpoint-chat",
+                        "Conversation only",
+                        false,
+                        true,
+                        action(Op::Conversation),
+                    ))
+                    .child(crate::kit::danger_button(
+                        p,
+                        "checkpoint-restore",
+                        "Conversation + restore files",
+                        true,
+                        action(Op::Restore { allow_shared }),
+                    )),
+            )
+            .child(
+                small(
+                    p,
+                    if allow_shared {
+                        "Shared restore enabled. Other sessions can lose edits."
+                    } else {
+                        "File restore stops if another session shares this checkout."
+                    },
+                )
+                .text_color(rgb(p.warning)),
+            );
+        if !allow_shared
+            && self
+                .store
+                .as_ref()
+                .and_then(|s| s.notice())
+                .is_some_and(|n| n.contains(ox_desk_core::host_protocol::SHARED_CHECKOUT_WARNING))
+        {
+            controls = controls.child(crate::kit::danger_button(
+                p,
+                "confirm-shared-restore",
+                "Restore shared files once",
+                true,
+                action(Op::Restore { allow_shared: true }),
+            ));
+        }
+        controls
+    }
+
     fn review_body(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.review.open {
             return None;
@@ -592,6 +764,10 @@ impl Workbench {
             pane = pane.child(scope_bar);
         }
 
+        let points = store.checkpoints(owner);
+        if !points.is_empty() && active_scope == ReviewScope::Turn {
+            pane = pane.child(self.checkpoint_controls(p, owner, points, cx));
+        }
         if active_scope != ReviewScope::Turn {
             return Some(self.render_git_scope_body(p, pane, owner, active_scope, cx));
         }
@@ -766,7 +942,9 @@ impl Workbench {
             return pane.into_any_element();
         };
         let expected_req = match active_scope {
-            ReviewScope::Uncommitted => GitDiffScope::Uncommitted,
+            ReviewScope::Uncommitted => self
+                .current_git_diff_request()
+                .unwrap_or(GitDiffScope::Uncommitted),
             ReviewScope::Branch => GitDiffScope::Branch {
                 base: self.review.branch_base.clone(),
             },

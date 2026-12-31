@@ -85,6 +85,8 @@ impl ReplicaTransport {
             }
         };
         let after = self.after.clone();
+        let outbox_tx = tx.clone();
+        let outbox_scope = scope.clone();
         let mut store = Store::remote_client(
             Profile {
                 project: scope.project.clone(),
@@ -121,6 +123,16 @@ impl ReplicaTransport {
                 Ok(id)
             },
         );
+        store.remote_mut().outbox_writer = Some(Box::new(move |id, action| {
+            outbox_tx
+                .try_send(Client::Act {
+                    id,
+                    scope: outbox_scope.clone(),
+                    action,
+                    approval: None,
+                })
+                .map_err(|e| io::Error::other(e.to_string()))
+        }));
         store.set_git_diff_scopes(self.git_diff_scopes);
         store.set_resume(after, Box::new(resubscribe));
         Ok(store)

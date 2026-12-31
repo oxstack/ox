@@ -568,6 +568,30 @@ impl Preferences {
                     cx,
                 ),
             ))
+            .child(
+                crate::kit::col()
+                    .gap_1()
+                    .child(
+                        gpui_component::switch::Switch::new("shared-checkout-rewind")
+                            .label("Allow rewind in shared checkouts")
+                            .checked(b.allow_shared_checkout_rewind)
+                            .color(rgb(p.accent))
+                            .on_change(cx.listener(move |s, checked: &bool, _, cx| {
+                                s.save_behavior(
+                                    b,
+                                    Behavior {
+                                        allow_shared_checkout_rewind: *checked,
+                                        ..b
+                                    },
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(crate::kit::small(
+                        p,
+                        "Restoring files can overwrite changes from other active sessions.",
+                    )),
+            )
             .when(cfg!(target_os = "macos"), |view| {
                 view.child(self.target(
                     p,

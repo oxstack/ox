@@ -1689,6 +1689,10 @@ fn subscribe_link_after_classified(
         let _ = events.send(event);
     })
     .map_err(SubscribeFailure::Transport)?;
+    store.set_outbox_dedupe(
+        caps.iter()
+            .any(|c| c == ox_desk_core::host_protocol::OUTBOX_DEDUPE),
+    );
     store.set_host_start(host_start);
     Ok((
         Session {

@@ -345,6 +345,16 @@ impl DraftWriter {
         }
     }
 
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub(crate) fn write_before_send(
+        &self,
+        scope: &Scope,
+        drafts: Vec<(Option<String>, String)>,
+        restored: Vec<(String, String)>,
+        sends: Vec<UnconfirmedSend>,
+    ) -> io::Result<()> {
+        self.storage.replace_scope(scope, drafts, restored, sends)
+    }
     /// Wait until every previously enqueued write has finished on disk.
     pub(crate) fn flush(&self) {
         if let Some(tx) = &self.tx {
@@ -752,6 +762,7 @@ mod tests {
         let storage = DraftStorage::open_in(dir.path(), A, "identity-a").unwrap();
         let writer = DraftWriter::new(storage.clone());
         let send = UnconfirmedSend {
+            outbox: None,
             thread: Some("t1".into()),
             text: "do not lose me".into(),
             attachments: 0,
@@ -777,6 +788,7 @@ mod tests {
 
     fn sent(text: &str) -> UnconfirmedSend {
         UnconfirmedSend {
+            outbox: None,
             thread: Some("t1".into()),
             text: text.into(),
             attachments: 0,

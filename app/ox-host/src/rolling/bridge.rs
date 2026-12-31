@@ -671,6 +671,51 @@ pub(super) enum Route {
     Unchanged,
 }
 
+fn unsupported_action(views: &Views, slot: Slot, request: &Client) -> Option<Route> {
+    if let Client::Act {
+        id,
+        scope,
+        action:
+            Action::Checkpoint(
+                source,
+                _,
+                wire::CheckpointOperation::Restore {
+                    allow_shared: false,
+                },
+            ),
+        ..
+    } = request
+        && views.shared_on_peer(slot, scope, source)
+    {
+        return Some(Route::Refuse(Box::new(Server::Error {
+            id: Some(id.clone()),
+            message: wire::SHARED_CHECKOUT_WARNING.into(),
+        })));
+    }
+    if let Client::Act { id, .. } = request
+        && id.starts_with("outbox-")
+        && !views.supports(slot, wire::OUTBOX_DEDUPE)
+    {
+        return Some(Route::Refuse(Box::new(Server::Error {
+            id: Some(id.clone()),
+            message: "Delivery uncertain. The owning host cannot deduplicate this send.".into(),
+        })));
+    }
+    if let Client::Act {
+        id,
+        action:
+            Action::Checkpoint(..) | Action::ReadGitDiff(_, wire::GitDiffScope::Checkpoint { .. }),
+        ..
+    } = request
+        && !views.supports(slot, wire::TURN_CHECKPOINTS)
+    {
+        return Some(Route::Refuse(Box::new(Server::Error {
+            id: Some(id.clone()),
+            message: "Update the owning host to use turn checkpoints.".into(),
+        })));
+    }
+    None
+}
 pub(super) fn route(
     pool: &Pool,
     backend: Option<&Backend>,
@@ -682,6 +727,9 @@ pub(super) fn route(
         // No second engine on this connection. Never send a request that belongs to
         // the other release to the primary: a job number or approval would resolve
         // to a different worker there.
+        if let Some(r) = unsupported_action(views, Slot::Primary, request) {
+            return Ok(r);
+        }
         return Ok(match owner(pool, Slot::Primary, request)? {
             Some(Slot::Secondary) => refusal(request).map_or(Route::Unchanged, Route::Refuse),
             _ => {
@@ -776,6 +824,9 @@ pub(super) fn route(
         return Ok(Route::Refuse(reply));
     }
     let slot = owner(pool, new, request)?.unwrap_or(Slot::Primary);
+    if let Some(r) = unsupported_action(views, slot, request) {
+        return Ok(r);
+    }
     if let Client::Act {
         id,
         action: Action::ReadGitDiff(..),

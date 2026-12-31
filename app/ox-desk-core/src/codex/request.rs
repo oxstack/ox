@@ -43,7 +43,12 @@ pub enum Call {
         thread: String,
         before: Option<String>,
     },
+    Rollback {
+        thread: String,
+        count: usize,
+    },
     Fork {
+        before_turn: Option<String>,
         preset: Option<super::access::Access>,
         thread: String,
         project: PathBuf,
@@ -165,6 +170,7 @@ impl Call {
             Self::List { .. } | Self::WorkspaceList(_) | Self::Descendants { .. } => Method::List,
             Self::Unsubscribe(_) => Method::Unsubscribe,
             Self::Read(_) | Self::ReadFullHistory(_) | Self::GuardianHistory { .. } => Method::Read,
+            Self::Rollback { .. } => Method::Rollback,
             Self::Fork { .. } => Method::Fork,
             Self::Archive(_) => Method::Archive,
             Self::Resume { .. } => Method::Resume,
@@ -214,7 +220,9 @@ impl Call {
             Self::Descendants { root, cursor } => {
                 json!({"ancestorThreadId":root,"sourceKinds":["subAgent","subAgentThreadSpawn","subAgentReview","subAgentCompact","subAgentOther"],"modelProviders":[],"limit":100,"cursor":cursor})
             }
+            Self::Rollback { thread, count } => json!({"threadId":thread,"numTurns":count}),
             Self::Fork {
+                before_turn,
                 preset,
                 thread,
                 project,
@@ -222,6 +230,9 @@ impl Call {
                 provider,
             } => {
                 let mut params = json!({"threadId":thread,"cwd":project,"model":model,"modelProvider":provider,"excludeTurns":true,"deferGoalContinuation":true});
+                if let Some(turn) = before_turn {
+                    params["beforeTurnId"] = turn.into();
+                }
                 apply_preset(&mut params, preset);
                 params
             }
@@ -353,6 +364,7 @@ mod tests {
                     full_history: true,
                 },
                 Call::Fork {
+                    before_turn: None,
                     preset,
                     thread: "session".into(),
                     project: "/work".into(),

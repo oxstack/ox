@@ -56,7 +56,7 @@ def lanes(paths, full_ci):
               "app/common/protocol_update.rs", "app/common/protocol_update_task.rs",
               "src/claude_models.rs", "src/claude_worker_contract.rs", "src/settings_protocol*",
               "src/worker_checkout.rs", "src/managed_install.rs", "src/desktop_state.rs", "src/update_preferences.rs",
-              "app/ox-host-service/src/*",
+              "app/ox-host-service/src/*", "app/ox-worktree/src/*",
               ".github/workflows/ci.yml", "app/ci/pr_scope.py")
     mac_desktop = (*shared, "app/ox-desktop/*", "app/ox-host-service/src/*",
                    "app/ox-host-web/src/*", "src/version.rs")

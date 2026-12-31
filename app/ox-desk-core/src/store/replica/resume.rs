@@ -20,7 +20,7 @@ type Resubscribe = Box<dyn Fn() -> io::Result<()> + Send + Sync>;
 #[derive(Default)]
 pub(in crate::store) struct Resume {
     /// The newest host cursor this replica applied.
-    applied: Option<Cursor>,
+    pub(super) applied: Option<Cursor>,
     /// Sent with this connection's subscribe; not yet continued from a closed replica.
     after: Option<Cursor>,
     /// Ask this connection's host for a fresh snapshot of the scope.
@@ -179,6 +179,11 @@ impl Store {
             &mut self.remote_mut().writer,
             &mut previous.remote_mut().writer,
         );
+        std::mem::swap(
+            &mut self.remote_mut().outbox_writer,
+            &mut previous.remote_mut().outbox_writer,
+        );
+        self.remote_mut().dedupe = previous.remote().unwrap().dedupe;
         std::mem::swap(
             &mut self.remote_mut().resume.resubscribe,
             &mut previous.remote_mut().resume.resubscribe,
@@ -369,6 +374,36 @@ mod tests {
         })));
         assert_eq!(store.state(), &Connection::Ready);
         store
+    }
+
+    #[test]
+    fn offline_opening_replays_once_on_the_replacement_transport() {
+        use crate::host_protocol::OUTBOX_DEDUPE;
+        let mut old = ready_replica();
+        old.remote_mut().scope_caps = vec!["start".into(), OUTBOX_DEDUPE.into()];
+        old.set_outbox_dedupe(true);
+        old.apply(closed());
+        assert!(old.can_save_offline(None));
+        old.edit(None, "queued while offline".into());
+        let record = old.prepare_outbox(None, 99, None).unwrap();
+        old.hold_offline(None, None);
+        assert_eq!(old.unconfirmed_sends(), std::slice::from_ref(&record));
+        let (mut next, _) = resuming(at(3));
+        next.set_outbox_dedupe(true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        next.remote_mut().outbox_writer = Some(Box::new(move |id, action| {
+            tx.send((id, action)).unwrap();
+            Ok(())
+        }));
+        next.recover_from(&mut old);
+        next.apply(delta(4));
+        next.apply(delta(5));
+        let (id, action) = rx.try_recv().unwrap();
+        assert_eq!(id, record.outbox.unwrap().request);
+        assert!(matches!(action, Action::SendText(None, text) if text == "queued while offline"));
+        assert!(rx.try_recv().is_err());
+        next.apply(LinkEvent::Host(Box::new(Server::Ack { id })));
+        assert!(next.unconfirmed_sends().is_empty());
     }
 
     #[test]

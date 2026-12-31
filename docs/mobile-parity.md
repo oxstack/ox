@@ -36,6 +36,45 @@ Tier numbers are the order from #95: 1 getting started without a desktop,
 2 daily sessions, 3 terminal, 4 host care, 5 multiple hosts, workers, moves and
 memory, 6 advanced configuration.
 
+## Checkpoints and the mobile outbox
+
+In Desktop or Mobile turn review, open **Checkpoint** to inspect the working
+tree against the files before a completed turn. Use **Older** or **Newer** to
+select another available turn. **Fork into worktree** creates a branch under
+`ox/` in a separate checkout under `.worktrees/`. **Conversation only**
+continues in a new thread in the existing checkout. **Conversation + restore
+files** also restores the changed paths after saving a safety checkpoint.
+The original conversation, Git branch and staging area stay in place.
+
+Shared restore can overwrite another session's edits. If the host reports
+another live session in that checkout, confirm the individual restore or
+enable **Settings → Workspace → Allow rewind in shared checkouts** on the
+client. This preference defaults to off.
+
+The owning host advertises `turn_checkpoints` for sessions with saved turns.
+Git repositories need a committed HEAD and an open project at the repository
+root. Snapshots respect Git ignores and skip linked worktrees. A protected
+path, changed symlink, unsupported file type, file over 8 MiB, changes over
+32 MiB or Git timeout can leave a turn without a checkpoint. The host keeps
+32 entries per session including safety copies, using hidden Git refs under
+`refs/ox/checkpoints/` and a separate `turn-checkpoints-v1.json` per session.
+Codex can fork at the turn boundary or roll back a fork when its protocol
+supports that operation. Worktree launches and clients without a native
+boundary operation use the session handoff history before the chosen turn.
+This includes Claude Code when only whole-session fork is available,
+Antigravity, OpenCode and Oxa. The handoff starts a new agent turn and can
+consume usage.
+
+Mobile saves submissions and queued follow-ups with their context chips and
+attachments in app-private pairing storage before dispatch. With
+`outbox_dedupe` on the connection and owner, a reconnect in the same host
+epoch can replay a pending send using its original request ID. The host
+checks the action receipt before dispatch. **Cancel retry** stops a pending
+offline retry. It cannot retract a message already delivered. If the host
+epoch changes or the owner lacks deduplication, check the thread and queue
+for the message first. **Delivery uncertain** offers a manual retry or
+**Dismiss** to keep the draft editable.
+
 ## The table
 
 ### 1. Getting started without a desktop

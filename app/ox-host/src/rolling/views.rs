@@ -117,6 +117,7 @@ pub(super) struct Views {
     pub(super) resubscribe: Option<bool>,
     /// Whether each engine (`[primary, secondary]`) advertised `git_diff_scopes` in its Hello.
     engine_git_diff_scopes: [bool; 2],
+    owner_caps: [Vec<String>; 2],
     engine_hello_seen: [bool; 2],
     remote_connected: bool,
 }
@@ -141,6 +142,7 @@ impl Views {
             resuming: None,
             resubscribe: None,
             engine_git_diff_scopes: [false; 2],
+            owner_caps: Default::default(),
             engine_hello_seen: [false; 2],
             remote_connected: false,
         }
@@ -152,6 +154,7 @@ impl Views {
             self.remote_connected = true;
         }
         self.engine_hello_seen[side] = true;
+        self.owner_caps[side] = capabilities.to_vec();
         self.engine_git_diff_scopes[side] = capabilities
             .iter()
             .any(|c| c == ox_desk_core::host_protocol::GIT_DIFF_SCOPES_CAPABILITY);
@@ -161,6 +164,11 @@ impl Views {
         self.engine_hello_seen[usize::from(slot == Slot::Secondary)]
     }
 
+    pub fn supports(&self, slot: Slot, cap: &str) -> bool {
+        self.owner_caps[usize::from(slot == Slot::Secondary)]
+            .iter()
+            .any(|c| c == cap)
+    }
     pub fn supports_git_diff_scopes(&self, slot: Slot) -> bool {
         self.engine_git_diff_scopes[usize::from(slot == Slot::Secondary)]
     }
@@ -177,7 +185,7 @@ impl Views {
         default_side: usize,
         mut row: SessionView,
     ) -> SessionView {
-        if !self.mixed_git_diff_scopes() {
+        if !self.mixed_git_diff_scopes() && self.owner_caps[0] == self.owner_caps[1] {
             return row;
         }
         let owner_side = match crate::runtime::canonical_scope_with_ancestor_fallback(scope.clone())
@@ -189,6 +197,16 @@ impl Views {
             None if row.detail["owned"] == true => default_side,
             None => 0,
         };
+        use ox_desk_core::host_protocol::{OUTBOX_DEDUPE, TURN_CHECKPOINTS};
+        if self.engine_hello_seen[owner_side] {
+            row.capabilities.retain(|c| {
+                !matches!(c.as_str(), TURN_CHECKPOINTS | OUTBOX_DEDUPE)
+                    || self.owner_caps[owner_side].contains(c)
+            });
+        }
+        if !self.mixed_git_diff_scopes() {
+            return row;
+        }
         if !row.detail.is_object() {
             row.detail = serde_json::json!({});
         }
@@ -197,6 +215,28 @@ impl Views {
         row
     }
 
+    pub fn shared_on_peer(&self, slot: Slot, scope: &Scope, id: &str) -> bool {
+        self.rows[usize::from(slot == Slot::Primary)]
+            .iter()
+            .any(|(other, rows)| {
+                other.project == scope.project
+                    && rows.sessions.iter().any(|row| {
+                        (other != scope || row.id != id)
+                            && row
+                                .capabilities
+                                .iter()
+                                .any(|cap| cap == "end" || cap == "stop")
+                    })
+            })
+    }
+    fn stamp_draft(&self, backend: &Backend, scope: &Scope, caps: &mut Vec<String>) {
+        let side = self.draft_git_diff_side(backend, scope);
+        let cap = ox_desk_core::host_protocol::OUTBOX_DEDUPE;
+        caps.retain(|c| c != cap);
+        if self.owner_caps[side].iter().any(|c| c == cap) {
+            caps.push(cap.into());
+        }
+    }
     fn draft_git_diff_side(&self, backend: &Backend, scope: &Scope) -> usize {
         usize::from(
             self.remote_connected
@@ -304,7 +344,9 @@ impl Views {
             && !resubscribe_local
             && !flushed_snapshot
             && self.pending.is_none()
-            && self.mixed_git_diff_scopes()
+            && (self.mixed_git_diff_scopes()
+                || self.supports(Slot::Primary, ox_desk_core::host_protocol::OUTBOX_DEDUPE)
+                    != self.supports(Slot::Secondary, ox_desk_core::host_protocol::OUTBOX_DEDUPE))
             && backend.admission == Slot::Secondary
         {
             let scopes: Vec<(Scope, String, Vec<String>)> = self
@@ -321,7 +363,8 @@ impl Views {
                     )
                 })
                 .collect();
-            for (scope, connection, capabilities) in scopes {
+            for (scope, connection, mut capabilities) in scopes {
+                self.stamp_draft(backend, &scope, &mut capabilities);
                 let cursor = self.cursor();
                 out.push(Server::Delta {
                     cursor,
@@ -620,6 +663,7 @@ impl Views {
             }
         }
         for s in &mut joined {
+            self.stamp_draft(backend, &s.scope, &mut s.capabilities);
             s.sessions = self.sessions(pool, &s.scope);
             s.asks = self.asks(&s.scope);
             let head = self.heads.entry(s.scope.clone()).or_default();
@@ -724,6 +768,7 @@ impl Views {
                         detail,
                     } = &mut change
                     {
+                        self.stamp_draft(backend, scope, capabilities);
                         let head = self.heads.entry(scope.clone()).or_default();
                         let ours = archived(detail);
                         let notice = detail.get("notice").is_some();
@@ -908,6 +953,15 @@ impl Views {
                 self.set_engine_capabilities(remote, capabilities);
                 if remote {
                     return Ok(None);
+                }
+                for cap in [
+                    ox_desk_core::host_protocol::TURN_CHECKPOINTS,
+                    ox_desk_core::host_protocol::OUTBOX_DEDUPE,
+                ] {
+                    if self.supports(Slot::Secondary, cap) && !capabilities.iter().any(|c| c == cap)
+                    {
+                        capabilities.push(cap.into());
+                    }
                 }
                 if self.engine_git_diff_scopes.iter().any(|&b| b)
                     && !capabilities

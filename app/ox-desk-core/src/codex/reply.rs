@@ -112,7 +112,7 @@ impl Reply {
             Some(Method::Account) => Self::Account(from_value(value)?),
             Some(Method::Unsubscribe) => Self::Unsubscribed(from_value(value)?),
             Some(Method::List) => Self::Threads(from_value(value)?),
-            Some(Method::Read) => {
+            Some(Method::Read | Method::Rollback) => {
                 let history = inline_history(&mut value)?;
                 let guardian = super::guardian::is_guardian(&value["thread"]);
                 let mut read: ReadThread = from_value(value)?;

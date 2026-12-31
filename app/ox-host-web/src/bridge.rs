@@ -119,6 +119,7 @@ pub(crate) struct Access {
     hello: Option<u32>,
     client_capabilities: bool,
     git_diff_scopes: bool,
+    checkpoints: bool,
     ready: bool,
     projects: HashSet<PathBuf>,
     routes: HashSet<Route>,
@@ -158,6 +159,9 @@ impl Access {
                             version,
                             &capabilities,
                         );
+                    self.checkpoints = capabilities
+                        .iter()
+                        .any(|c| c == ox_desk_core::host_protocol::TURN_CHECKPOINTS);
                     self.git_diff_scopes = capabilities
                         .iter()
                         .any(|c| c == ox_desk_core::host_protocol::GIT_DIFF_SCOPES_CAPABILITY);
@@ -352,6 +356,11 @@ impl Access {
                 "That access mode is not available for this route. Choose another and try again."
                     .into()
             }
+            Action::Checkpoint(..)
+            | Action::ReadGitDiff(
+                _,
+                ox_desk_core::host_protocol::GitDiffScope::Checkpoint { .. },
+            ) if !self.checkpoints => "Update the host to use checkpoints.".into(),
             Action::ReadGitDiff(..) if !self.git_diff_scopes => {
                 "Update OX on this host to inspect Git diff scopes.".into()
             }
@@ -581,8 +590,20 @@ impl Access {
                     Action::DismissError(id) => {
                         approval.is_none() && !id.is_empty() && id.len() <= 512
                     }
+                    Action::Checkpoint(id, turn, _) => {
+                        self.checkpoints
+                            && approval.is_none()
+                            && !id.is_empty()
+                            && id.len() <= 256
+                            && !turn.is_empty()
+                            && turn.len() <= 512
+                    }
                     Action::ReadGitDiff(thread, request) => {
-                        self.git_diff_scopes
+                        (!matches!(
+                            request,
+                            ox_desk_core::host_protocol::GitDiffScope::Checkpoint { .. }
+                        ) || self.checkpoints)
+                            && self.git_diff_scopes
                             && approval.is_none()
                             && thread
                                 .as_ref()

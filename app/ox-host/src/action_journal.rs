@@ -42,7 +42,8 @@ fn key_path(root: &Path, scope: &Scope, id: &str) -> io::Result<PathBuf> {
 pub(crate) fn needs_receipt(action: &Action) -> bool {
     matches!(
         action,
-        Action::QueuePrompt(..)
+        Action::Checkpoint(..)
+            | Action::QueuePrompt(..)
             | Action::PromoteQueuedPrompt(..)
             | Action::SendText(..)
             | Action::SendImages(..)
