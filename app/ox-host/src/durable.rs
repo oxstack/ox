@@ -389,7 +389,7 @@ struct RoutineGatesSidecar {
     runs: BTreeMap<String, RunGateRecord>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct RevisionGateRecord {
     #[serde(
         default,
@@ -403,15 +403,23 @@ struct RevisionGateRecord {
 }
 
 impl RevisionGateRecord {
-    fn from_definition(def: &ox_desk_core::routines::RoutineDefinition) -> Option<Self> {
-        (!def.checkout.is_folder()
-            || def.gate_command.is_some()
-            || def.gate_authorized_by.is_some())
-        .then(|| Self {
+    fn capture(def: &ox_desk_core::routines::RoutineDefinition) -> Self {
+        Self {
             checkout: def.checkout,
             gate_command: def.gate_command.clone(),
             gate_authorized_by: def.gate_authorized_by.clone(),
-        })
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        self.checkout.is_folder()
+            && self.gate_command.is_none()
+            && self.gate_authorized_by.is_none()
+    }
+
+    fn from_definition(def: &ox_desk_core::routines::RoutineDefinition) -> Option<Self> {
+        let rec = Self::capture(def);
+        (!rec.is_default()).then_some(rec)
     }
 
     fn apply_to(&self, def: &mut ox_desk_core::routines::RoutineDefinition) {
@@ -487,30 +495,54 @@ impl RoutineGatesSidecar {
         self.definitions.is_empty() && self.runs.is_empty()
     }
 
-    fn record_definition(&mut self, def: &ox_desk_core::routines::RoutineDefinition) {
-        if !def.id.is_empty()
-            && let Some(rec) = RevisionGateRecord::from_definition(def)
-        {
-            self.definitions
-                .entry(def.id.clone())
-                .or_default()
-                .insert(def.revision, rec);
+    fn resolve_revision<'a>(
+        by_rev: &'a BTreeMap<u64, RevisionGateRecord>,
+        revision: u64,
+        def: &ox_desk_core::routines::RoutineDefinition,
+    ) -> Option<&'a RevisionGateRecord> {
+        if let Some(exact) = by_rev.get(&revision) {
+            return Some(exact);
         }
+        if !RevisionGateRecord::capture(def).is_default() {
+            return None;
+        }
+        by_rev.range(..=revision).next_back().map(|(_, rec)| rec)
     }
 
     fn from_owned(data: &Owned) -> Self {
         use ox_desk_core::routines::RoutineStatus;
         let mut sidecar = Self::default();
-        for def in data.routines.definitions.values() {
-            sidecar.record_definition(def);
-        }
-        for revs in data.routines.revisions.values() {
-            for rev in revs {
-                sidecar.record_definition(rev);
+        for (routine_id, def) in &data.routines.definitions {
+            if routine_id.is_empty() {
+                continue;
+            }
+            let mut by_rev = BTreeMap::new();
+            for entry in &data.routines.runs {
+                let entry_routine_id = if entry.definition.id.is_empty() {
+                    &entry.run.routine
+                } else {
+                    &entry.definition.id
+                };
+                let entry_rev = if entry.definition.revision == 0 && entry.run.revision != 0 {
+                    entry.run.revision
+                } else {
+                    entry.definition.revision
+                };
+                if entry_routine_id == routine_id {
+                    by_rev.insert(entry_rev, RevisionGateRecord::capture(&entry.definition));
+                }
+            }
+            if let Some(revs) = data.routines.revisions.get(routine_id) {
+                for rev in revs {
+                    by_rev.insert(rev.revision, RevisionGateRecord::capture(rev));
+                }
+            }
+            by_rev.insert(def.revision, RevisionGateRecord::capture(def));
+            if by_rev.values().any(|rec| !rec.is_default()) {
+                sidecar.definitions.insert(routine_id.clone(), by_rev);
             }
         }
         for entry in &data.routines.runs {
-            sidecar.record_definition(&entry.definition);
             let definition = RevisionGateRecord::from_definition(&entry.definition);
             let skipped_by_gate = entry.run.status == RoutineStatus::SkippedByGate;
             let has_preflight = entry.preflight_phase.is_some()
@@ -549,14 +581,27 @@ impl RoutineGatesSidecar {
     }
 
     /// Monotone union preserving existing sidecar markers until `ownership-v1.json` commits,
-    /// while recording any newly added or upgraded markers ahead of the ledger write.
-    fn write_ahead_union(old: &Self, new: &Self) -> Self {
+    /// while recording any newly added, upgraded, or explicitly cleared revision markers ahead
+    /// of the ledger write.
+    fn write_ahead_union(old: &Self, new: &Self, target_data: &Owned) -> Self {
         let mut definitions = old.definitions.clone();
         for (routine_id, by_rev) in &new.definitions {
             definitions
                 .entry(routine_id.clone())
                 .or_default()
                 .extend(by_rev.iter().map(|(rev, rec)| (*rev, rec.clone())));
+        }
+        for (routine_id, by_rev) in &mut definitions {
+            if !new.definitions.contains_key(routine_id) {
+                if let Some(revs) = target_data.routines.revisions.get(routine_id) {
+                    for rev in revs {
+                        by_rev.insert(rev.revision, RevisionGateRecord::capture(rev));
+                    }
+                }
+                if let Some(def) = target_data.routines.definitions.get(routine_id) {
+                    by_rev.insert(def.revision, RevisionGateRecord::capture(def));
+                }
+            }
         }
         let mut runs = old.runs.clone();
         for (run_id, new_rec) in &new.runs {
@@ -576,13 +621,13 @@ impl RoutineGatesSidecar {
 
         for (routine_id, by_rev) in self.definitions {
             if let Some(def) = data.routines.definitions.get_mut(&routine_id)
-                && let Some(rec) = by_rev.get(&def.revision)
+                && let Some(rec) = Self::resolve_revision(&by_rev, def.revision, def)
             {
                 rec.apply_to(def);
             }
             if let Some(revs) = data.routines.revisions.get_mut(&routine_id) {
                 for rev in revs {
-                    if let Some(rec) = by_rev.get(&rev.revision) {
+                    if let Some(rec) = Self::resolve_revision(&by_rev, rev.revision, rev) {
                         rec.apply_to(rev);
                     }
                 }
@@ -599,7 +644,7 @@ impl RoutineGatesSidecar {
                     entry.definition.revision
                 };
                 if entry_routine_id == &routine_id
-                    && let Some(rec) = by_rev.get(&entry_rev)
+                    && let Some(rec) = Self::resolve_revision(&by_rev, entry_rev, &entry.definition)
                 {
                     rec.apply_to(&mut entry.definition);
                 }
@@ -999,7 +1044,8 @@ impl Ledger {
         let state_dir = self.path.parent().expect("state directory");
         let sidecar_path = state_dir.join(ROUTINE_GATES_SIDECAR);
         let target_sidecar = RoutineGatesSidecar::from_owned(&self.data);
-        let union_sidecar = RoutineGatesSidecar::write_ahead_union(&self.sidecar, &target_sidecar);
+        let union_sidecar =
+            RoutineGatesSidecar::write_ahead_union(&self.sidecar, &target_sidecar, &self.data);
         let write_ahead_bytes = if union_sidecar != self.sidecar {
             Some(serde_json::to_vec(&union_sidecar)?)
         } else {
@@ -1876,5 +1922,294 @@ mod tests {
         assert_eq!(queued_rev2.definition.checkout, RoutineCheckout::Folder);
         assert_eq!(queued_rev2.definition.gate_command, None);
         assert_eq!(queued_rev2.definition.gate_authorized_by, None);
+    }
+
+    #[test]
+    fn routine_extensions_survive_legacy_revision_edits_and_respect_explicit_gate_aware_removals() {
+        use ox_desk_core::routines::{
+            RoutineCheckout, RoutineDefinition, RoutineRoute, RoutineStatus,
+        };
+
+        let strip_gate_fields = |obj: &mut Map<String, Value>| {
+            obj.remove("checkout");
+            obj.remove("gate_command");
+            obj.remove("gate_authorized_by");
+        };
+        let simulate_legacy_title_edit_and_claim =
+            |ledger_path: &Path, routine_id: &str, new_title: &str, run_id: &str, now: i64| {
+                let mut raw: Value =
+                    serde_json::from_slice(&fs::read(ledger_path).unwrap()).unwrap();
+                let new_rev = {
+                    let def_obj = raw
+                        .pointer_mut(&format!("/routines/definitions/{routine_id}"))
+                        .and_then(Value::as_object_mut)
+                        .expect("routine definition in ledger");
+                    let next_rev = def_obj["revision"].as_u64().unwrap() + 1;
+                    def_obj.insert("revision".into(), Value::from(next_rev));
+                    def_obj.insert("title".into(), Value::String(new_title.into()));
+                    def_obj.insert("updated_at".into(), Value::from(now));
+                    strip_gate_fields(def_obj);
+                    next_rev
+                };
+                let legacy_def_snapshot = raw
+                    .pointer(&format!("/routines/definitions/{routine_id}"))
+                    .unwrap()
+                    .clone();
+                if let Some(revs) = raw
+                    .pointer_mut("/routines/revisions")
+                    .and_then(Value::as_object_mut)
+                {
+                    for arr in revs.values_mut().filter_map(Value::as_array_mut) {
+                        for val in arr.iter_mut() {
+                            if let Some(obj) = val.as_object_mut() {
+                                strip_gate_fields(obj);
+                            }
+                        }
+                    }
+                    if let Some(arr) = revs.get_mut(routine_id).and_then(Value::as_array_mut) {
+                        arr.push(legacy_def_snapshot.clone());
+                    }
+                }
+                if let Some(runs) = raw
+                    .pointer_mut("/routines/runs")
+                    .and_then(Value::as_array_mut)
+                {
+                    for entry in runs.iter_mut() {
+                        if let Some(def_obj) =
+                            entry.get_mut("definition").and_then(Value::as_object_mut)
+                        {
+                            strip_gate_fields(def_obj);
+                        }
+                    }
+                }
+                let runs_arr = raw
+                    .pointer_mut("/routines/runs")
+                    .and_then(Value::as_array_mut)
+                    .expect("runs array");
+                runs_arr.push(serde_json::json!({
+                    "run": {
+                        "id": run_id,
+                        "routine": routine_id,
+                        "revision": new_rev,
+                        "occurrence": format!("legacy:{run_id}"),
+                        "scheduled_at": now,
+                        "event": null,
+                        "status": "queued",
+                        "thread": null,
+                        "folder": legacy_def_snapshot.get("folder").cloned().unwrap_or(Value::Null),
+                        "attempts": [],
+                        "error": null,
+                        "output": null,
+                        "previous_thread": null,
+                        "can_recover": false,
+                        "recovered_from": null,
+                    },
+                    "definition": legacy_def_snapshot,
+                    "baseline_turn": null,
+                    "sent": false,
+                    "cancelling": false,
+                    "checkpoint": null,
+                    "recovery_checkpoint": null,
+                    "last_action": null,
+                }));
+                fs::write(ledger_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+                new_rev
+            };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger_path = tmp.path().join(LEDGER);
+        let sidecar_path = tmp.path().join(ROUTINE_GATES_SIDECAR);
+        let mut db = Ledger::open(tmp.path()).unwrap();
+        let mut routine_id = String::new();
+        let mut historical_rev2_run_id = String::new();
+
+        // Revision 1 (no gate) -> Revision 2 (gate + worktree configured on gate-aware host).
+        db.change(|data| {
+            let rev1_def = RoutineDefinition {
+                id: String::new(),
+                revision: 0,
+                title: "Nightly audit".into(),
+                instructions: "Audit logs.".into(),
+                enabled: true,
+                archived: false,
+                owner: String::new(),
+                project: None,
+                folder: Some(tmp.path().to_path_buf()),
+                checkout: RoutineCheckout::Folder,
+                gate_command: None,
+                gate_authorized_by: None,
+                schedule: None,
+                event: None,
+                primary: RoutineRoute {
+                    route: Route::CODEX_SUBSCRIPTION,
+                    access: ox_desk_core::runtime::Access::ReadOnly,
+                    model: None,
+                },
+                backup: None,
+                continuing: false,
+                updated_at: 0,
+                updated_by: String::new(),
+            };
+            routine_id = data
+                .routines
+                .save(rev1_def, "host-1", "local-operator", 300)
+                .unwrap();
+
+            let mut rev2_def = data.routines.definitions[&routine_id].clone();
+            rev2_def.checkout = RoutineCheckout::Worktree;
+            rev2_def.gate_command = Some("test -s audit.ready".into());
+            data.routines
+                .save(rev2_def, "host-1", "local-operator", 301)
+                .unwrap();
+            let rev2 = data.routines.definitions[&routine_id].clone();
+            assert_eq!(rev2.revision, 2);
+            historical_rev2_run_id = data
+                .routines
+                .claim(rev2, "manual:rev2".into(), 302, None)
+                .unwrap();
+        })
+        .unwrap();
+        drop(db);
+
+        // Save a copy of the rev-2 state directory to also exercise explicit clear at 2 -> 3 below.
+        let branch_clear_dir = tempfile::tempdir().unwrap();
+        fs::copy(&ledger_path, branch_clear_dir.path().join(LEDGER)).unwrap();
+        fs::copy(
+            &sidecar_path,
+            branch_clear_dir.path().join(ROUTINE_GATES_SIDECAR),
+        )
+        .unwrap();
+
+        // Case 1: Legacy host edits the routine's title (incrementing revision 2 -> 3 while
+        // dropping `gate_command` and `checkout`) and queues a run at revision 3.
+        let new_rev = simulate_legacy_title_edit_and_claim(
+            &ledger_path,
+            &routine_id,
+            "Nightly audit (legacy rename)",
+            "legacy-run-rev3",
+            310,
+        );
+        assert_eq!(new_rev, 3);
+
+        let upgraded = Ledger::open(tmp.path()).unwrap();
+        let def_rev3 = &upgraded.data.routines.definitions[&routine_id];
+        assert_eq!(def_rev3.revision, 3);
+        assert_eq!(def_rev3.title, "Nightly audit (legacy rename)");
+        assert_eq!(def_rev3.checkout, RoutineCheckout::Worktree);
+        assert_eq!(
+            def_rev3.gate_command.as_deref(),
+            Some("test -s audit.ready")
+        );
+        assert_eq!(
+            def_rev3.gate_authorized_by.as_deref(),
+            Some("local-operator")
+        );
+
+        let legacy_exec_rev3 = upgraded.data.routines.get("legacy-run-rev3").unwrap();
+        assert_eq!(legacy_exec_rev3.run.status, RoutineStatus::Queued);
+        assert_eq!(legacy_exec_rev3.definition.revision, 3);
+        assert_eq!(
+            legacy_exec_rev3.definition.checkout,
+            RoutineCheckout::Worktree
+        );
+        assert_eq!(
+            legacy_exec_rev3.definition.gate_command.as_deref(),
+            Some("test -s audit.ready")
+        );
+        assert_eq!(
+            legacy_exec_rev3.definition.gate_authorized_by.as_deref(),
+            Some("local-operator")
+        );
+
+        // Case 2: Starting from revision 2, a gate-aware host explicitly clears
+        // `gate_command = None` and `checkout = Folder` (incrementing revision 2 -> 3).
+        let clear_ledger_path = branch_clear_dir.path().join(LEDGER);
+        let clear_sidecar_path = branch_clear_dir.path().join(ROUTINE_GATES_SIDECAR);
+        let mut gate_aware = Ledger::open(branch_clear_dir.path()).unwrap();
+        gate_aware
+            .change(|data| {
+                let mut clear_edit = data.routines.definitions[&routine_id].clone();
+                assert_eq!(clear_edit.revision, 2);
+                clear_edit.checkout = RoutineCheckout::Folder;
+                clear_edit.gate_command = None;
+                clear_edit.gate_authorized_by = None;
+                data.routines
+                    .save(clear_edit, "host-1", "local-operator", 320)
+                    .unwrap();
+                assert_eq!(data.routines.definitions[&routine_id].revision, 3);
+            })
+            .unwrap();
+        drop(gate_aware);
+
+        let reopened_after_clear = Ledger::open(branch_clear_dir.path()).unwrap();
+        let cleared_rev3 = &reopened_after_clear.data.routines.definitions[&routine_id];
+        assert_eq!(cleared_rev3.revision, 3);
+        assert_eq!(cleared_rev3.checkout, RoutineCheckout::Folder);
+        assert_eq!(cleared_rev3.gate_command, None);
+        assert_eq!(cleared_rev3.gate_authorized_by, None);
+        drop(reopened_after_clear);
+
+        // Case 3: After the explicit clear at revision 3, a legacy host edits the title to
+        // revision 4 and queues a run -> `Ledger::open` keeps them cleared (inheriting rev 3, not rev 2).
+        let rev4 = simulate_legacy_title_edit_and_claim(
+            &clear_ledger_path,
+            &routine_id,
+            "Nightly audit (legacy rename after clear)",
+            "legacy-run-rev4",
+            330,
+        );
+        assert_eq!(rev4, 4);
+
+        let mut reopened_rev4 = Ledger::open(branch_clear_dir.path()).unwrap();
+        let def_rev4 = &reopened_rev4.data.routines.definitions[&routine_id];
+        assert_eq!(def_rev4.revision, 4);
+        assert_eq!(def_rev4.title, "Nightly audit (legacy rename after clear)");
+        assert_eq!(def_rev4.checkout, RoutineCheckout::Folder);
+        assert_eq!(def_rev4.gate_command, None);
+        assert_eq!(def_rev4.gate_authorized_by, None);
+
+        let legacy_exec_rev4 = reopened_rev4.data.routines.get("legacy-run-rev4").unwrap();
+        assert_eq!(legacy_exec_rev4.definition.revision, 4);
+        assert_eq!(
+            legacy_exec_rev4.definition.checkout,
+            RoutineCheckout::Folder
+        );
+        assert_eq!(legacy_exec_rev4.definition.gate_command, None);
+        assert_eq!(legacy_exec_rev4.definition.gate_authorized_by, None);
+
+        // Historical revision 2 run still retains its own recorded gate/worktree snapshot.
+        let hist_rev2 = reopened_rev4
+            .data
+            .routines
+            .get(&historical_rev2_run_id)
+            .unwrap();
+        assert_eq!(hist_rev2.definition.checkout, RoutineCheckout::Worktree);
+        assert_eq!(
+            hist_rev2.definition.gate_command.as_deref(),
+            Some("test -s audit.ready")
+        );
+
+        // Deleting the routine prunes its `definitions` sidecar record while preserving
+        // historical run sidecar records.
+        reopened_rev4
+            .change(|data| {
+                data.routines.definitions.remove(&routine_id);
+                data.routines.revisions.remove(&routine_id);
+            })
+            .unwrap();
+        drop(reopened_rev4);
+
+        let sidecar_json: Value =
+            serde_json::from_slice(&fs::read(&clear_sidecar_path).unwrap()).unwrap();
+        assert!(
+            sidecar_json.get("definitions").is_none(),
+            "deleted routine must be pruned from sidecar definitions: {sidecar_json}"
+        );
+        assert!(
+            sidecar_json
+                .pointer(&format!("/runs/{historical_rev2_run_id}"))
+                .is_some(),
+            "historical run record must remain in sidecar runs: {sidecar_json}"
+        );
     }
 }

@@ -685,6 +685,7 @@ pub fn resolve_branch_base(repo: &Path, requested: Option<&str>) -> io::Result<R
     ] {
         raw_candidates.push(standard.to_owned());
     }
+    let mut upstream_candidate: Option<String> = None;
     if let Ok(out) = git(repo)
         .args([
             "rev-parse",
@@ -698,6 +699,7 @@ pub fn resolve_branch_base(repo: &Path, requested: Option<&str>) -> io::Result<R
     {
         let upstream = text.trim();
         if !upstream.is_empty() && valid_rev_name(upstream) {
+            upstream_candidate = Some(upstream.to_owned());
             raw_candidates.push(upstream.to_owned());
         }
     }
@@ -729,28 +731,17 @@ pub fn resolve_branch_base(repo: &Path, requested: Option<&str>) -> io::Result<R
                 }
             }
         } else {
-            let current_remote = branch.as_deref().map(|b| format!("origin/{b}"));
-            candidates
-                .iter()
-                .find(|(name, commit)| {
-                    branch.as_deref() != Some(name.as_str())
-                        && current_remote.as_deref() != Some(name.as_str())
-                        && name != "HEAD~1"
-                        && commit != &head_commit
-                })
-                .or_else(|| {
-                    candidates.iter().find(|(name, _)| {
-                        branch.as_deref() != Some(name.as_str())
-                            && current_remote.as_deref() != Some(name.as_str())
-                            && name != "HEAD~1"
-                    })
-                })
-                .or_else(|| {
-                    candidates
-                        .iter()
-                        .find(|(name, _)| branch.as_deref() != Some(name.as_str()))
-                })
-                .or_else(|| candidates.first())
+            let non_parent = candidates.iter().find(|(name, _)| name != "HEAD~1");
+            let selected = match non_parent {
+                Some((name, _)) if branch.as_deref() == Some(name.as_str()) => upstream_candidate
+                    .as_deref()
+                    .filter(|u| branch.as_deref() != Some(*u))
+                    .and_then(|u| candidates.iter().find(|(cname, _)| cname == u))
+                    .or(non_parent),
+                Some(_) => non_parent,
+                None => candidates.first(),
+            };
+            selected
                 .cloned()
                 .unwrap_or_else(|| (head_label.clone(), head_commit.clone()))
         };
@@ -1309,6 +1300,133 @@ mod git_diff_tests {
             !diff.patch.contains("README.md"),
             "three-dot diff excludes commits only on main"
         );
+    }
+
+    #[test]
+    fn preserves_default_base_when_feature_or_main_equals_remote_head_even_if_local_main_is_behind()
+    {
+        let remote_dir = tempfile::tempdir().unwrap();
+        let remote_path = remote_dir.path();
+        run(git(remote_path).args(["init", "--bare", "-b", "main"])).unwrap();
+
+        let dir = init_repo();
+        let p = dir.path();
+        let stale_main_oid = head_commit(p).unwrap().unwrap();
+        run(git(p).args(["remote", "add", "origin", remote_path.to_str().unwrap()])).unwrap();
+        run(git(p).args(["push", "-u", "origin", "main"])).unwrap();
+
+        // Create an unrelated `origin/develop` branch at the old commit so skipping the default
+        // base would also risk falling through to another remote branch.
+        run(git(p).args(["push", "origin", "main:refs/heads/develop"])).unwrap();
+
+        // Advance `origin/main` in a separate pusher clone while leaving `p`'s local `main` behind!
+        let pusher_dir = tempfile::tempdir().unwrap();
+        let pusher = pusher_dir.path();
+        run(git(pusher).args(["clone", remote_path.to_str().unwrap(), "."])).unwrap();
+        run(git(pusher).args(["config", "user.email", "ox@example.com"])).unwrap();
+        run(git(pusher).args(["config", "user.name", "OX Test"])).unwrap();
+        fs::write(
+            pusher.join("lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\npub fn upstream_only() -> i32 {\n    42\n}\n",
+        )
+        .unwrap();
+        run(git(pusher).args(["commit", "-am", "upstream commit on origin/main"])).unwrap();
+        run(git(pusher).args(["push", "origin", "main"])).unwrap();
+
+        // Fetch `origin` in `p` without fast-forwarding local `main`, and set `origin/HEAD -> origin/main`.
+        run(git(p).args(["fetch", "origin"])).unwrap();
+        run(git(p).args(["remote", "set-head", "origin", "main"])).unwrap();
+        let origin_main_oid = resolve_commit(p, "origin/main").unwrap();
+        assert_ne!(origin_main_oid, stale_main_oid);
+        assert_eq!(resolve_commit(p, "main").unwrap(), stale_main_oid);
+
+        // 1. Feature branch created at `origin/main` while local `main` is stale:
+        // must select `origin/main` and produce an empty Branch diff!
+        run(git(p).args(["checkout", "-b", "feat/at-origin-main", "origin/main"])).unwrap();
+        let resolved_feat = resolve_branch_base(p, None).unwrap();
+        assert_eq!(resolved_feat.base_label, "origin/main");
+        assert_eq!(resolved_feat.base_commit, origin_main_oid);
+        assert_eq!(resolved_feat.merge_base, origin_main_oid);
+        assert_eq!(resolved_feat.head_label, "feat/at-origin-main");
+        assert_eq!(resolved_feat.head_commit, origin_main_oid);
+        let feat_diff = bounded_commit_diff(
+            p,
+            &resolved_feat.merge_base,
+            &resolved_feat.head_commit,
+            64 * 1024,
+        )
+        .unwrap();
+        assert!(
+            feat_diff.patch.is_empty(),
+            "feature branch at origin/main must have empty branch diff, got:\n{}",
+            feat_diff.patch
+        );
+
+        // 2. Working directly on local `main` when `origin/main` exists:
+        // compares against `origin/main` (both when fast-forwarded equal and when ahead),
+        // never skipping to `origin/develop`.
+        run(git(p).args(["checkout", "main"])).unwrap();
+        run(git(p).args(["merge", "--ff-only", "origin/main"])).unwrap();
+        let resolved_on_main = resolve_branch_base(p, None).unwrap();
+        assert_eq!(resolved_on_main.base_label, "origin/main");
+        assert_eq!(resolved_on_main.merge_base, origin_main_oid);
+        let on_main_equal_diff = bounded_commit_diff(
+            p,
+            &resolved_on_main.merge_base,
+            &resolved_on_main.head_commit,
+            64 * 1024,
+        )
+        .unwrap();
+        assert!(on_main_equal_diff.patch.is_empty());
+
+        fs::write(p.join("unpushed.txt"), "local main ahead\n").unwrap();
+        run(git(p).args(["add", "unpushed.txt"])).unwrap();
+        run(git(p).args(["commit", "-m", "unpushed on main"])).unwrap();
+        let resolved_main_ahead = resolve_branch_base(p, None).unwrap();
+        assert_eq!(resolved_main_ahead.base_label, "origin/main");
+        let main_ahead_diff = bounded_commit_diff(
+            p,
+            &resolved_main_ahead.merge_base,
+            &resolved_main_ahead.head_commit,
+            64 * 1024,
+        )
+        .unwrap();
+        assert!(main_ahead_diff.patch.contains("unpushed.txt"));
+
+        // 2b. Advertised `origin/HEAD` pointing to a non-standard default branch (`origin/release`)
+        // at the same commit as `feat/from-release` still wins over an older `origin/main`.
+        let ahead_oid = head_commit(p).unwrap().unwrap();
+        run(git(p).args(["push", "origin", "HEAD:refs/heads/release"])).unwrap();
+        run(git(p).args(["fetch", "origin"])).unwrap();
+        run(git(p).args(["remote", "set-head", "origin", "release"])).unwrap();
+        run(git(p).args(["checkout", "-b", "feat/from-release", "origin/release"])).unwrap();
+        let resolved_adv = resolve_branch_base(p, None).unwrap();
+        assert_eq!(resolved_adv.base_label, "origin/release");
+        assert_eq!(resolved_adv.merge_base, ahead_oid);
+        assert_eq!(resolved_adv.head_commit, ahead_oid);
+
+        // 3. Working directly on local `main` with NO remote (even when an unrelated stale
+        // local `develop` branch and `HEAD~1` exist): returns clean empty diff against `main`.
+        let local_only_dir = init_repo();
+        let lp = local_only_dir.path();
+        run(git(lp).args(["branch", "develop"])).unwrap();
+        fs::write(lp.join("second.txt"), "on main\n").unwrap();
+        run(git(lp).args(["add", "second.txt"])).unwrap();
+        run(git(lp).args(["commit", "-m", "second commit on local main"])).unwrap();
+        let resolved_local_main = resolve_branch_base(lp, None).unwrap();
+        assert_eq!(resolved_local_main.base_label, "main");
+        assert_eq!(
+            resolved_local_main.merge_base,
+            resolved_local_main.head_commit
+        );
+        let local_main_diff = bounded_commit_diff(
+            lp,
+            &resolved_local_main.merge_base,
+            &resolved_local_main.head_commit,
+            64 * 1024,
+        )
+        .unwrap();
+        assert!(local_main_diff.patch.is_empty());
     }
 
     #[test]
