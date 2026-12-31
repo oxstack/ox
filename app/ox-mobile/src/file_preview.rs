@@ -349,7 +349,7 @@ pub(crate) fn attach_preview_png_to_store(
     let image = crate::image_attachments::encode(
         png_bytes,
         budget,
-        Some(name).filter(|_| all_files),
+        all_files.then_some(name),
         inline_images,
     )?;
     store.attach_image(owner, image.clone());
