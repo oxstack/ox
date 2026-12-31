@@ -1666,16 +1666,29 @@ fn read_bounded_jsonl_lines(path: &Path, total_size: u64) -> io::Result<Vec<Stri
         }
     }
 
-    // Seek to tail chunk as raw bytes and discard everything up to and including the first `\n`
-    // so a multibyte UTF-8 character split at `tail_start` also never fails with `InvalidData`.
+    // Seek 1 byte before `tail_start` so we can detect whether `tail_start` already sits on a
+    // record boundary (`\n`), preserving aligned tail records while still discarding mid-line
+    // fragments (and any multibyte UTF-8 split at `tail_start`).
     let tail_start = total_size.saturating_sub(MAX_TAIL_READ_BYTES);
-    file.seek(SeekFrom::Start(tail_start))?;
-    let mut tail_raw = Vec::with_capacity(MAX_TAIL_READ_BYTES as usize);
-    file.take(MAX_TAIL_READ_BYTES).read_to_end(&mut tail_raw)?;
-    if let Some(first_nl) = tail_raw.iter().position(|&b| b == b'\n') {
-        for raw_line in tail_raw[first_nl + 1..].split(|&b| b == b'\n') {
-            push_decoded_jsonl_line(&mut lines, raw_line);
+    let check_start = tail_start.saturating_sub(1);
+    let prefix_bytes = tail_start - check_start;
+    file.seek(SeekFrom::Start(check_start))?;
+    let mut tail_raw = Vec::with_capacity((MAX_TAIL_READ_BYTES + prefix_bytes) as usize);
+    file.take(MAX_TAIL_READ_BYTES + prefix_bytes)
+        .read_to_end(&mut tail_raw)?;
+    let tail_slice = if prefix_bytes == 1 {
+        if tail_raw.first() == Some(&b'\n') {
+            &tail_raw[1..]
+        } else if let Some(first_nl) = tail_raw.iter().position(|&b| b == b'\n') {
+            &tail_raw[first_nl + 1..]
+        } else {
+            &[][..]
         }
+    } else {
+        &tail_raw[..]
+    };
+    for raw_line in tail_slice.split(|&b| b == b'\n') {
+        push_decoded_jsonl_line(&mut lines, raw_line);
     }
     Ok(lines)
 }
