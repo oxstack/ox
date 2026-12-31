@@ -26,7 +26,7 @@ use std::{
 
 const INDEX_FILE: &str = "transcript-index-v2.json";
 const LEGACY_INDEX_FILE: &str = "transcript-index-v1.json";
-const INDEX_VERSION: u32 = 3;
+const INDEX_VERSION: u32 = 4;
 
 const MAX_DISCOVERED_CANDIDATES: usize = 16_384;
 const MAX_INDEXED_DOCS: usize = 2048;
@@ -170,6 +170,8 @@ struct IndexedDoc {
     parent_thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     worker: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    model_hints: Vec<String>,
     title: String,
     updated_at: i64,
     text: String,
@@ -375,19 +377,47 @@ fn load_and_refresh_docs(
             && existing.mtime_nsec == candidate.mtime_nsec
             && existing.file_size == candidate.file_size
         {
-            if is_api_candidate
-                && let Some(auth_route) = api_resolver.resolve_authoritative(
+            if is_api_candidate {
+                let effective_parent = existing.parent_thread_id.as_deref().or_else(|| {
+                    durable_by_runtime_id
+                        .get(&(existing.route.runtime, existing.thread_id.clone()))
+                        .and_then(|m| m.parent_thread_id.as_deref())
+                });
+                match api_resolver.resolve_for_candidate(
                     existing.route.runtime,
                     &existing.project,
                     &existing.thread_id,
-                    existing.parent_thread_id.as_deref(),
-                )
-                && existing.route != auth_route
-            {
-                existing.route = auth_route;
-                dirty = true;
+                    effective_parent,
+                    &existing.model_hints,
+                ) {
+                    Some((resolved_route, cacheable)) => {
+                        if existing.route != resolved_route || !cacheable {
+                            existing.route = resolved_route;
+                            dirty = true;
+                        }
+                        Some((existing, cacheable))
+                    }
+                    None => {
+                        dirty = true;
+                        None
+                    }
+                }
+            } else if matches!(candidate.kind, CandidateKind::OpenCodeLedgerEntry { .. }) {
+                if let Some(dmeta) =
+                    durable_by_runtime_id.get(&(Runtime::OpenCode, existing.thread_id.clone()))
+                {
+                    if existing.route != dmeta.scope.route {
+                        existing.route = dmeta.scope.route.clone();
+                        dirty = true;
+                    }
+                    Some((existing, true))
+                } else {
+                    dirty = true;
+                    None
+                }
+            } else {
+                Some((existing, true))
             }
-            Some((existing, true))
         } else if let Some((parsed, cacheable)) =
             parse_candidate(&candidate, &agy_meta, &durable_by_runtime_id, &api_resolver)
         {
@@ -525,6 +555,7 @@ fn load_and_refresh_docs(
                         thread_id: ov.thread_id.clone(),
                         parent_thread_id: ov.parent_thread_id.clone(),
                         worker: ov.worker,
+                        model_hints: Vec::new(),
                         title: if ov.title.trim().is_empty() {
                             "Untitled thread".into()
                         } else {
@@ -1256,7 +1287,8 @@ fn load_claude_api_aliases(sources: &TranscriptSources) -> HashMap<(PathBuf, Str
 #[derive(Default)]
 struct ConfiguredApiAliases {
     known_aliases: HashSet<String>,
-    vendor_prefixes: HashSet<String>,
+    discovery_vendor_prefixes: HashSet<String>,
+    vendor_upstream_to_alias: HashMap<(String, String), String>,
     upstream_to_alias: HashMap<String, Option<String>>,
 }
 
@@ -1285,10 +1317,16 @@ impl ConfiguredApiAliases {
             if vendor_key.trim().is_empty() {
                 continue;
             }
-            out.vendor_prefixes.insert(vendor_key.to_owned());
             let Some(vendor_tbl) = vendor_item.as_table_like() else {
                 continue;
             };
+            let discovery = vendor_tbl
+                .get("discovery")
+                .and_then(toml_edit::Item::as_bool)
+                .unwrap_or(true);
+            if discovery {
+                out.discovery_vendor_prefixes.insert(vendor_key.to_owned());
+            }
             let iter_models: Vec<&dyn toml_edit::TableLike> = match vendor_tbl.get("models") {
                 Some(toml_edit::Item::ArrayOfTables(aot)) => {
                     aot.iter().map(|t| t as &dyn toml_edit::TableLike).collect()
@@ -1323,6 +1361,8 @@ impl ConfiguredApiAliases {
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("{vendor_key}/{id}"));
                 out.known_aliases.insert(alias.clone());
+                out.vendor_upstream_to_alias
+                    .insert((vendor_key.to_owned(), id.to_owned()), alias.clone());
                 match out.upstream_to_alias.entry(id.to_owned()) {
                     std::collections::hash_map::Entry::Vacant(e) => {
                         e.insert(Some(alias));
@@ -1338,7 +1378,7 @@ impl ConfiguredApiAliases {
         out
     }
 
-    fn resolve(&self, model: &str) -> Option<String> {
+    fn resolve_static(&self, model: &str) -> Option<String> {
         let trimmed = model.trim();
         if trimmed.is_empty() || trimmed == "<synthetic>" {
             return None;
@@ -1348,11 +1388,41 @@ impl ConfiguredApiAliases {
         }
         if let Some((prefix, rest)) = trimmed.split_once('/')
             && !rest.is_empty()
-            && self.vendor_prefixes.contains(prefix)
+            && let Some(alias) = self
+                .vendor_upstream_to_alias
+                .get(&(prefix.to_owned(), rest.to_owned()))
+        {
+            return Some(alias.clone());
+        }
+        self.upstream_to_alias.get(trimmed).and_then(Clone::clone)
+    }
+
+    fn resolve_discovered_prefix(&self, model: &str) -> Option<String> {
+        let trimmed = model.trim();
+        if trimmed.is_empty() || trimmed == "<synthetic>" {
+            return None;
+        }
+        if let Some((prefix, rest)) = trimmed.split_once('/')
+            && !rest.is_empty()
+            && self.discovery_vendor_prefixes.contains(prefix)
         {
             return Some(trimmed.to_owned());
         }
-        self.upstream_to_alias.get(trimmed).and_then(Clone::clone)
+        None
+    }
+
+    fn resolve_hints(&self, hints: &[String]) -> Option<String> {
+        for hint in hints {
+            if let Some(alias) = self.resolve_static(hint) {
+                return Some(alias);
+            }
+        }
+        for hint in hints {
+            if let Some(alias) = self.resolve_discovered_prefix(hint) {
+                return Some(alias);
+            }
+        }
+        None
     }
 }
 
@@ -1511,17 +1581,15 @@ impl<'a> ApiRouteResolver<'a> {
         project: &Path,
         thread_id: &str,
         parent_thread_id: Option<&str>,
-        model_hints: &[Option<&str>],
+        model_hints: &[String],
     ) -> Option<(Route, bool)> {
         if let Some(route) =
             self.resolve_authoritative(runtime, project, thread_id, parent_thread_id)
         {
             return Some((route, true));
         }
-        for hint in model_hints.iter().flatten() {
-            if let Some(alias) = self.configured.resolve(hint) {
-                return Some((runtime.route(Some(alias)), true));
-            }
+        if let Some(alias) = self.configured.resolve_hints(model_hints) {
+            return Some((runtime.route(Some(alias)), true));
         }
         if let Some(route) = self.overlay_api_route(runtime, project, thread_id) {
             return Some((route, false));
@@ -1714,13 +1782,21 @@ fn parse_codex_jsonl(
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
     })?;
+    let mut model_hints = Vec::new();
+    if api_profile {
+        for m in [turn_model, meta_model].into_iter().flatten() {
+            if !model_hints.contains(&m) {
+                model_hints.push(m);
+            }
+        }
+    }
     let (route, cacheable) = if api_profile {
         api_resolver.resolve_for_candidate(
             Runtime::Codex,
             &project,
             &id,
             parent_id.as_deref(),
-            &[turn_model.as_deref(), meta_model.as_deref()],
+            &model_hints,
         )?
     } else {
         (Route::CODEX_SUBSCRIPTION, true)
@@ -1738,6 +1814,7 @@ fn parse_codex_jsonl(
             thread_id: id,
             parent_thread_id: parent_id,
             worker,
+            model_hints,
             title: title.unwrap_or_else(|| "Untitled thread".into()),
             updated_at: candidate.mtime_sec,
             text,
@@ -1834,13 +1911,21 @@ fn parse_claude_jsonl(
             format!("claude:{scope_tag}:{p}")
         }
     });
+    let mut model_hints = Vec::new();
+    if api_profile {
+        for m in [requested_model, native_model].into_iter().flatten() {
+            if !model_hints.contains(&m) {
+                model_hints.push(m);
+            }
+        }
+    }
     let (route, cacheable) = if api_profile {
         api_resolver.resolve_for_candidate(
             Runtime::Claude,
             &project,
             &thread_id,
             parent_thread_id.as_deref(),
-            &[requested_model.as_deref(), native_model.as_deref()],
+            &model_hints,
         )?
     } else {
         (Runtime::Claude.route(None), true)
@@ -1857,6 +1942,7 @@ fn parse_claude_jsonl(
             thread_id,
             parent_thread_id,
             worker,
+            model_hints,
             title: title
                 .or(first_user)
                 .unwrap_or_else(|| "Untitled thread".into()),
@@ -1931,6 +2017,7 @@ fn parse_antigravity_jsonl(
         thread_id: session_id.to_owned(),
         parent_thread_id,
         worker,
+        model_hints: Vec::new(),
         title,
         updated_at: candidate.mtime_sec,
         text,
@@ -2106,6 +2193,7 @@ fn parse_oxa_jsonl(
         thread_id: id,
         parent_thread_id,
         worker,
+        model_hints: Vec::new(),
         title,
         updated_at,
         text,
@@ -2215,6 +2303,7 @@ fn parse_oxa_saved_json(
         thread_id: id,
         parent_thread_id,
         worker,
+        model_hints: Vec::new(),
         title: title.unwrap_or_else(|| "Untitled thread".into()),
         updated_at,
         text,
@@ -2296,6 +2385,7 @@ fn parse_opencode_snapshot(
         thread_id: id,
         parent_thread_id,
         worker,
+        model_hints: Vec::new(),
         title,
         updated_at,
         text,
@@ -2374,6 +2464,7 @@ fn parse_opencode_ledger_entry(
         thread_id: session_id.to_owned(),
         parent_thread_id: dmeta.parent_thread_id.clone(),
         worker: dmeta.worker,
+        model_hints: Vec::new(),
         title,
         updated_at: updated_at.max(dmeta.updated_at),
         text,
@@ -3614,5 +3705,143 @@ mod tests {
         assert_eq!(cli_hits.len(), 1);
         assert_eq!(cli_hits[0].thread_id, "codex-unbound-1");
         assert_eq!(cli_hits[0].scope.route, Route::codex_api("cli-fast".into()));
+
+        // F. Cached API transcripts revalidate cleanly when aliases in `codeox.toml` or
+        //    `claude-routes.json` (`Bindings`) are renamed or removed without touching `.jsonl` files!
+        fs::write(
+            codex_home.join("codeox.toml"),
+            "[providers.vendor]\nname = \"Vendor\"\nbase_url = \"https://api.example.test/v1\"\nwire_api = \"responses\"\nenv_key = \"VENDOR_KEY\"\ndiscovery = false\n[[providers.vendor.models]]\nid = \"gpt-5.4-raw\"\nalias = \"cli-turbo\"\n",
+        )
+        .unwrap();
+        assert!(
+            search_with_durable(
+                &sources,
+                &[],
+                &[],
+                &TranscriptSearchQuery {
+                    query: "unbound_wrong_route_sentinel".into(),
+                    scope: Some(Scope {
+                        project: proj.clone(),
+                        route: Route::codex_api("cli-fast".into()),
+                    }),
+                    limit: Some(10),
+                    ..Default::default()
+                },
+                Some(std::slice::from_ref(&proj)),
+                std::slice::from_ref(&proj),
+            )
+            .is_empty(),
+            "old cached codeox.toml alias must not survive rename"
+        );
+        let renamed_cli_hits = search_with_durable(
+            &sources,
+            &[],
+            &[],
+            &TranscriptSearchQuery {
+                query: "unbound_wrong_route_sentinel".into(),
+                scope: Some(Scope {
+                    project: proj.clone(),
+                    route: Route::codex_api("cli-turbo".into()),
+                }),
+                limit: Some(10),
+                ..Default::default()
+            },
+            Some(std::slice::from_ref(&proj)),
+            std::slice::from_ref(&proj),
+        );
+        assert_eq!(renamed_cli_hits.len(), 1);
+        assert_eq!(
+            renamed_cli_hits[0].scope.route,
+            Route::codex_api("cli-turbo".into())
+        );
+
+        // Removing the `codeox.toml` alias evicts the cached Codex API route cleanly:
+        fs::remove_file(codex_home.join("codeox.toml")).unwrap();
+        assert!(
+            search_with_durable(
+                &sources,
+                &[],
+                &[],
+                &TranscriptSearchQuery {
+                    query: "unbound_wrong_route_sentinel".into(),
+                    include_all_projects: true,
+                    ..Default::default()
+                },
+                None,
+                std::slice::from_ref(&proj),
+            )
+            .is_empty(),
+            "removed codeox.toml alias must evict stale cached API route"
+        );
+
+        // Replacing and removing a Claude `Bindings` (`claude-routes.json`) alias also updates/evicts cache:
+        fs::remove_file(sources.desktop_dir.join("claude-routes.json")).unwrap();
+        let claude_renamed_route = Runtime::Claude.route(Some("renamed-claude-api".into()));
+        ox_desk_core::claude::catalog::Bindings::new(
+            sources.desktop_dir.join("claude-routes.json"),
+        )
+        .bind(
+            &proj,
+            &codex_home.join("ox-clients/claude"),
+            claude_uuid,
+            "renamed-claude-api",
+        )
+        .unwrap();
+        assert!(
+            search_with_durable(
+                &sources,
+                &[],
+                &[],
+                &TranscriptSearchQuery {
+                    query: "claude_api_saved_marker".into(),
+                    scope: Some(Scope {
+                        project: proj.clone(),
+                        route: claude_fast_route.clone(),
+                    }),
+                    limit: Some(10),
+                    ..Default::default()
+                },
+                Some(std::slice::from_ref(&proj)),
+                std::slice::from_ref(&proj),
+            )
+            .is_empty(),
+            "old cached Claude binding alias must not survive rename"
+        );
+        let renamed_claude_hits = search_with_durable(
+            &sources,
+            &[],
+            &[],
+            &TranscriptSearchQuery {
+                query: "claude_api_saved_marker".into(),
+                scope: Some(Scope {
+                    project: proj.clone(),
+                    route: claude_renamed_route.clone(),
+                }),
+                limit: Some(10),
+                ..Default::default()
+            },
+            Some(std::slice::from_ref(&proj)),
+            std::slice::from_ref(&proj),
+        );
+        assert_eq!(renamed_claude_hits.len(), 1);
+        assert_eq!(renamed_claude_hits[0].scope.route, claude_renamed_route);
+
+        fs::remove_file(sources.desktop_dir.join("claude-routes.json")).unwrap();
+        assert!(
+            search_with_durable(
+                &sources,
+                &[],
+                &[],
+                &TranscriptSearchQuery {
+                    query: "claude_api_saved_marker".into(),
+                    include_all_projects: true,
+                    ..Default::default()
+                },
+                None,
+                std::slice::from_ref(&proj),
+            )
+            .is_empty(),
+            "removed Claude binding alias must evict stale cached API route"
+        );
     }
 }

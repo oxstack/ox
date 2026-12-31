@@ -339,7 +339,8 @@ impl QuotaResumeStore {
     }
 
     /// Defer a due armed entry to a later still-exhausted blocking window (`later_resets_at`),
-    /// clearing any `pending_delivery` and persisting to disk BEFORE mutating in-memory state.
+    /// preserving any existing `pending_delivery` (`delivery_id`) for ledger deduplication and
+    /// persisting to disk BEFORE mutating in-memory state.
     pub(crate) fn reschedule_blocking(
         &mut self,
         scope: &Scope,
@@ -351,7 +352,8 @@ impl QuotaResumeStore {
         let Some(existing) = self.armed.get(&key) else {
             return Ok(false);
         };
-        if existing.resets_at == later_resets_at && existing.pending_delivery.is_none() {
+        let label_unchanged = later_label.is_none() || existing.window_label == later_label;
+        if existing.resets_at == later_resets_at && label_unchanged {
             return Ok(false);
         }
         let mut candidate = self.armed.clone();
@@ -360,7 +362,6 @@ impl QuotaResumeStore {
             if later_label.is_some() {
                 entry.window_label = later_label;
             }
-            entry.pending_delivery = None;
         }
         self.write_armed_to_disk(&candidate)?;
         self.armed = candidate;
@@ -1492,6 +1493,218 @@ mod tests {
                 .iter()
                 .any(|n| n.scope == agy_scope && n.session == "t-agy"),
             "continuation notice must be committed once weekly window resets"
+        );
+    }
+
+    #[test]
+    fn reschedule_blocking_preserves_pending_delivery_id_and_deduplicates_ledger_after_crash() {
+        use crate::{
+            engine::{Engine, Live, Tracker},
+            runtime::RuntimeConfig,
+        };
+        use ox_desk_core::{
+            host_protocol::{Cursor, ScopeState, Server, SessionView},
+            inbox::Inbox,
+            links::LinkEvent,
+            runtime::Runtime,
+            store::{Profile, Store},
+            usage::{probe::Outcome, reported::ReportedWindow},
+        };
+        use std::collections::BTreeMap;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let state = root.join("state");
+        let desktop = root.join("desktop");
+        let proj = root.join("proj");
+        for dir in [&state, &desktop, &proj] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let make_config = || RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: desktop.clone(),
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let scope = Scope {
+            project: proj.clone(),
+            route: Runtime::Antigravity.route(None),
+        };
+        let attach_live_scope = |engine: &mut Engine| {
+            let mut store = Store::remote_client(
+                Profile {
+                    project: proj.clone(),
+                    route: Runtime::Antigravity.route(None),
+                    provider: "antigravity".into(),
+                },
+                |_action, _approval| Ok("sent".into()),
+            );
+            store.apply(LinkEvent::Host(Box::new(Server::Snapshot {
+                cursor: Cursor {
+                    epoch: "e".into(),
+                    seq: 1,
+                },
+                scopes: vec![ScopeState {
+                    scope: scope.clone(),
+                    connection: "ready".into(),
+                    capabilities: vec!["start".into()],
+                    sessions: vec![SessionView {
+                        id: "t-crash".into(),
+                        title: "Crash Recovery Session".into(),
+                        parent: None,
+                        status: "idle".into(),
+                        updated_at: 1_500,
+                        capabilities: vec!["open".into()],
+                        detail: json!({"last_result": {"completed_at": 1_500}}),
+                    }],
+                    asks: vec![],
+                    transcripts: Default::default(),
+                    detail: json!({}),
+                    synced: Default::default(),
+                }],
+            })));
+            let _ = store.drain(vec![], Instant::now());
+            engine.running.insert(
+                scope.clone(),
+                Live {
+                    state: store.host_snapshot(&scope),
+                    store,
+                    launching: None,
+                    fork_origin: None,
+                    confirming: None,
+                    opening: None,
+                    awaiting_input: Default::default(),
+                    terminal: None,
+                    schema_started: true,
+                    recovered: vec![],
+                    inbox: Inbox::new(|| {}),
+                    generation: 1,
+                    tokens: HashMap::new(),
+                    tracker: Tracker::new(),
+                    held_handoff: None,
+                },
+            );
+        };
+
+        // 1. Pre-crash: arm for 5h reset (`2_000`), persist `pending_delivery` via `prepare_due`,
+        //    and enqueue the wake notice in the durable ledger — then crash BEFORE `complete_delivery`!
+        let first_delivery_id = {
+            let (tx, _rx) = std::sync::mpsc::sync_channel(32);
+            let mut engine = Engine::open(make_config(), &state, tx).unwrap();
+            attach_live_scope(&mut engine);
+            engine
+                .quota_resumes
+                .arm(
+                    scope.clone(),
+                    "t-crash".into(),
+                    Some(2_000),
+                    Some((2_000, Some("5h".into()))),
+                    1_500,
+                )
+                .unwrap();
+
+            let prepared = engine
+                .quota_resumes
+                .prepare_due(2_001, Instant::now())
+                .unwrap();
+            assert_eq!(prepared.len(), 1);
+            let delivery_id = prepared[0]
+                .pending_delivery
+                .as_ref()
+                .unwrap()
+                .delivery_id
+                .clone();
+
+            engine
+                .wake_session_advisory(
+                    &scope,
+                    "t-crash",
+                    "Continue from where the previous turn paused at the subscription usage limit."
+                        .into(),
+                    Some(delivery_id.clone()),
+                )
+                .unwrap();
+            assert_eq!(engine.ledger.data.worker_notices.pending.len(), 1);
+            assert_eq!(
+                engine.ledger.data.worker_notices.pending[0]
+                    .event_id
+                    .as_deref(),
+                Some(delivery_id.as_str())
+            );
+            delivery_id
+        };
+
+        // 2. Post-crash restart: a later Weekly window (`60_000`) is now exhausted (`100%`),
+        //    causing `tick_quota_resumes_at` -> `reschedule_blocking` to defer the entry.
+        let (tx2, _rx2) = std::sync::mpsc::sync_channel(32);
+        let mut restarted = Engine::open(make_config(), &state, tx2).unwrap();
+        attach_live_scope(&mut restarted);
+
+        let mut buckets = BTreeMap::new();
+        buckets.insert(
+            "general".into(),
+            vec![ReportedWindow {
+                label: "Weekly".into(),
+                used_percent: Some(100),
+                status: None,
+                resets_at: Some(60_000),
+                observed_at: 2_005,
+                window_mins: Some(10_080),
+                scope: None,
+            }],
+        );
+        restarted
+            .subscription_limits
+            .apply(Outcome::Antigravity(Ok(buckets)));
+
+        restarted
+            .tick_quota_resumes_at(2_010, Instant::now())
+            .unwrap();
+        let deferred = restarted
+            .quota_resumes
+            .view_for(&scope, "t-crash")
+            .expect("entry remains armed after deferral");
+        assert_eq!(deferred.resets_at, 60_000);
+        assert_eq!(deferred.window_label.as_deref(), Some("Weekly"));
+
+        // Verify disk sidecar AND subsequent `prepare_due` preserve the exact `first_delivery_id`!
+        let mut disk_store = QuotaResumeStore::open(&state);
+        let due_after_deferral = disk_store.prepare_due(60_001, Instant::now()).unwrap();
+        assert_eq!(due_after_deferral.len(), 1);
+        assert_eq!(
+            due_after_deferral[0]
+                .pending_delivery
+                .as_ref()
+                .unwrap()
+                .delivery_id,
+            first_delivery_id,
+            "reschedule_blocking must preserve existing pending_delivery.delivery_id"
+        );
+
+        // 3. Once the deferred Weekly window (`60_000`) clears, ticking `restarted` reuses
+        //    `first_delivery_id`, deduplicates against the ledger notice, and completes cleanly!
+        restarted
+            .tick_quota_resumes_at(60_005, Instant::now())
+            .unwrap();
+        assert!(
+            restarted
+                .quota_resumes
+                .view_for(&scope, "t-crash")
+                .is_none()
+        );
+        assert_eq!(
+            restarted.ledger.data.worker_notices.pending.len(),
+            1,
+            "preserved delivery_id must prevent duplicate resume prompts in ledger"
+        );
+        assert_eq!(
+            restarted.ledger.data.worker_notices.pending[0]
+                .event_id
+                .as_deref(),
+            Some(first_delivery_id.as_str())
         );
     }
 }
