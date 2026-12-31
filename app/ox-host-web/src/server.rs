@@ -1804,6 +1804,7 @@ mod tests {
                 transcript: spec(TRANSCRIPT, b"conversation"),
                 checkout: spec(CHECKOUT, b"project"),
                 portable_task: None,
+                portable_task_has_memories: false,
             },
         };
         let commit = json!({"offer": offer, "commit": {"native": "studio"}}).to_string();
@@ -1873,6 +1874,308 @@ mod tests {
                 .0,
             200
         );
+    }
+
+    #[tokio::test]
+    async fn revoking_may_sync_memory_after_move_reserve_rejects_memory_uploads_and_accepts_rebuilt_memory_free_sidecar()
+     {
+        use crate::{
+            move_manifest::{
+                CHECKOUT, FileSpec, Manifest, PLAN, PORTABLE_MOVE_CAPABILITY,
+                PORTABLE_MOVE_MEMORY_CAPABILITY, PORTABLE_TASK, TRANSCRIPT,
+                is_memory_sharing_disabled_error,
+            },
+            move_transport::{Incoming, Offer, Reservation},
+            state::move_staging::send_files_for_prepare,
+            worker_checkout::connection::Connection,
+        };
+        use live::{HOST, Req, origin, send, signed_move};
+        use sha2::{Digest, Sha256};
+        use tokio::io::AsyncReadExt as _;
+        use tokio::net::TcpStream;
+        use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+
+        const SOURCE: &str = "74b2c731-b9f0-4b05-8672-3c42062b190a";
+        const TARGET: &str = "06f2bbe4-12bb-4243-ab20-657f19c02d36";
+        const TRANSFER: &str = "33333333-4444-4555-8666-777777777777";
+        const PLAN_JSON: &str = r#"{"session":"after-turn-revoked-memory"}"#;
+        const SECRET: &[u8] = b"WIRE_REVOKED_MEMORY_PAYLOAD";
+
+        fn tree_has_bytes(root: &std::path::Path, needle: &[u8]) -> bool {
+            let Ok(entries) = fs::read_dir(root) else {
+                return false;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Ok(ft) = entry.file_type()
+                    && ((ft.is_dir() && tree_has_bytes(&path, needle))
+                        || (ft.is_file()
+                            && fs::read(&path)
+                                .is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle))))
+                {
+                    return true;
+                }
+            }
+            false
+        }
+
+        let receiver = Arc::new(move |request| match request {
+            Incoming::Reserve(_) => Ok(json!(PLAN_JSON)),
+            Incoming::Prepare(staged) => {
+                let sidecar =
+                    fs::read_to_string(staged.plan.parent().unwrap().join(PORTABLE_TASK))?;
+                assert!(
+                    !sidecar.contains("WIRE_REVOKED_MEMORY_PAYLOAD"),
+                    "memory payload leaked into Prepare receiver: {sidecar}"
+                );
+                Ok(json!({"native": "studio-clean"}))
+            }
+            Incoming::Activate(activation) => {
+                activation.commit_with_grant(|source, transfer, _, may_sync_memory, _| {
+                    assert_eq!((source, transfer), (SOURCE, TRANSFER));
+                    assert!(!may_sync_memory);
+                    Ok(json!({"ready": true, "may_sync_memory": may_sync_memory}))
+                })
+            }
+            Incoming::Cancel(_) => Ok(json!({"cancelled": true})),
+        });
+
+        let live = live::start_with_moves(Some(receiver)).await;
+        let cookie = live::pair_worker(&live, SOURCE, TARGET);
+        let device = live.app.state.lock().unwrap().identity(&cookie).unwrap();
+        let post = |path, body| Req {
+            method: "POST",
+            path,
+            cookie: Some(&cookie),
+            body,
+            ..Req::default()
+        };
+
+        // 1. Reserve while `may_sync_memory` is true.
+        let reserve = serde_json::to_string(&Reservation {
+            source: SOURCE.into(),
+            target: TARGET.into(),
+            transfer: TRANSFER.into(),
+            proposal: "after-turn proposal".into(),
+        })
+        .unwrap();
+        let signed_res = signed_move(&live, &device, &reserve);
+        let (res_status, mut res_stream) =
+            send(live.addr, post("/api/move-reserve", &signed_res), true).await;
+        assert_eq!(res_status, 200);
+        let mut res_body = String::new();
+        res_stream.read_to_string(&mut res_body).await.unwrap();
+        let res_json: serde_json::Value = serde_json::from_str(&res_body).unwrap();
+        assert_eq!(res_json["allow_memory_transfer"], json!(true));
+        assert_eq!(
+            res_json["capabilities"],
+            json!([PORTABLE_MOVE_CAPABILITY, PORTABLE_MOVE_MEMORY_CAPABILITY])
+        );
+
+        // 2. Operator disables `may_sync_memory` on the destination link while the move waits.
+        {
+            let mut state = live.app.state.lock().unwrap();
+            let before = state.worker_grant(&device).unwrap().clone();
+            state
+                .edit_worker(
+                    &device,
+                    &before,
+                    before.may_launch,
+                    before.ceiling,
+                    Some(false),
+                    Some(true),
+                )
+                .unwrap();
+        }
+
+        // 2a. Live `/api/worker-link` `info` query (used by `Sender::may_sync_memory` before
+        //     packaging) immediately reflects `grant.may_sync_memory == false`.
+        let info_call = json!({"action": "info"}).to_string();
+        let signed_info = signed_move(&live, &device, &info_call);
+        let (info_status, mut info_stream) =
+            send(live.addr, post("/api/worker-link", &signed_info), true).await;
+        assert_eq!(info_status, 200);
+        let mut info_body = String::new();
+        info_stream.read_to_string(&mut info_body).await.unwrap();
+        let info_json: serde_json::Value = serde_json::from_str(&info_body).unwrap();
+        let parsed_grant: crate::admin::WorkerGrant =
+            serde_json::from_value(info_json["grant"].clone()).unwrap();
+        assert!(!parsed_grant.may_sync_memory);
+        assert_ne!(info_json["grant"]["may_sync_memory"], json!(true));
+
+        // 2b. A stale sender attempting `/api/move-stage` with a memory-bearing sidecar is
+        //     rejected before writing any memory payload to destination storage.
+        let with_mem_dir = tempfile::tempdir().unwrap();
+        let write_spec = |dir: &std::path::Path, name: &str, data: &[u8]| {
+            fs::write(dir.join(name), data).unwrap();
+            FileSpec {
+                bytes: data.len() as u64,
+                sha256: Sha256::digest(data).into(),
+            }
+        };
+        let sidecar_with_mem = br#"{"schema_version":1,"objective":"After turn","memories":[{"id":"m1","text":"WIRE_REVOKED_MEMORY_PAYLOAD"}]}"#;
+        let stale_offer = Offer {
+            source: SOURCE.into(),
+            target: TARGET.into(),
+            transfer: TRANSFER.into(),
+            manifest: Manifest {
+                plan: write_spec(with_mem_dir.path(), PLAN, PLAN_JSON.as_bytes()),
+                transcript: write_spec(with_mem_dir.path(), TRANSCRIPT, b"conversation"),
+                checkout: write_spec(with_mem_dir.path(), CHECKOUT, b"project"),
+                portable_task: Some(write_spec(
+                    with_mem_dir.path(),
+                    PORTABLE_TASK,
+                    sidecar_with_mem,
+                )),
+                portable_task_has_memories: true,
+            },
+        };
+
+        let open_ws = || async {
+            let mut req = format!("ws://{HOST}/api/move-stage")
+                .into_client_request()
+                .unwrap();
+            req.headers_mut()
+                .insert("origin", origin().parse().unwrap());
+            req.headers_mut().insert(
+                "cookie",
+                format!("__Host-ox-device={cookie}").parse().unwrap(),
+            );
+            let (ws, _) =
+                tokio_tungstenite::client_async(req, TcpStream::connect(live.addr).await.unwrap())
+                    .await
+                    .unwrap();
+            Connection::open(ws)
+        };
+
+        let mut ws1 = open_ws().await;
+        ws1.send(Message::Text(
+            signed_move(
+                &live,
+                &device,
+                &serde_json::to_string(&stale_offer).unwrap(),
+            )
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let stale_err = send_files_for_prepare::<serde_json::Value>(
+            &mut ws1,
+            &stale_offer,
+            with_mem_dir.path(),
+        )
+        .await
+        .expect_err("stale memory-bearing upload must be rejected over /api/move-stage");
+        assert!(
+            is_memory_sharing_disabled_error(&stale_err),
+            "unexpected error: {stale_err}"
+        );
+        assert!(
+            !tree_has_bytes(live.state_dir(), SECRET),
+            "zero memory bytes may reach destination disk when may_sync_memory is revoked"
+        );
+
+        // 3. Sender rebuilds sidecar without memories on the SAME reserved `TRANSFER` and
+        //    completes `/api/move-stage` + `/api/move-activate` cleanly!
+        let no_mem_dir = tempfile::tempdir().unwrap();
+        let sidecar_no_mem = br#"{"schema_version":1,"objective":"After turn","memories":[],"withheld_unshared_memories":1,"memory_transfer_disabled":true}"#;
+        let clean_offer = Offer {
+            source: SOURCE.into(),
+            target: TARGET.into(),
+            transfer: TRANSFER.into(),
+            manifest: Manifest {
+                plan: write_spec(no_mem_dir.path(), PLAN, PLAN_JSON.as_bytes()),
+                transcript: write_spec(no_mem_dir.path(), TRANSCRIPT, b"conversation"),
+                checkout: write_spec(no_mem_dir.path(), CHECKOUT, b"project"),
+                portable_task: Some(write_spec(no_mem_dir.path(), PORTABLE_TASK, sidecar_no_mem)),
+                portable_task_has_memories: false,
+            },
+        };
+        let mut ws2 = open_ws().await;
+        ws2.send(Message::Text(
+            signed_move(
+                &live,
+                &device,
+                &serde_json::to_string(&clean_offer).unwrap(),
+            )
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let receipt: serde_json::Value =
+            send_files_for_prepare(&mut ws2, &clean_offer, no_mem_dir.path())
+                .await
+                .unwrap();
+        assert_eq!(receipt, json!({"native": "studio-clean"}));
+        assert!(!tree_has_bytes(live.state_dir(), SECRET));
+
+        let commit =
+            json!({"offer": clean_offer, "commit": {"native": "studio-clean"}}).to_string();
+        let signed_commit = signed_move(&live, &device, &commit);
+        let (act_status, mut act_resp) =
+            send(live.addr, post("/api/move-activate", &signed_commit), true).await;
+        assert_eq!(act_status, 200);
+        let mut act_body = String::new();
+        act_resp.read_to_string(&mut act_body).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&act_body).unwrap(),
+            json!({"receipt": {"ready": true, "may_sync_memory": false}})
+        );
+        assert!(!tree_has_bytes(live.state_dir(), SECRET));
+
+        // 4. Exercise `Sender::may_sync_memory` over the real iroh host-key transport before and
+        //    after toggling `may_sync_memory`.
+        let (iroh_origin, listener) = key_listener(&live).await;
+        let invite = live
+            .app
+            .state
+            .lock()
+            .unwrap()
+            .invite(crate::admin::WORKER_HOST)
+            .unwrap();
+        let invitation = crate::client::Invitation::parse(invite.sharing_url(), "").unwrap();
+        let cred = crate::client::register_as(invitation, "SenderHost", Some(SOURCE))
+            .await
+            .unwrap();
+        let paired_client = crate::client::PairedClient::new(&iroh_origin, &cred).unwrap();
+        let host_id = live.app.state.lock().unwrap().host_id().unwrap();
+        let saved_dest =
+            crate::paired_hosts::SavedHost::for_test(&host_id, "Dest", &iroh_origin, paired_client);
+        // Because a previous link from `SOURCE` opted out of `may_sync_memory`, the new link
+        // inherits `may_sync_memory == false` until explicitly enabled!
+        let check_sender_mem = || {
+            let dest = saved_dest.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::move_transport::Sender { destination: &dest }.may_sync_memory(SOURCE)
+            })
+        };
+        assert!(!check_sender_mem().await.unwrap().unwrap());
+        {
+            let mut state = live.app.state.lock().unwrap();
+            let dev_ids: Vec<String> = state
+                .reply(None)
+                .worker_hosts
+                .into_iter()
+                .filter(|d| d.worker.as_ref().is_some_and(|w| w.source == SOURCE))
+                .map(|d| d.id)
+                .collect();
+            assert!(!dev_ids.is_empty());
+            for dev_id in dev_ids {
+                let before = state.worker_grant(&dev_id).unwrap().clone();
+                state
+                    .edit_worker(
+                        &dev_id,
+                        &before,
+                        before.may_launch,
+                        before.ceiling,
+                        Some(true),
+                        Some(true),
+                    )
+                    .unwrap();
+            }
+        }
+        assert!(check_sender_mem().await.unwrap().unwrap());
+        listener.stop().await;
     }
 
     /// Start the real key listener for `live` and make it reachable here.

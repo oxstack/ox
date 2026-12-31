@@ -175,6 +175,12 @@ impl Phase {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PortableNegotiation {
+    pub(crate) sidecar: bool,
+    pub(crate) memory: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SidecarIngestionState {
     #[serde(default)]
@@ -197,6 +203,10 @@ struct Record {
     portable_transfer: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     portable_memory_transfer: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    portable_queue_packaged: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_queue_cleared: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sidecar_ingestion: Option<SidecarIngestionState>,
     #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
@@ -289,6 +299,43 @@ impl Ledger {
             .moves
             .get(&id)
             .and_then(|r| r.portable_memory_transfer)
+    }
+
+    pub(crate) fn portable_queue_packaged(&self, id: Uuid) -> Option<bool> {
+        self.data
+            .moves
+            .get(&id)
+            .and_then(|r| r.portable_queue_packaged)
+    }
+
+    pub(crate) fn source_queue_cleared(&self, id: Uuid) -> bool {
+        self.data
+            .moves
+            .get(&id)
+            .and_then(|r| r.source_queue_cleared)
+            == Some(true)
+    }
+
+    pub(crate) fn mark_source_queue_cleared(&mut self, id: Uuid) -> io::Result<()> {
+        self.healthy()?;
+        let Some(existing) = self.data.moves.get(&id) else {
+            return Ok(());
+        };
+        if existing.source_queue_cleared == Some(true) {
+            return Ok(());
+        }
+        let mut next = self.data.clone();
+        if let Some(rec) = next.moves.get_mut(&id) {
+            rec.source_queue_cleared = Some(true);
+        }
+        self.persist_data(next)
+    }
+
+    pub(crate) fn committed_stage_digest(&self, id: Uuid) -> Option<[u8; 32]> {
+        self.data
+            .moves
+            .get(&id)
+            .and_then(|r| r.phase.stage().map(|s| s.digest))
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -487,12 +534,48 @@ impl Ledger {
 
     /// The actor checks ownership of the native thread before the first move.
     /// Preparing blocks new writes while the actor snapshots the idle source.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn prepare_source(&mut self, plan: &Plan) -> io::Result<Status> {
-        self.record_source(plan, Phase::SourcePreparing { archive: None })
+        self.record_source(plan, Phase::SourcePreparing { archive: None }, None)
+    }
+
+    /// Persist `SourcePreparing` and negotiated capabilities atomically in one ledger commit.
+    pub(crate) fn prepare_source_with_negotiation(
+        &mut self,
+        plan: &Plan,
+        negotiation: PortableNegotiation,
+    ) -> io::Result<Status> {
+        self.record_source(
+            plan,
+            Phase::SourcePreparing { archive: None },
+            Some(negotiation),
+        )
     }
 
     /// Queuing keeps the current turn writable and reserves its next turn.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn queue_source(&mut self, plan: &Plan, turn: &str) -> io::Result<Status> {
+        self.queue_source_inner(plan, turn, false, None)
+    }
+
+    /// Persist `SourceQueued` and negotiated capabilities atomically in one ledger commit.
+    pub(crate) fn queue_source_with_negotiation(
+        &mut self,
+        plan: &Plan,
+        turn: &str,
+        finished: bool,
+        negotiation: PortableNegotiation,
+    ) -> io::Result<Status> {
+        self.queue_source_inner(plan, turn, finished, Some(negotiation))
+    }
+
+    fn queue_source_inner(
+        &mut self,
+        plan: &Plan,
+        turn: &str,
+        finished: bool,
+        negotiation: Option<PortableNegotiation>,
+    ) -> io::Result<Status> {
         if !valid_native(turn) {
             return Err(io::Error::other("The current turn is not known."));
         }
@@ -508,8 +591,9 @@ impl Ledger {
             plan,
             Phase::SourceQueued {
                 turn: turn.into(),
-                finished: false,
+                finished,
             },
+            negotiation,
         )
     }
 
@@ -577,22 +661,48 @@ impl Ledger {
     }
 
     /// The signed destination preparation must match the files frozen here.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn bind_source_manifest(
         &mut self,
         plan: &Plan,
         archive: ArchivePin,
     ) -> io::Result<()> {
+        self.bind_source_manifest_with_queue(plan, archive, false)
+    }
+
+    pub(crate) fn bind_source_manifest_with_queue(
+        &mut self,
+        plan: &Plan,
+        archive: ArchivePin,
+        queue_packaged: bool,
+    ) -> io::Result<()> {
         self.check_hosts(plan, self.data.host, plan.target_host)?;
-        match self.require(plan)? {
-            Phase::SourcePreparing { archive: None } => self.set(
-                plan,
-                Phase::SourcePreparing {
+        let record = self
+            .record(plan)?
+            .ok_or_else(|| io::Error::other("The move has not been staged on this host."))?;
+        let effective_queue_packaged = queue_packaged && record.portable_transfer == Some(true);
+        match &record.phase {
+            Phase::SourcePreparing { archive: None } => {
+                let mut next = self.data.clone();
+                let rec = next.moves.get_mut(&plan.id).expect("verified record");
+                rec.phase = Phase::SourcePreparing {
                     archive: Some(archive),
-                },
-            ),
+                };
+                rec.portable_queue_packaged = Some(effective_queue_packaged);
+                self.persist_data(next)
+            }
             Phase::SourcePreparing {
                 archive: Some(saved),
-            } if *saved == archive => Ok(()),
+            } if *saved == archive => {
+                if record.portable_queue_packaged != Some(effective_queue_packaged) {
+                    let mut next = self.data.clone();
+                    if let Some(rec) = next.moves.get_mut(&plan.id) {
+                        rec.portable_queue_packaged = Some(effective_queue_packaged);
+                    }
+                    self.persist_data(next)?;
+                }
+                Ok(())
+            }
             _ => Err(io::Error::other(
                 "This move is already bound to a different transfer.",
             )),
@@ -646,10 +756,21 @@ impl Ledger {
         }))
     }
 
-    fn record_source(&mut self, plan: &Plan, phase: Phase) -> io::Result<Status> {
+    fn record_source(
+        &mut self,
+        plan: &Plan,
+        phase: Phase,
+        negotiation: Option<PortableNegotiation>,
+    ) -> io::Result<Status> {
         self.check_hosts(plan, self.data.host, plan.target_host)?;
         if let Some(record) = self.record(plan)? {
-            return Ok(record.phase.status());
+            let status = record.phase.status();
+            if let Some(neg) = negotiation
+                && record.portable_transfer.is_none()
+            {
+                self.set_portable_negotiation(plan.id, neg.sidecar, neg.memory)?;
+            }
+            return Ok(status);
         }
         self.check_no_pending_move(plan)?;
         match self.owner(plan.session)? {
@@ -676,7 +797,25 @@ impl Ledger {
             ));
         }
         let status = phase.status();
-        self.set(plan, phase)?;
+        let mut next = self.data.clone();
+        let (portable_transfer, portable_memory_transfer) = match negotiation {
+            Some(neg) => (Some(neg.sidecar), Some(neg.sidecar && neg.memory)),
+            None => (None, None),
+        };
+        next.moves.insert(
+            plan.id,
+            Record {
+                plan: plan.clone(),
+                phase,
+                portable_transfer,
+                portable_memory_transfer,
+                portable_queue_packaged: None,
+                source_queue_cleared: None,
+                sidecar_ingestion: None,
+                extra: BTreeMap::new(),
+            },
+        );
+        self.persist_data(next)?;
         Ok(status)
     }
 
@@ -1123,13 +1262,22 @@ impl Ledger {
 
     fn set(&mut self, plan: &Plan, phase: Phase) -> io::Result<()> {
         let mut next = self.data.clone();
-        let (prev_portable, prev_mem, prev_ing, prev_extra) = next
+        let (
+            prev_portable,
+            prev_mem,
+            prev_queue_packaged,
+            prev_queue_cleared,
+            prev_ing,
+            prev_extra,
+        ) = next
             .moves
             .get(&plan.id)
             .map(|r| {
                 (
                     r.portable_transfer,
                     r.portable_memory_transfer,
+                    r.portable_queue_packaged,
+                    r.source_queue_cleared,
                     r.sidecar_ingestion.clone(),
                     r.extra.clone(),
                 )
@@ -1142,6 +1290,8 @@ impl Ledger {
                 phase,
                 portable_transfer: prev_portable,
                 portable_memory_transfer: prev_mem,
+                portable_queue_packaged: prev_queue_packaged,
+                source_queue_cleared: prev_queue_cleared,
                 sidecar_ingestion: prev_ing,
                 extra: prev_extra,
             },

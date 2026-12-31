@@ -100,6 +100,22 @@ impl SavedHost {
     pub fn same_pairing(&self, other: &Self) -> bool {
         self.id == other.id && self.key_id == other.key_id
     }
+    #[cfg(test)]
+    pub(crate) fn for_test(id: &str, name: &str, origin: &str, paired: PairedClient) -> Self {
+        let lock = OnceLock::new();
+        let _ = lock.set(paired);
+        Self {
+            id: id.into(),
+            name: name.into(),
+            origin: origin.into(),
+            key_id: "00000000000000000000000000000000".into(),
+            storage: keys::Storage::Keychain,
+            background: true,
+            #[cfg(feature = "server")]
+            web_destination: true,
+            client: Arc::new(lock),
+        }
+    }
     pub fn client(&self) -> io::Result<&PairedClient> {
         if let Some(c) = self.client.get() {
             return Ok(c);

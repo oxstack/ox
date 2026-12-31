@@ -1458,6 +1458,13 @@ impl State {
         self.disk.devices.get(id)?.device.worker.as_ref()
     }
 
+    pub(crate) fn has_worker_grant_for_source(&self, source: &str) -> bool {
+        self.disk
+            .devices
+            .keys()
+            .any(|id| self.worker_grant(id).is_some_and(|g| g.source == source))
+    }
+
     pub(crate) fn any_worker_grant_may_sync_memory(&self, source: &str) -> bool {
         self.disk.devices.keys().any(|id| {
             self.worker_grant(id)

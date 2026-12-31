@@ -142,6 +142,14 @@ impl Bundle {
                         "The conversation changed after the move was prepared.",
                     ));
                 }
+                if !extras.allow_memory_transfer
+                    && (bundle.manifest.portable_task_has_memories
+                        || bundle
+                            .portable_task()?
+                            .is_some_and(|p| !p.memories.is_empty()))
+                {
+                    return bundle.without_memories(staging, plan);
+                }
                 File::open(spool)?.sync_all()?;
                 return Ok(bundle);
             }
@@ -188,6 +196,7 @@ impl Bundle {
             Some(snapshot.commit.clone()),
             &extras,
         );
+        let portable_has_memories = !portable.memories.is_empty();
         let portable_spec = write_portable_sidecar(stage.path(), &portable)?;
 
         let plan = serde_json::to_vec(&BundlePlan {
@@ -208,6 +217,7 @@ impl Bundle {
             transcript,
             checkout,
             portable_task: Some(portable_spec),
+            portable_task_has_memories: portable_has_memories,
         };
         let manifest_file = File::create_new(stage.path().join(MANIFEST))?;
         serde_json::to_writer(&manifest_file, &manifest)?;
@@ -255,6 +265,72 @@ impl Bundle {
 
     pub(crate) fn recover(staging: &Path, plan: &Plan) -> io::Result<Self> {
         Self::open(staging.join(OUTGOING).join(plan.id.to_string()), plan)
+    }
+
+    /// Atomically replace an outgoing move bundle with a memory-free copy when
+    /// `may_sync_memory` is revoked after reservation/capture, preserving `plan.json`,
+    /// `transcript.archive`, and `checkout.bundle` while recording memory omission.
+    pub(crate) fn without_memories(&self, staging: &Path, plan: &Plan) -> io::Result<Self> {
+        let Some(mut portable) = self.portable_task()? else {
+            return Self::recover(staging, plan);
+        };
+        if !self.manifest.portable_task_has_memories
+            && portable.memories.is_empty()
+            && portable.memory_transfer_disabled
+        {
+            return Self::recover(staging, plan);
+        }
+        let spool = staging.join(OUTGOING);
+        let stage = tempfile::Builder::new()
+            .prefix(".move-export-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(&spool)?;
+        for (name, spec) in [
+            (PLAN, &self.manifest.plan),
+            (TRANSCRIPT, &self.manifest.transcript),
+            (CHECKOUT, &self.manifest.checkout),
+        ] {
+            let mut src = verified_file(&self.directory.join(name), spec)?;
+            let mut dst = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(stage.path().join(name))?;
+            io::copy(&mut src, &mut dst)?;
+            dst.sync_all()?;
+        }
+        let omitted = portable.memories.len();
+        portable.withheld_unshared_memories = portable.withheld_unshared_memories.max(omitted);
+        portable.memories.clear();
+        portable.memory_transfer_disabled = true;
+        let portable_spec = write_portable_sidecar(stage.path(), &portable)?;
+        let manifest = Manifest {
+            plan: self.manifest.plan.clone(),
+            transcript: self.manifest.transcript.clone(),
+            checkout: self.manifest.checkout.clone(),
+            portable_task: Some(portable_spec),
+            portable_task_has_memories: false,
+        };
+        let manifest_file = File::create_new(stage.path().join(MANIFEST))?;
+        serde_json::to_writer(&manifest_file, &manifest)?;
+        manifest_file.sync_all()?;
+        File::open(stage.path())?.sync_all()?;
+
+        let directory = spool.join(plan.id.to_string());
+        let retired = tempfile::Builder::new()
+            .prefix(".move-retired-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(&spool)?;
+        let retired_path = retired.path().join("prev");
+        fs::rename(&directory, &retired_path)?;
+        if let Err(err) = fs::rename(stage.path(), &directory) {
+            let _ = fs::rename(&retired_path, &directory);
+            return Err(err);
+        }
+        drop(retired);
+        File::open(&spool)?.sync_all()?;
+        Self::open(directory, plan)
     }
 
     /// Read the additive [`PortableTaskBundle`] sidecar if present; returns `Ok(None)`

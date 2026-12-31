@@ -272,6 +272,15 @@ impl Sender<'_> {
         self.control_with_capabilities("move-reserve", serde_json::to_string(request)?)
     }
 
+    /// Query the destination host's live worker-link grant to verify whether
+    /// `may_sync_memory` is still permitted for `source` before packaging memories.
+    pub fn may_sync_memory(&self, source: &str) -> io::Result<bool> {
+        let peer = self.destination.client()?;
+        let info = client::runtime()?.block_on(peer.worker_request(json!({"action": "info"})))?;
+        Ok(info["grant"]["may_sync_memory"] == true
+            && info["grant"]["source"].as_str() == Some(source))
+    }
+
     pub fn prepare<T: serde::de::DeserializeOwned>(
         &self,
         offer: &Offer,

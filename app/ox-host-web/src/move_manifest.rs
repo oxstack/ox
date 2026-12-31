@@ -8,6 +8,12 @@ pub const CHECKOUT: &str = "checkout.bundle";
 pub const PORTABLE_TASK: &str = "portable-task-v1.json";
 pub const PORTABLE_MOVE_CAPABILITY: &str = "portable_task_v1";
 pub const PORTABLE_MOVE_MEMORY_CAPABILITY: &str = "portable_task_memory_v1";
+pub const MEMORY_SHARING_DISABLED_ERROR: &str =
+    "Memory sharing (may_sync_memory) is disabled for this host link.";
+
+pub fn is_memory_sharing_disabled_error(err: &std::io::Error) -> bool {
+    err.to_string().contains("may_sync_memory")
+}
 
 /// Default maximum serialized byte size for `portable-task-v1.json` (8 MiB).
 /// Override with `OX_MAX_PORTABLE_SIDECAR_BYTES` (`0` = unlimited).
@@ -43,6 +49,10 @@ pub struct FileSpec {
     pub sha256: [u8; 32],
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -51,6 +61,8 @@ pub struct Manifest {
     pub checkout: FileSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub portable_task: Option<FileSpec>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub portable_task_has_memories: bool,
 }
 
 impl Manifest {
@@ -66,6 +78,7 @@ impl Manifest {
             transcript: self.transcript.clone(),
             checkout: self.checkout.clone(),
             portable_task: None,
+            portable_task_has_memories: false,
         }
     }
 }

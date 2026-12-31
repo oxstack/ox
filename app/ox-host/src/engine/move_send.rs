@@ -1,5 +1,6 @@
 //! Source-side validation at the boundary of the connected destination host.
 use super::{Change, Engine, Message, Scope, Server, target_moves::TargetMoves};
+pub(crate) use crate::move_ledger::PortableNegotiation;
 use crate::{
     move_bundle::{Bundle, MoveSidecarExtras, Presentation},
     move_ledger::{
@@ -73,15 +74,9 @@ struct Request {
     turn: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PortableNegotiation {
-    pub(crate) sidecar: bool,
-    pub(crate) memory: bool,
-}
-
 pub(crate) enum Outcome {
     Reserved(Uuid, io::Result<(Plan, PortableNegotiation)>),
-    Prepared(Plan, io::Result<(ArchivePin, Prepared)>),
+    Prepared(Plan, io::Result<(ArchivePin, Prepared, bool)>),
     Activated(Plan, io::Result<Activated>),
     Cancelled(Cancelled, io::Result<()>),
 }
@@ -221,7 +216,7 @@ impl Engine {
         })
     }
 
-    fn publish_move_progress(&mut self, scope: &Scope, native: &str) -> io::Result<()> {
+    pub(super) fn publish_move_progress(&mut self, scope: &Scope, native: &str) -> io::Result<()> {
         let Some(progress) =
             self.move_send
                 .progress(&self.source_moves.ledger, &self.host_dir, scope, native)?
@@ -479,9 +474,11 @@ impl Engine {
                 let result = result.and_then(|(plan, negotiated)| {
                     let prep = match request.turn {
                         Some(turn) => {
-                            self.queue_move_for_turn_for_peer(&plan, turn, negotiated.sidecar)
+                            self.queue_move_for_turn_with_negotiation(&plan, turn, negotiated)
                         }
-                        None => self.prepare_source_move_for_peer(&plan, false, negotiated.sidecar),
+                        None => self.prepare_source_move_for_peer_with_negotiation(
+                            &plan, false, negotiated,
+                        ),
                     };
                     if let Err(err) = prep {
                         // Best-effort cleanup of the unused destination reservation so a
@@ -495,11 +492,6 @@ impl Engine {
                         });
                         return Err(err);
                     }
-                    self.source_moves.ledger.set_portable_negotiation(
-                        plan.id,
-                        negotiated.sidecar,
-                        negotiated.memory,
-                    )?;
                     self.publish_move_progress(&plan.source.scope, &plan.source.native)
                 });
                 let frame = match result {
@@ -517,7 +509,17 @@ impl Engine {
                     self.move_send.transferring.remove(&plan.id);
                     return Ok(());
                 }
-                let result = result.and_then(|(archive, prepared)| {
+                let result = result.and_then(|(archive, prepared, memory_transferred)| {
+                    let supports_portable = self
+                        .source_moves
+                        .ledger
+                        .portable_transfer(plan.id)
+                        .unwrap_or(false);
+                    self.source_moves.ledger.set_portable_negotiation(
+                        plan.id,
+                        supports_portable,
+                        memory_transferred,
+                    )?;
                     self.bind_move_manifest(&plan, archive)?;
                     self.stage_source_move(plan.target_host, &prepared)
                         .map(|_| ())
@@ -586,6 +588,9 @@ impl Engine {
             }
             let work = match phase {
                 Status::Preparing => {
+                    if self.abort_unsafe_queued_prompt_move(&plan)? {
+                        continue;
+                    }
                     if !self.restore_source_move_history(&plan) {
                         continue;
                     }
@@ -653,6 +658,8 @@ impl Engine {
                         .restore_queues(&plan.source.scope)
                         .0
                         .remove(&plan.source.native);
+                    let archive_already_bound =
+                        self.source_moves.ledger.source_archive(&plan)?.is_some();
                     let extras = MoveSidecarExtras {
                         host_dir: self.host_dir.clone(),
                         context_chips,
@@ -661,7 +668,13 @@ impl Engine {
                         queued_prompts,
                         allow_memory_transfer,
                     };
-                    Work::Prepare(presentation, timeline.clone(), extras, supports_portable)
+                    Work::Prepare {
+                        presentation,
+                        timeline: timeline.clone(),
+                        extras,
+                        supports_portable,
+                        archive_already_bound,
+                    }
                 }
                 Status::Committed => Work::Activate(self.committed_move(&plan)?),
                 _ => continue,
@@ -672,29 +685,78 @@ impl Engine {
             let actor = self.tx.clone();
             thread::spawn(move || {
                 let outcome = match work {
-                    Work::Prepare(presentation, timeline, extras, supports_portable) => {
+                    Work::Prepare {
+                        presentation,
+                        timeline,
+                        mut extras,
+                        supports_portable,
+                        archive_already_bound,
+                    } => {
                         let result = (|| {
                             let destination = linked_host(&links, plan.target_host)?;
-                            let bundle = Bundle::capture_with_extras(
+                            if supports_portable
+                                && extras.allow_memory_transfer
+                                && !archive_already_bound
+                            {
+                                let local_ok = ox_host_web::local_peer_memory_policy_allows(
+                                    &links,
+                                    &plan.target_host.to_string(),
+                                )?;
+                                let peer_ok = if local_ok {
+                                    Sender {
+                                        destination: &destination,
+                                    }
+                                    .may_sync_memory(&plan.source.host.to_string())?
+                                } else {
+                                    false
+                                };
+                                if !local_ok || !peer_ok {
+                                    extras.allow_memory_transfer = false;
+                                }
+                            }
+                            let mut bundle = Bundle::capture_with_extras(
                                 &state,
                                 &plan,
                                 presentation,
                                 &timeline,
-                                extras,
+                                extras.clone(),
                             )?;
-                            let wire_manifest = bundle.manifest_for_peer(supports_portable);
+                            let mut wire_manifest = bundle.manifest_for_peer(supports_portable);
+                            let prepared = match prepare_with_manifest(
+                                &destination,
+                                &plan,
+                                &bundle,
+                                &wire_manifest,
+                            ) {
+                                Ok(prepared) => prepared,
+                                Err(err)
+                                    if supports_portable
+                                        && extras.allow_memory_transfer
+                                        && !archive_already_bound
+                                        && ox_host_web::move_manifest::is_memory_sharing_disabled_error(
+                                            &err,
+                                        ) =>
+                                {
+                                    extras.allow_memory_transfer = false;
+                                    bundle = bundle.without_memories(&state, &plan)?;
+                                    wire_manifest = bundle.manifest_for_peer(true);
+                                    prepare_with_manifest(
+                                        &destination,
+                                        &plan,
+                                        &bundle,
+                                        &wire_manifest,
+                                    )?
+                                }
+                                Err(err) => return Err(err),
+                            };
                             let archive = ArchivePin {
                                 manifest: wire_manifest.sha256()?,
                                 transcript: wire_manifest.transcript.sha256,
                             };
                             Ok((
                                 archive,
-                                prepare_with_manifest(
-                                    &destination,
-                                    &plan,
-                                    &bundle,
-                                    &wire_manifest,
-                                )?,
+                                prepared,
+                                supports_portable && extras.allow_memory_transfer,
                             ))
                         })();
                         Outcome::Prepared(plan, result)
@@ -812,7 +874,13 @@ fn is_owned_lead(row: &ox_desk_core::host_protocol::SessionView) -> bool {
 }
 
 enum Work {
-    Prepare(Presentation, Timeline, MoveSidecarExtras, bool),
+    Prepare {
+        presentation: Presentation,
+        timeline: Timeline,
+        extras: MoveSidecarExtras,
+        supports_portable: bool,
+        archive_already_bound: bool,
+    },
     Activate(Commit),
 }
 

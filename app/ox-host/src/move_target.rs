@@ -232,13 +232,8 @@ impl VerifiedTarget {
 
         if let Some(portable_spec) = &files.manifest.portable_task {
             ox_host_web::move_manifest::check_portable_task_sidecar_size(portable_spec.bytes)?;
-            let mut portable_src =
-                verified_file(&files.directory.join(PORTABLE_TASK), portable_spec)?;
-            let retained_portable_path = stage.path().join(PORTABLE_TASK);
-            let mut retained_portable = File::create_new(&retained_portable_path)?;
-            io::copy(&mut portable_src, &mut retained_portable)?;
-            retained_portable.sync_all()?;
-            let Some(parsed) = read_portable_sidecar(stage.path())? else {
+            let _ = verified_file(&files.directory.join(PORTABLE_TASK), portable_spec)?;
+            let Some(parsed) = read_portable_sidecar(files.directory)? else {
                 return Err(invalid("Portable task sidecar is missing from move stage."));
             };
             validate_ingested_portable_sidecar(
@@ -246,6 +241,30 @@ impl VerifiedTarget {
                 &target.saved.bundle.plan,
                 authenticated_source,
             )?;
+            if !parsed.memories.is_empty() {
+                if !files.manifest.portable_task_has_memories {
+                    return Err(invalid(
+                        "Session move sidecar contains memories not declared in manifest.",
+                    ));
+                }
+                if ox_host_web::move_link_may_sync_memory(
+                    &workspace,
+                    &target.saved.bundle.plan.id.to_string(),
+                    &authenticated_source.to_string(),
+                )? == Some(false)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        ox_host_web::move_manifest::MEMORY_SHARING_DISABLED_ERROR,
+                    ));
+                }
+            }
+            let mut portable_src =
+                verified_file(&files.directory.join(PORTABLE_TASK), portable_spec)?;
+            let retained_portable_path = stage.path().join(PORTABLE_TASK);
+            let mut retained_portable = File::create_new(&retained_portable_path)?;
+            io::copy(&mut portable_src, &mut retained_portable)?;
+            retained_portable.sync_all()?;
         }
 
         let checkout = verified_file(&files.directory.join(CHECKOUT), &files.manifest.checkout)?;

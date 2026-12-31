@@ -3,7 +3,9 @@
 use super::{Action, Connection, Engine, Scope};
 use crate::{
     move_archive::Archive,
-    move_ledger::{Activated, ArchivePin, Commit, Ledger, Plan, Prepared, Status},
+    move_ledger::{
+        Activated, ArchivePin, Commit, Ledger, Plan, PortableNegotiation, Prepared, Status,
+    },
     move_writer::WriterGroup,
 };
 use ox_desk_core::host_protocol::Timeline;
@@ -124,7 +126,84 @@ impl Engine {
         Ok(())
     }
 
+    pub(super) fn has_source_prompt_queue(&self, scope: &Scope, thread: &str) -> bool {
+        self.ledger
+            .queue(scope, thread)
+            .is_some_and(|q| !q.prompts.is_empty() || q.sending.is_some())
+            || self.running.get(scope).is_some_and(|live| {
+                live.promoting(thread)
+                    || live
+                        .store
+                        .prompt_queues
+                        .get(thread)
+                        .is_some_and(|q| !q.is_empty())
+            })
+    }
+
+    /// Abort an unfenced (`Queued` or `Preparing`) source move when the source session has a
+    /// nonempty prompt queue and either portable transfer was not negotiated (`None` or
+    /// `Some(false)`) or the queue is non-transferable, leaving the source queue intact and
+    /// unfenced rather than falling back to a legacy manifest that would drop queued prompts.
+    pub(super) fn abort_unsafe_queued_prompt_move(&mut self, plan: &Plan) -> io::Result<bool> {
+        let scope = &plan.source.scope;
+        let thread = &plan.source.native;
+        if !self.has_source_prompt_queue(scope, thread) {
+            return Ok(false);
+        }
+        let reason = if let Some(non_transferable) =
+            self.non_transferable_queue_reason(scope, thread)
+        {
+            Some(non_transferable.to_owned())
+        } else if self.source_moves.ledger.portable_transfer(plan.id) != Some(true) {
+            Some(
+                "Interrupted session move was cancelled to preserve queued follow-ups because portable transfer was not negotiated. Start Move session again."
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        let Some(message) = reason else {
+            return Ok(false);
+        };
+        self.source_moves.ledger.cancel_source(plan)?;
+        self.move_send.errors.insert(plan.id, message);
+        let _ = self.publish_move_progress(scope, thread);
+        Ok(true)
+    }
+
+    fn move_actually_packaged_queue(&self, plan: &Plan) -> bool {
+        if self.source_moves.ledger.portable_transfer(plan.id) != Some(true) {
+            return false;
+        }
+        match self.source_moves.ledger.portable_queue_packaged(plan.id) {
+            Some(packaged) => packaged,
+            None => {
+                let Some(committed_digest) =
+                    self.source_moves.ledger.committed_stage_digest(plan.id)
+                else {
+                    return false;
+                };
+                crate::move_bundle::Bundle::recover(&self.state_dir, plan)
+                    .ok()
+                    .filter(|bundle| {
+                        bundle.manifest.portable_task.is_some()
+                            && bundle.manifest.sha256().ok() == Some(committed_digest)
+                    })
+                    .and_then(|bundle| bundle.portable_task().ok().flatten())
+                    .is_some_and(|portable| {
+                        !portable.queued_prompt_items.is_empty()
+                            || !portable.queued_prompts.is_empty()
+                    })
+            }
+        }
+    }
+
     pub(super) fn clear_committed_move_queue(&mut self, plan: &Plan) -> io::Result<()> {
+        if self.source_moves.ledger.source_queue_cleared(plan.id)
+            || !self.move_actually_packaged_queue(plan)
+        {
+            return Ok(());
+        }
         let scope = &plan.source.scope;
         let thread = &plan.source.native;
         let mut changed_live = false;
@@ -136,19 +215,35 @@ impl Engine {
         if self.ledger.queue(scope, thread).is_some() {
             self.ledger.save_queue(scope, thread, &[], None)?;
         }
+        self.source_moves
+            .ledger
+            .mark_source_queue_cleared(plan.id)?;
         if changed_live {
             self.process_scope(scope, vec![], true)?;
         }
         Ok(())
     }
 
-    pub(super) fn reconcile_committed_move_queues(mut self) -> io::Result<Self> {
+    pub(super) fn reconcile_source_move_queues(mut self) -> io::Result<Self> {
+        for (plan, phase) in self.source_moves.ledger.pending_sources()? {
+            if matches!(phase, Status::Queued | Status::Preparing) {
+                self.abort_unsafe_queued_prompt_move(&plan)?;
+            }
+        }
         for plan in self.source_moves.ledger.committed_sources()? {
+            if self.source_moves.ledger.source_queue_cleared(plan.id)
+                || !self.move_actually_packaged_queue(&plan)
+            {
+                continue;
+            }
             let scope = &plan.source.scope;
             let thread = &plan.source.native;
             if self.ledger.queue(scope, thread).is_some() {
                 self.ledger.save_queue(scope, thread, &[], None)?;
             }
+            self.source_moves
+                .ledger
+                .mark_source_queue_cleared(plan.id)?;
         }
         Ok(self)
     }
@@ -162,25 +257,48 @@ impl Engine {
         self.prepare_source_move_for_peer(plan, after_current_turn, false)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn prepare_source_move_for_peer(
         &mut self,
         plan: &Plan,
         after_current_turn: bool,
         supports_portable_queue: bool,
     ) -> io::Result<Status> {
+        self.prepare_source_move_for_peer_with_negotiation(
+            plan,
+            after_current_turn,
+            PortableNegotiation {
+                sidecar: supports_portable_queue,
+                memory: supports_portable_queue,
+            },
+        )
+    }
+
+    pub(super) fn prepare_source_move_for_peer_with_negotiation(
+        &mut self,
+        plan: &Plan,
+        after_current_turn: bool,
+        negotiated: PortableNegotiation,
+    ) -> io::Result<Status> {
         let scope = &plan.source.scope;
         let thread = &plan.source.native;
         if self.source_moves.ledger.status(plan.id)?.is_some() {
-            return self.source_moves.ledger.prepare_source(plan);
+            return self
+                .source_moves
+                .ledger
+                .prepare_source_with_negotiation(plan, negotiated);
         }
         if !after_current_turn {
-            self.check_move_queue_for_peer(scope, thread, supports_portable_queue)?;
+            self.check_move_queue_for_peer(scope, thread, negotiated.sidecar)?;
             if !self.move_source_quiescent(plan) {
                 return Err(io::Error::other(
                     "Wait for the source session and its workers to finish.",
                 ));
             }
-            return self.source_moves.ledger.prepare_source(plan);
+            return self
+                .source_moves
+                .ledger
+                .prepare_source_with_negotiation(plan, negotiated);
         }
         let live = self
             .running
@@ -201,23 +319,23 @@ impl Engine {
             .filter(|t| t.is_ready())
             .and_then(|t| t.active_turn())
             .ok_or_else(|| io::Error::other("The source session has no confirmed running turn."))?;
-        self.queue_move_for_turn_for_peer(plan, turn.to_owned(), supports_portable_queue)
+        self.queue_move_for_turn_with_negotiation(plan, turn.to_owned(), negotiated)
     }
 
     /// Network preflight can complete after the accepted turn ended. Keep the
     /// exact turn in that case and use its confirmed result, if it exists.
-    pub(super) fn queue_move_for_turn_for_peer(
+    pub(super) fn queue_move_for_turn_with_negotiation(
         &mut self,
         plan: &Plan,
         turn: String,
-        supports_portable_queue: bool,
+        negotiated: PortableNegotiation,
     ) -> io::Result<Status> {
         let live = self
             .running
             .get(&plan.source.scope)
             .ok_or_else(|| io::Error::other("Open the source session first."))?;
         let thread = &plan.source.native;
-        self.check_move_queue_for_peer(&plan.source.scope, thread, supports_portable_queue)?;
+        self.check_move_queue_for_peer(&plan.source.scope, thread, negotiated.sidecar)?;
         let active = live
             .store
             .transcript(thread)
@@ -231,13 +349,9 @@ impl Engine {
                 "The selected turn could not be confirmed. Check the session before moving it.",
             ));
         }
-        let status = self.source_moves.ledger.queue_source(plan, &turn)?;
-        if finished {
-            self.source_moves
-                .ledger
-                .observe_queued_result(plan, &turn)?;
-        }
-        Ok(status)
+        self.source_moves
+            .ledger
+            .queue_source_with_negotiation(plan, &turn, finished, negotiated)
     }
 
     pub(super) fn stage_source_move(
@@ -303,7 +417,20 @@ impl Engine {
                 "The source history changed while preparing the move.",
             ));
         }
-        self.source_moves.ledger.bind_source_manifest(plan, archive)
+        let queue_packaged = self.source_moves.ledger.portable_transfer(plan.id) == Some(true)
+            && crate::move_bundle::Bundle::recover(&self.state_dir, plan)
+                .ok()
+                .filter(|bundle| {
+                    bundle.manifest.portable_task.is_some()
+                        && bundle.manifest.sha256().ok() == Some(archive.manifest)
+                })
+                .and_then(|bundle| bundle.portable_task().ok().flatten())
+                .is_some_and(|portable| {
+                    !portable.queued_prompt_items.is_empty() || !portable.queued_prompts.is_empty()
+                });
+        self.source_moves
+            .ledger
+            .bind_source_manifest_with_queue(plan, archive, queue_packaged)
     }
 
     pub(super) fn source_move_status(&self, id: Uuid) -> io::Result<Option<Status>> {
@@ -414,6 +541,9 @@ impl Engine {
         for (plan, phase) in self.source_moves.ledger.pending_sources()? {
             match phase {
                 Status::Queued => {
+                    if self.abort_unsafe_queued_prompt_move(&plan)? {
+                        continue;
+                    }
                     let thread = &plan.source.native;
                     let scope = &plan.source.scope;
                     if let Some(result) = self.running.get(scope).and_then(|live| {
@@ -441,6 +571,9 @@ impl Engine {
                     if self.move_source_quiescent(&plan) {
                         self.source_moves.ledger.start_queued(&plan)?;
                     }
+                }
+                Status::Preparing => {
+                    self.abort_unsafe_queued_prompt_move(&plan)?;
                 }
                 Status::Fenced => {
                     let awaiting_native_receipt =

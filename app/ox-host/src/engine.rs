@@ -911,7 +911,7 @@ impl Engine {
         };
         let engine = engine
             .recover_move_targets()?
-            .reconcile_committed_move_queues()?;
+            .reconcile_source_move_queues()?;
         Ok(engine)
     }
     pub(crate) fn move_receiver(&self) -> ox_host_web::move_transport::Receiver {
@@ -17089,6 +17089,735 @@ mod tests {
                     .contains("memory sharing is disabled"),
                 "expected source move note about omitted memories, got: {:?}",
                 src_row.detail["move"]
+            );
+
+            server.kill().unwrap();
+            server.wait().unwrap();
+        }
+
+        #[test]
+        fn negotiation_interruption_recovery_preserves_queued_prompts_across_immediate_and_after_turn_moves()
+         {
+            use super::move_send::{Outcome, PortableNegotiation};
+            use crate::{
+                move_bundle::{Bundle, MoveSidecarExtras, Presentation},
+                move_ledger::{ArchivePin, Ledger as MoveLedger, Prepared, Stage, Status},
+            };
+            use ox_desk_core::actions::MoveSession;
+
+            let q1 = ox_desk_core::mentions::QueuedPrompt {
+                id: "q-neg-1".into(),
+                text: "Verify clippy after handoff".into(),
+                contexts: vec![],
+                attachments: vec![],
+                created_at: 1_760_000_001,
+            };
+            let q2 = ox_desk_core::mentions::QueuedPrompt {
+                id: "q-neg-2".into(),
+                text: "Run contract checks".into(),
+                contexts: vec![],
+                attachments: vec![],
+                created_at: 1_760_000_002,
+            };
+
+            // 1. Atomic capability persistence on `Outcome::Reserved` AND crash BEFORE
+            //    `Outcome::Reserved` for both immediate (`after_turn == false`) and
+            //    after-turn (`after_turn == true`) moves:
+            for after_turn in [false, true] {
+                // 1a. Crash while `/api/move-reserve` is in flight (before `Outcome::Reserved`):
+                let root = tempfile::tempdir().unwrap();
+                let state = root.path().canonicalize().unwrap();
+                let (scope, _) = scopes(&state);
+                let plan_inflight = {
+                    let (tx, _mailbox) = std::sync::mpsc::sync_channel(32);
+                    let mut engine = Engine::open(config(&state), &state, tx).unwrap();
+                    engine
+                        .ledger
+                        .save_queue(&scope, "lead", &[q1.clone(), q2.clone()], None)
+                        .unwrap();
+                    let active = after_turn.then_some("t-active");
+                    let row_status = if after_turn { "running" } else { "idle" };
+                    let timeline = Timeline {
+                        detail: json!({"active": active, "ready": true}),
+                        ..Default::default()
+                    };
+                    let (mut source, _) = live_with(
+                        &scope,
+                        vec![view(&scope, "lead", row_status, "default")],
+                        vec![("lead", timeline)],
+                        vec![],
+                    );
+                    engine.restore_prompt_queues(&scope, &mut source.store);
+                    engine.running.insert(scope.clone(), source);
+                    let plan = move_plan(&engine, &scope, "lead");
+                    engine
+                        .start_move(
+                            1,
+                            "reserve-crash".into(),
+                            scope.clone(),
+                            MoveSession {
+                                thread: "lead".into(),
+                                destination: plan.target_host.to_string(),
+                                operation: plan.id.to_string(),
+                                after_turn,
+                            },
+                        )
+                        .unwrap();
+                    assert!(engine.has_reserving_move(&scope, "lead"));
+                    plan
+                };
+                // Restart after pre-response crash: queue is intact and session is unfenced!
+                {
+                    let (tx, _mailbox) = std::sync::mpsc::sync_channel(32);
+                    let recovered = Engine::open(config(&state), &state, tx).unwrap();
+                    assert_eq!(
+                        recovered.source_move_status(plan_inflight.id).unwrap(),
+                        None
+                    );
+                    assert!(recovered.source_moves.ledger.can_write(&scope, "lead"));
+                    assert!(recovered.source_moves.ledger.can_start_turn(&scope, "lead"));
+                    assert_eq!(
+                        recovered.ledger.restore_queues(&scope).0["lead"],
+                        vec![q1.clone(), q2.clone()]
+                    );
+                }
+
+                // 1b. `Outcome::Reserved` persists `portable_transfer` & `portable_memory_transfer`
+                //     atomically in the initial `SourcePreparing` / `SourceQueued` commit:
+                let plan_atomic = {
+                    let (tx, _mailbox) = std::sync::mpsc::sync_channel(32);
+                    let mut engine = Engine::open(config(&state), &state, tx).unwrap();
+                    let active = after_turn.then_some("t-active");
+                    let row_status = if after_turn { "running" } else { "idle" };
+                    let timeline = Timeline {
+                        detail: json!({"active": active, "ready": true}),
+                        ..Default::default()
+                    };
+                    let (mut source, _) = live_with(
+                        &scope,
+                        vec![view(&scope, "lead", row_status, "default")],
+                        vec![("lead", timeline)],
+                        vec![],
+                    );
+                    engine.restore_prompt_queues(&scope, &mut source.store);
+                    engine.running.insert(scope.clone(), source);
+                    let plan = move_plan(&engine, &scope, "lead");
+                    engine
+                        .start_move(
+                            1,
+                            "reserve-atomic".into(),
+                            scope.clone(),
+                            MoveSession {
+                                thread: "lead".into(),
+                                destination: plan.target_host.to_string(),
+                                operation: plan.id.to_string(),
+                                after_turn,
+                            },
+                        )
+                        .unwrap();
+                    engine
+                        .move_outcome(Outcome::Reserved(
+                            plan.id,
+                            Ok((
+                                plan.clone(),
+                                PortableNegotiation {
+                                    sidecar: true,
+                                    memory: false,
+                                },
+                            )),
+                        ))
+                        .unwrap();
+                    plan
+                };
+                let disk_ledger =
+                    MoveLedger::open(&state, crate::identity::load(&state).unwrap()).unwrap();
+                let expected_status = if after_turn {
+                    Status::Queued
+                } else {
+                    Status::Preparing
+                };
+                assert_eq!(
+                    disk_ledger.status(plan_atomic.id).unwrap(),
+                    Some(expected_status)
+                );
+                assert_eq!(disk_ledger.portable_transfer(plan_atomic.id), Some(true));
+                assert_eq!(
+                    disk_ledger.portable_memory_transfer(plan_atomic.id),
+                    Some(false)
+                );
+                // Restart preserves the negotiated portable move and keeps the queue intact.
+                let (tx, _mailbox) = std::sync::mpsc::sync_channel(32);
+                let recovered = Engine::open(config(&state), &state, tx).unwrap();
+                assert_eq!(
+                    recovered.source_move_status(plan_atomic.id).unwrap(),
+                    Some(expected_status)
+                );
+                assert_eq!(
+                    recovered.ledger.restore_queues(&scope).0["lead"],
+                    vec![q1.clone(), q2.clone()]
+                );
+            }
+
+            // 2. Recovery guard: if an interrupted/pre-fix `SourcePreparing` (immediate) or
+            //    `SourceQueued` (after-turn) record has `portable_transfer == None` OR
+            //    `portable_transfer == Some(false)` while a nonempty source prompt queue exists,
+            //    recovery NEVER defaults to a legacy transfer — it aborts cleanly (`Cancelled`),
+            //    leaving the source session unfenced and its prompt queue intact!
+            for (after_turn, persisted_cap) in [
+                (false, None),
+                (false, Some(false)),
+                (true, None),
+                (true, Some(false)),
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let state = root.path().canonicalize().unwrap();
+                let (scope, _) = scopes(&state);
+                let host_id = crate::identity::load(&state).unwrap();
+                {
+                    let mut durable = Ledger::open(&state).unwrap();
+                    durable
+                        .save_queue(&scope, "lead", &[q1.clone(), q2.clone()], None)
+                        .unwrap();
+                }
+                let plan = {
+                    let mut ml = MoveLedger::open(&state, host_id).unwrap();
+                    let (session, source) = ml.source_identity(&scope, "lead").unwrap();
+                    let plan = crate::move_ledger::Plan {
+                        id: uuid::Uuid::new_v4(),
+                        session,
+                        source,
+                        target_host: uuid::Uuid::new_v4(),
+                        target_scope: Scope {
+                            project: "/studio/project".into(),
+                            route: scope.route.clone(),
+                        },
+                    };
+                    if after_turn {
+                        ml.queue_source(&plan, "t-interrupted").unwrap();
+                        ml.observe_queued_result(&plan, "t-interrupted").unwrap();
+                    } else {
+                        ml.prepare_source(&plan).unwrap();
+                    }
+                    if let Some(enabled) = persisted_cap {
+                        ml.set_portable_transfer(plan.id, enabled).unwrap();
+                    } else {
+                        assert_eq!(ml.portable_transfer(plan.id), None);
+                    }
+                    plan
+                };
+
+                let (tx, _mailbox) = std::sync::mpsc::sync_channel(32);
+                let mut recovered = Engine::open(config(&state), &state, tx).unwrap();
+                recovered.advance_source_moves().unwrap();
+                recovered.drive_move_transfers().unwrap();
+
+                assert_eq!(
+                    recovered.source_move_status(plan.id).unwrap(),
+                    Some(Status::Cancelled),
+                    "unnegotiated/legacy move with queued prompts must abort cleanly (after_turn={after_turn}, cap={persisted_cap:?})"
+                );
+                assert!(recovered.source_moves.ledger.can_write(&scope, "lead"));
+                assert!(recovered.source_moves.ledger.can_start_turn(&scope, "lead"));
+                assert_eq!(
+                    recovered
+                        .source_moves
+                        .ledger
+                        .pending_cancellations()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                assert_eq!(
+                    recovered.ledger.restore_queues(&scope).0["lead"],
+                    vec![q1.clone(), q2.clone()],
+                    "source prompt queue must remain 100% intact!"
+                );
+            }
+
+            // 3. Commit cleanup guard: even if a legacy or unnegotiated move (or a portable move
+            //    whose bound manifest did NOT package the queue) reaches `SourceCommitted`,
+            //    `committed_move`, `confirm_move`, and startup `reconcile_source_move_queues`
+            //    MUST NOT clear the source prompt queue!
+            for cap_and_legacy_manifest in [None, Some(false), Some(true)] {
+                let root = tempfile::tempdir().unwrap();
+                let project = move_checkout(root.path());
+                let state = root.path().canonicalize().unwrap();
+                let scope = Scope {
+                    project,
+                    route: Runtime::OpenCode.route(Some("fixture/model".into())),
+                };
+                let (mut engine, _commands, _mailbox) = opencode_route(&state, &scope);
+                let plan = move_plan(&engine, &scope, "lead-commit-guard");
+                let timeline = Timeline {
+                    items: vec![ox_desk_core::host_protocol::TimelineItem {
+                        id: "u1".into(),
+                        turn: "t1".into(),
+                        role: "user".into(),
+                        text: "Guard source queue".into(),
+                        revision: 1,
+                        detail: Value::Null,
+                    }],
+                    detail: json!({"ready": true}),
+                    ..Default::default()
+                };
+                let presentation = Presentation {
+                    title: "Commit guard".into(),
+                    updated_at: 1_760_000_100,
+                    last_result: None,
+                    model_provider: "fixture".into(),
+                };
+                // Capture bundle BEFORE queue existed (so sidecar has empty queue), or bind legacy 3-file manifest!
+                let bundle = Bundle::capture_with_extras(
+                    &state,
+                    &plan,
+                    presentation,
+                    &timeline,
+                    MoveSidecarExtras {
+                        host_dir: state.clone(),
+                        queued_prompts: Some(vec![]),
+                        allow_memory_transfer: false,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let wire_manifest = bundle.manifest_for_peer(cap_and_legacy_manifest == Some(true));
+                let digest = wire_manifest.sha256().unwrap();
+
+                // Now seed a nonempty queue on the source session and drive the ledger to `Committed`.
+                engine
+                    .ledger
+                    .save_queue(&scope, "lead-commit-guard", std::slice::from_ref(&q1), None)
+                    .unwrap();
+                engine.source_moves.ledger.prepare_source(&plan).unwrap();
+                if let Some(enabled) = cap_and_legacy_manifest {
+                    engine
+                        .source_moves
+                        .ledger
+                        .set_portable_transfer(plan.id, enabled)
+                        .unwrap();
+                }
+                engine
+                    .source_moves
+                    .ledger
+                    .bind_source_manifest(
+                        &plan,
+                        ArchivePin {
+                            manifest: digest,
+                            transcript: wire_manifest.transcript.sha256,
+                        },
+                    )
+                    .unwrap();
+                let prepared = Prepared {
+                    plan: plan.clone(),
+                    stage: Stage {
+                        digest,
+                        native: "dst-guard".into(),
+                    },
+                };
+                engine
+                    .source_moves
+                    .ledger
+                    .fence_source(plan.target_host, &prepared, None)
+                    .unwrap();
+                engine.source_moves.ledger.writer_released(&plan).unwrap();
+                let commit = engine.source_moves.ledger.commit_source(&plan).unwrap();
+                let _ = engine.committed_move(&plan).unwrap();
+                engine
+                    .confirm_move(plan.target_host, &crate::move_ledger::Activated { commit })
+                    .unwrap();
+
+                assert_eq!(
+                    engine.ledger.restore_queues(&scope).0["lead-commit-guard"],
+                    vec![q1.clone()],
+                    "commit cleanup must NOT clear source queue when queue was not packaged (cap={cap_and_legacy_manifest:?})"
+                );
+                drop(engine);
+
+                let (tx, _mb) = std::sync::mpsc::sync_channel(16);
+                let reopened = Engine::open(config(&state), &state, tx).unwrap();
+                assert_eq!(
+                    reopened.ledger.restore_queues(&scope).0["lead-commit-guard"],
+                    vec![q1.clone()],
+                    "startup reconciliation must NOT clear source queue when queue was not packaged (cap={cap_and_legacy_manifest:?})"
+                );
+            }
+        }
+
+        #[test]
+        fn revoking_may_sync_memory_between_reservation_and_packaging_or_upload_rebuilds_without_memories_and_records_omission()
+         {
+            use super::move_send::{Outcome, PortableNegotiation};
+            use crate::{
+                move_bundle::{Bundle, MoveSidecarExtras, Presentation, plan_digest},
+                move_ledger::{ArchivePin, Ledger as MoveLedger, Status},
+                move_target::{Files, VerifiedTarget},
+            };
+            use ox_desk_core::{actions::MoveSession, store::opencode::Event};
+            use ox_memory::{Kind, MemoryStore, NewMemory, Scope as MemScope, Sensitivity};
+            use std::os::unix::process::CommandExt;
+
+            fn tree_contains(root: &std::path::Path, needle: &str) -> bool {
+                let Ok(entries) = std::fs::read_dir(root) else {
+                    return false;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if let Ok(ft) = entry.file_type()
+                        && ((ft.is_dir() && tree_contains(&path, needle))
+                            || (ft.is_file()
+                                && std::fs::read(&path).is_ok_and(|b| {
+                                    b.windows(needle.len()).any(|w| w == needle.as_bytes())
+                                })))
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+
+            let root = tempfile::tempdir().unwrap();
+            let project = move_checkout(root.path());
+            let studio = tempfile::tempdir().unwrap();
+            let scope = Scope {
+                project: project.clone(),
+                route: Runtime::OpenCode.route(Some("fixture/model".into())),
+            };
+            let lead = "lead-revoked-after-turn".to_owned();
+            let mut server = std::process::Command::new("sleep")
+                .arg("600")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let (mut engine, commands, _mailbox) = opencode_route(root.path(), &scope);
+            opencode_answer(
+                &mut engine,
+                &scope,
+                vec![
+                    Event::Writer(server.id()),
+                    opencode_snapshot(&lead, &[("user", "Initial prompt")]),
+                ],
+            );
+            engine
+                .act(0, "open", &scope, Action::SelectThread(lead.clone()), None)
+                .unwrap();
+            let (key, _) = commands.try_recv().unwrap();
+            opencode_answer(
+                &mut engine,
+                &scope,
+                vec![Event::Finished {
+                    key,
+                    result: Ok(None),
+                }],
+            );
+
+            // Seed shareable memory on source + start a live running turn + queue a follow-up!
+            const SECRET_MEM: &str = "AFTER_TURN_REVOKED_SHARED_MEMORY";
+            MemoryStore::open(ox_memory::store_path_for(root.path()))
+                .upsert(NewMemory {
+                    id: None,
+                    scope: MemScope::Global,
+                    kind: Kind::Preference,
+                    sensitivity: Sensitivity::Public,
+                    text: SECRET_MEM.into(),
+                    tags: vec![],
+                    pin: true,
+                    source_host: engine.host_id.to_string(),
+                })
+                .unwrap();
+
+            let mut running_snap = opencode_snapshot(&lead, &[("user", "Finish turn then move")]);
+            if let Event::Snapshot {
+                session,
+                transcript,
+                ..
+            } = &mut running_snap
+            {
+                session.status = "running".into();
+                transcript.detail["active"] = json!("turn-0");
+            }
+            opencode_answer(&mut engine, &scope, vec![running_snap]);
+
+            let q = ox_desk_core::mentions::QueuedPrompt {
+                id: "q-after-turn".into(),
+                text: "Continue after memory revocation".into(),
+                created_at: 1_760_000_500,
+                ..Default::default()
+            };
+            engine
+                .act(
+                    0,
+                    "queue-followup",
+                    &scope,
+                    Action::QueuePrompt(lead.clone(), q.clone()),
+                    None,
+                )
+                .unwrap();
+
+            let mut plan = move_plan(&engine, &scope, &lead);
+            plan.target_host = crate::identity::load(studio.path()).unwrap();
+            plan.target_scope.project = studio
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join(plan.id.to_string())
+                .join("checkout/project");
+
+            // Reserve after-turn move while `may_sync_memory` IS enabled (`memory: true`).
+            engine
+                .start_move(
+                    0,
+                    "move-after-turn".into(),
+                    scope.clone(),
+                    MoveSession {
+                        thread: lead.clone(),
+                        destination: plan.target_host.to_string(),
+                        operation: plan.id.to_string(),
+                        after_turn: true,
+                    },
+                )
+                .unwrap();
+            engine
+                .move_outcome(Outcome::Reserved(
+                    plan.id,
+                    Ok((
+                        plan.clone(),
+                        PortableNegotiation {
+                            sidecar: true,
+                            memory: true,
+                        },
+                    )),
+                ))
+                .unwrap();
+            assert_eq!(
+                engine.source_move_status(plan.id).unwrap(),
+                Some(Status::Queued)
+            );
+            assert_eq!(
+                engine.source_moves.ledger.portable_transfer(plan.id),
+                Some(true)
+            );
+            assert_eq!(
+                engine.source_moves.ledger.portable_memory_transfer(plan.id),
+                Some(true)
+            );
+
+            // Finish the running turn (`turn-0`) so `advance_source_moves` transitions `Queued -> Preparing`.
+            let mut finished_snap = opencode_snapshot(
+                &lead,
+                &[
+                    ("user", "Finish turn then move"),
+                    ("assistant", "Turn finished."),
+                ],
+            );
+            if let Event::Snapshot { session, .. } = &mut finished_snap {
+                session.detail["last_result"] = json!({
+                    "turn": "turn-0",
+                    "completed_at": 2,
+                    "outcome": "completed",
+                });
+            }
+            opencode_answer(&mut engine, &scope, vec![finished_snap]);
+            engine.advance_source_moves().unwrap();
+            assert_eq!(
+                engine.source_move_status(plan.id).unwrap(),
+                Some(Status::Preparing)
+            );
+
+            // Simulate TOCTOU fallback: suppose a bundle was initially captured with memories,
+            // and then `may_sync_memory` was revoked before upload completed!
+            let row = engine.running[&scope]
+                .state
+                .sessions
+                .iter()
+                .find(|r| r.id == lead)
+                .unwrap()
+                .clone();
+            let timeline = engine.move_source_timeline(&plan).unwrap().clone();
+            let initial_bundle = Bundle::capture_with_extras(
+                root.path(),
+                &plan,
+                Presentation::from(&row),
+                &timeline,
+                MoveSidecarExtras {
+                    host_dir: root.path().to_path_buf(),
+                    queued_prompts: Some(vec![q.clone()]),
+                    allow_memory_transfer: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(initial_bundle.manifest.portable_task_has_memories);
+            assert_eq!(
+                initial_bundle
+                    .portable_task()
+                    .unwrap()
+                    .unwrap()
+                    .memories
+                    .len(),
+                1
+            );
+
+            // Rebuilding via `without_memories` (and `Bundle::capture_with_extras` with
+            // `allow_memory_transfer: false`) atomically strips all memories from the outgoing
+            // bundle while keeping `plan`, `transcript`, `checkout`, and `queued_prompt_items`!
+            let rebuilt_bundle = Bundle::capture_with_extras(
+                root.path(),
+                &plan,
+                Presentation::from(&row),
+                &timeline,
+                MoveSidecarExtras {
+                    host_dir: root.path().to_path_buf(),
+                    queued_prompts: Some(vec![q.clone()]),
+                    allow_memory_transfer: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(!rebuilt_bundle.manifest.portable_task_has_memories);
+            let rebuilt_sidecar = rebuilt_bundle.portable_task().unwrap().unwrap();
+            assert!(rebuilt_sidecar.memories.is_empty());
+            assert_eq!(rebuilt_sidecar.withheld_unshared_memories, 1);
+            assert!(rebuilt_sidecar.memory_transfer_disabled);
+            assert_eq!(rebuilt_sidecar.queued_prompt_items, vec![q.clone()]);
+            assert!(
+                !tree_contains(rebuilt_bundle.directory(), SECRET_MEM),
+                "rebuilt outgoing bundle must contain zero memory bytes"
+            );
+
+            // Install rebuilt bundle on destination (`studio`) and complete `Outcome::Prepared(..., false)`.
+            let wire_manifest = rebuilt_bundle.manifest_for_peer(true);
+            assert!(!wire_manifest.portable_task_has_memories);
+            let archive = ArchivePin {
+                manifest: wire_manifest.sha256().unwrap(),
+                transcript: wire_manifest.transcript.sha256,
+            };
+            let dst_ledger = MoveLedger::open(studio.path(), plan.target_host).unwrap();
+            let target = VerifiedTarget::install(
+                studio.path(),
+                &dst_ledger,
+                plan.source.host,
+                Files {
+                    directory: rebuilt_bundle.directory(),
+                    manifest: &wire_manifest,
+                    manifest_sha256: archive.manifest,
+                    expected_plan: Some(plan_digest(&plan).unwrap()),
+                },
+            )
+            .unwrap();
+            drop(dst_ledger);
+
+            let (mut receiver, studio_commands, _studio_mailbox) =
+                opencode_route(studio.path(), &plan.target_scope);
+            let (reply, prepared_rx) = std::sync::mpsc::channel();
+            receiver
+                .prepare_move_target(plan.source.host, target, reply)
+                .unwrap();
+            let (dkey, _) = studio_commands.try_recv().unwrap();
+            let native = "dest-revoked-after-turn".to_owned();
+            opencode_answer(
+                &mut receiver,
+                &plan.target_scope,
+                vec![
+                    opencode_snapshot(&native, &[]),
+                    Event::Finished {
+                        key: dkey,
+                        result: Ok(Some(native.clone())),
+                    },
+                ],
+            );
+            let prepared = prepared_rx.try_recv().unwrap().unwrap();
+
+            engine
+                .move_outcome(Outcome::Prepared(
+                    plan.clone(),
+                    Ok((archive, prepared, false)),
+                ))
+                .unwrap();
+            assert_eq!(
+                engine.source_moves.ledger.portable_memory_transfer(plan.id),
+                Some(false),
+                "Outcome::Prepared(..., false) must update portable_memory_transfer to Some(false)"
+            );
+            let (end_key, _) = commands.try_recv().unwrap();
+            opencode_answer(
+                &mut engine,
+                &scope,
+                vec![Event::Finished {
+                    key: end_key,
+                    result: Ok(None),
+                }],
+            );
+            let commit = engine.committed_move(&plan).unwrap();
+            assert!(
+                engine.ledger.queue(&scope, &lead).is_none(),
+                "packaged queue must be cleared on source commit"
+            );
+            let activated = receiver
+                .activate_move_target_with_grant(plan.source.host, &commit, Some(false))
+                .unwrap();
+            engine.confirm_move(plan.target_host, &activated).unwrap();
+            engine
+                .act(
+                    0,
+                    "status-check",
+                    &scope,
+                    Action::SelectThread(lead.clone()),
+                    None,
+                )
+                .unwrap();
+
+            // Verify (a) ZERO memory bytes exist anywhere in destination storage or MemoryStore:
+            assert!(
+                !tree_contains(studio.path(), SECRET_MEM),
+                "zero memory bytes may reach destination storage when may_sync_memory is revoked"
+            );
+            assert!(
+                MemoryStore::open(ox_memory::store_path_for(studio.path()))
+                    .list(None, None, Sensitivity::LocalOnly)
+                    .unwrap()
+                    .is_empty()
+            );
+            // Verify (b) queued prompt transferred and omission was recorded on both hosts:
+            assert_eq!(
+                receiver
+                    .ledger
+                    .restore_queues(&plan.target_scope)
+                    .0
+                    .remove(&native)
+                    .unwrap(),
+                vec![q]
+            );
+            let dst_row = receiver.running[&plan.target_scope]
+                .state
+                .sessions
+                .iter()
+                .find(|r| r.id == native)
+                .unwrap();
+            assert_eq!(
+                dst_row.detail["portable_task"]["memory_transfer_omitted"],
+                json!(true)
+            );
+            assert_eq!(
+                dst_row.detail["portable_task"]["withheld_unshared_memories"],
+                json!(1)
+            );
+            let src_row = engine.running[&scope]
+                .state
+                .sessions
+                .iter()
+                .find(|r| r.id == lead)
+                .unwrap();
+            assert_eq!(
+                src_row.detail["move"]["receipt"]["portable_task_transferred"],
+                json!(true)
+            );
+            assert_eq!(
+                src_row.detail["move"]["receipt"]["portable_memory_transferred"],
+                json!(false)
+            );
+            assert_eq!(
+                src_row.detail["move"]["receipt"]["portable_task"]["memory_transfer_omitted"],
+                json!(true)
             );
 
             server.kill().unwrap();

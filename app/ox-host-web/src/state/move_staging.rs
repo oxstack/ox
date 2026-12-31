@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     future::Future,
-    io::{self, Read},
+    io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -62,6 +62,11 @@ impl Offer {
         self.manifest.total_bytes()?;
         if self.manifest.plan.bytes == 0 {
             return Err(invalid("Session move is missing its plan"));
+        }
+        if self.manifest.portable_task.is_none() && self.manifest.portable_task_has_memories {
+            return Err(invalid(
+                "Session move cannot declare portable memories without a portable task sidecar",
+            ));
         }
         if let Some(portable) = &self.manifest.portable_task {
             crate::move_manifest::check_portable_task_sidecar_size(portable.bytes)?;
@@ -146,6 +151,7 @@ pub(crate) struct Upload {
     device: String,
     directory: PathBuf,
     expected_plan: Option<[u8; 32]>,
+    admitted_on_open: bool,
 }
 
 #[derive(Deserialize)]
@@ -238,7 +244,7 @@ impl Upload {
     ) -> io::Result<Self> {
         let offer: Offer = serde_json::from_str(request)?;
         let binding = offer.binding()?;
-        let (directory, expected_plan) = {
+        let (directory, expected_plan, admitted_on_open) = {
             let mut state = state.lock().unwrap();
             if !state.prove_worker(device, &proof.nonce, &proof.signature, request) {
                 return Err(io::Error::new(
@@ -246,13 +252,20 @@ impl Upload {
                     "Session move is not approved on this host",
                 ));
             }
-            if state.expected_move_plan(device, &binding)?.is_some() {
+            state.check_move_peer(device, &binding)?;
+            let expected_plan = state.expected_move_plan(device, &binding)?;
+            if offer.manifest.portable_task_has_memories {
+                state.check_move_memory_sync(device, &offer.source)?;
+            }
+            let had_admission = state.has_move_admission(&offer.transfer)?;
+            if expected_plan.is_some() {
                 state.admit_move_offer(device, &binding)?;
             }
             state.check_move_admission(device, &binding)?;
             (
                 state.dir.join(DIRECTORY),
-                state.expected_move_plan(device, &binding)?,
+                expected_plan,
+                expected_plan.is_some() && !had_admission,
             )
         };
         Ok(Self {
@@ -262,14 +275,26 @@ impl Upload {
             device: device.into(),
             directory,
             expected_plan,
+            admitted_on_open,
         })
     }
 
     fn check(&self) -> io::Result<()> {
-        self.state
-            .lock()
-            .unwrap()
-            .check_move_admission(&self.device, &self.binding)
+        let state = self.state.lock().unwrap();
+        state.check_move_admission(&self.device, &self.binding)?;
+        if self.offer.manifest.portable_task_has_memories {
+            state.check_move_memory_sync(&self.device, &self.offer.source)?;
+        }
+        Ok(())
+    }
+
+    fn rollback_unpublished_memory_admission(&self, err: &io::Error) {
+        if self.admitted_on_open && crate::move_manifest::is_memory_sharing_disabled_error(err) {
+            let mut state = self.state.lock().unwrap();
+            if !self.directory.join(&self.offer.transfer).exists() {
+                let _ = state.clear_unpublished_move_admission(&self.device, &self.binding);
+            }
+        }
     }
 
     fn staged(&self, recovered: bool) -> StagedMove {
@@ -295,9 +320,9 @@ impl Upload {
         let path = root.join(&self.offer.transfer);
         let offer = self.offer.clone();
         let device = self.device.clone();
-        let found = tokio::task::spawn_blocking(move || {
+        let (found, actual_has_memories) = tokio::task::spawn_blocking(move || {
             if !private_directory_exists(&root)? || !private_directory_exists(&path)? {
-                return Ok(false);
+                return Ok((false, false));
             }
             let saved = read_registry::<Option<Saved>>(&path.join(RECEIPT))?
                 .ok_or_else(|| invalid("Staged session move has no receipt"))?;
@@ -307,11 +332,27 @@ impl Upload {
             for (name, spec) in offer.manifest.files() {
                 verify_file(&path.join(name), spec)?;
             }
+            let mut actual_has_memories = false;
+            if offer.manifest.portable_task.is_some() {
+                let bytes = fs::read(path.join(PORTABLE_TASK))?;
+                actual_has_memories = sidecar_bytes_have_memories(&bytes)?;
+                if actual_has_memories && !offer.manifest.portable_task_has_memories {
+                    return Err(invalid(
+                        "Staged session move sidecar contains memories not declared in manifest",
+                    ));
+                }
+            }
             File::open(root)?.sync_all()?;
-            Ok(true)
+            Ok((true, actual_has_memories))
         })
         .await??;
         self.check()?;
+        if actual_has_memories {
+            self.state
+                .lock()
+                .unwrap()
+                .check_move_memory_sync(&self.device, &self.offer.source)?;
+        }
         Ok(found.then(|| self.staged(true)))
     }
 
@@ -319,25 +360,45 @@ impl Upload {
     /// after their exact lengths and hashes allows the stage to be published.
     async fn receive(&self, frames: &mut impl Frames) -> io::Result<StagedMove> {
         let mut changes = self.state.lock().unwrap().changed.subscribe();
-        self.check()?;
+        if let Err(err) = self.check() {
+            self.rollback_unpublished_memory_admission(&err);
+            return Err(err);
+        }
         let stage = self.stage(frames);
         tokio::pin!(stage);
         let stage = loop {
             tokio::select! {
                 biased;
                 change = changes.changed() => {
-                    change.map_err(io::Error::other)?;
-                    self.check()?;
+                    if let Err(err) = change.map_err(io::Error::other).and_then(|()| self.check()) {
+                        self.rollback_unpublished_memory_admission(&err);
+                        return Err(err);
+                    }
                 }
-                result = &mut stage => break result?,
+                result = &mut stage => match result {
+                    Ok(stage) => break stage,
+                    Err(err) => {
+                        self.rollback_unpublished_memory_admission(&err);
+                        return Err(err);
+                    }
+                },
             }
         };
 
         // Serialize publication with registration and grant revocation, as for
         // a worker checkout. An existing destination belongs to its first receipt.
         {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             state.check_move_admission(&self.device, &self.binding)?;
+            if self.offer.manifest.portable_task_has_memories
+                && let Err(err) = state.check_move_memory_sync(&self.device, &self.offer.source)
+            {
+                let dest = self.directory.join(&self.offer.transfer);
+                if self.admitted_on_open && !dest.exists() {
+                    let _ = state.clear_unpublished_move_admission(&self.device, &self.binding);
+                }
+                return Err(err);
+            }
             let dest = self.directory.join(&self.offer.transfer);
             match fs::symlink_metadata(&dest) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -390,6 +451,45 @@ impl Upload {
             )
         })?;
         for (name, spec) in self.offer.manifest.files() {
+            if name == PORTABLE_TASK {
+                crate::move_manifest::check_portable_task_sidecar_size(spec.bytes)?;
+                let mut buf = Vec::with_capacity(spec.bytes as usize);
+                let mut chunks = ArchiveChunks::new(spec.bytes);
+                while !chunks.complete() {
+                    let Chunk::Bytes(chunk) = timeout(IDLE, frames.next()).await?? else {
+                        return Err(invalid("Incomplete session move file"));
+                    };
+                    chunks.write(&mut buf, &chunk).await?;
+                }
+                if <[u8; 32]>::from(chunks.digest()) != spec.sha256 {
+                    return Err(invalid("Session move file checksum differs"));
+                }
+                // Parse and verify `memories` in RAM BEFORE creating or writing any sidecar
+                // file on disk, so neither a mid-flight `may_sync_memory` revocation nor a
+                // sender lying about `portable_task_has_memories = false` can write memory
+                // payloads onto destination storage.
+                let actual_has_memories = sidecar_bytes_have_memories(&buf)?;
+                if actual_has_memories {
+                    self.state
+                        .lock()
+                        .unwrap()
+                        .check_move_memory_sync(&self.device, &self.offer.source)?;
+                    if !self.offer.manifest.portable_task_has_memories {
+                        return Err(invalid(
+                            "Session move sidecar contains memories not declared in manifest",
+                        ));
+                    }
+                }
+                self.check()?;
+                let mut file = OpenOptions::new()
+                    .mode(0o600)
+                    .create_new(true)
+                    .write(true)
+                    .open(stage.path().join(name))?;
+                file.write_all(&buf)?;
+                file.sync_all()?;
+                continue;
+            }
             let file = OpenOptions::new()
                 .mode(0o600)
                 .create_new(true)
@@ -539,6 +639,21 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+fn sidecar_bytes_have_memories(bytes: &[u8]) -> io::Result<bool> {
+    let parsed: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|_| invalid("Portable task sidecar is not valid JSON"))?;
+    let Some(obj) = parsed.as_object() else {
+        return Err(invalid("Portable task sidecar must be a JSON object"));
+    };
+    match obj.get("memories") {
+        None => Ok(false),
+        Some(serde_json::Value::Array(items)) => Ok(!items.is_empty()),
+        Some(_) => Err(invalid(
+            "Portable task sidecar memories field must be an array",
+        )),
+    }
+}
+
 fn private_directory_exists(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => private_dir(path).map(|()| true),
@@ -634,6 +749,7 @@ mod tests {
                     transcript: spec(T),
                     checkout: spec(C),
                     portable_task: None,
+                    portable_task_has_memories: false,
                 },
             };
             let plan = Binding::for_plan(SOURCE, TARGET, TRANSFER, P);
@@ -970,6 +1086,7 @@ mod tests {
             transcript: spec(T),
             checkout: spec(C),
             portable_task: Some(spec(PORTABLE_BYTES)),
+            portable_task_has_memories: false,
         };
         let legacy_manifest = manifest_with_sidecar.without_portable_task();
         let legacy_json = serde_json::to_string(&legacy_manifest).unwrap();
@@ -1083,5 +1200,214 @@ mod tests {
             upload_err.to_string().contains("exceeds size limit"),
             "unexpected Upload::open error: {upload_err}"
         );
+    }
+
+    fn dir_contains_bytes(root: &Path, needle: &[u8]) -> bool {
+        let Ok(entries) = fs::read_dir(root) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Ok(ft) = entry.file_type()
+                && ((ft.is_dir() && dir_contains_bytes(&path, needle))
+                    || (ft.is_file()
+                        && fs::read(&path)
+                            .is_ok_and(|bytes| bytes.windows(needle.len()).any(|w| w == needle))))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn set_sync_memory(state: &mut State, device: &str, allow: bool) {
+        let before = state.worker_grant(device).unwrap().clone();
+        state
+            .edit_worker(
+                device,
+                &before,
+                before.may_launch,
+                before.ceiling,
+                Some(allow),
+                Some(before.may_accept_moves),
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn revoked_may_sync_memory_blocks_declared_undeclared_and_midstream_memory_sidecars_without_touching_disk_and_allows_memory_free_fallback()
+     {
+        const SECRET_NEEDLE: &[u8] = b"REVOKED_MEMORY_MUST_NEVER_REACH_DISK";
+        const SIDECAR_WITH_MEM: &[u8] = br#"{"schema_version":1,"objective":"Carry task","memories":[{"id":"m-secret","text":"REVOKED_MEMORY_MUST_NEVER_REACH_DISK"}]}"#;
+        const SIDECAR_NO_MEM: &[u8] = br#"{"schema_version":1,"objective":"Carry task","memories":[],"withheld_unshared_memories":1,"memory_transfer_disabled":true}"#;
+
+        let (dir, mut raw_state, _) = fixture();
+        let (device, key) = pair(&mut raw_state, SOURCE);
+        accept_moves(&mut raw_state, &device, true);
+        assert!(raw_state.worker_grant(&device).unwrap().may_sync_memory);
+
+        let spec = |bytes: &[u8]| FileSpec {
+            bytes: bytes.len() as u64,
+            sha256: Sha256::digest(bytes).into(),
+        };
+        let plan_binding = Binding::for_plan(SOURCE, TARGET, TRANSFER, P);
+        // 1. Reserve while `may_sync_memory` is enabled (matching an after-turn reservation).
+        raw_state.reserve_move_plan(&device, &plan_binding).unwrap();
+
+        // 2. Operator revokes `may_sync_memory` while `may_accept_moves` remains enabled.
+        set_sync_memory(&mut raw_state, &device, false);
+        let state = Arc::new(Mutex::new(raw_state));
+
+        let declared_mem_offer = Offer {
+            source: SOURCE.into(),
+            target: TARGET.into(),
+            transfer: TRANSFER.into(),
+            manifest: Manifest {
+                plan: spec(P),
+                transcript: spec(T),
+                checkout: spec(C),
+                portable_task: Some(spec(SIDECAR_WITH_MEM)),
+                portable_task_has_memories: true,
+            },
+        };
+        let f = Fixture {
+            dir,
+            state: state.clone(),
+            device: device.clone(),
+            key,
+            offer: declared_mem_offer.clone(),
+        };
+
+        // 2a. Declared memory-bearing offer is rejected at `Upload::open` BEFORE admitting the
+        //     manifest or creating any staging directory.
+        let open_err = match f.open(&declared_mem_offer) {
+            Ok(_) => panic!(
+                "Upload::open must reject memory-bearing offer when may_sync_memory is false"
+            ),
+            Err(err) => err,
+        };
+        assert_eq!(open_err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(crate::move_manifest::is_memory_sharing_disabled_error(
+            &open_err
+        ));
+        assert!(!f.dir.path().join(DIRECTORY).exists());
+        assert!(!dir_contains_bytes(f.dir.path(), SECRET_NEEDLE));
+
+        // 2b. Lying/stale sender omits `portable_task_has_memories` (`false`) on another reserved
+        //     transfer and streams a sidecar with non-empty `memories`: rejected in RAM before
+        //     creating or writing `portable-task-v1.json` on disk!
+        const LYING_TRANSFER: &str = "11111111-2222-4333-8444-555555555555";
+        {
+            let mut locked = f.state.lock().unwrap();
+            let lying_plan = Binding::for_plan(SOURCE, TARGET, LYING_TRANSFER, P);
+            locked.reserve_move_plan(&f.device, &lying_plan).unwrap();
+        }
+        let lying_offer = Offer {
+            source: SOURCE.into(),
+            target: TARGET.into(),
+            transfer: LYING_TRANSFER.into(),
+            manifest: Manifest {
+                plan: spec(P),
+                transcript: spec(T),
+                checkout: spec(C),
+                portable_task: Some(spec(SIDECAR_WITH_MEM)),
+                portable_task_has_memories: false,
+            },
+        };
+        let lying_upload = f.open(&lying_offer).unwrap();
+        let lying_chunks: Vec<Chunk> = [P, T, C, SIDECAR_WITH_MEM]
+            .into_iter()
+            .map(|part| Chunk::Bytes(Bytes::from_static(part)))
+            .chain([Chunk::Finish])
+            .collect();
+        let lying_err = receive(&lying_upload, lying_chunks)
+            .await
+            .expect_err("lying sidecar with memories must be rejected before disk write");
+        assert_eq!(lying_err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(crate::move_manifest::is_memory_sharing_disabled_error(
+            &lying_err
+        ));
+        assert!(!dir_contains_bytes(f.dir.path(), SECRET_NEEDLE));
+        assert!(!f.dir.path().join(DIRECTORY).join(LYING_TRANSFER).exists());
+
+        // Even when `may_sync_memory` IS enabled, lying (`portable_task_has_memories == false`
+        // with non-empty `memories`) is rejected in RAM before writing to disk!
+        const LYING_ALLOWED_TRANSFER: &str = "22222222-3333-4444-8555-666666666666";
+        {
+            let mut locked = f.state.lock().unwrap();
+            set_sync_memory(&mut locked, &f.device, true);
+            let plan = Binding::for_plan(SOURCE, TARGET, LYING_ALLOWED_TRANSFER, P);
+            locked.reserve_move_plan(&f.device, &plan).unwrap();
+        }
+        let mut lying_when_allowed = lying_offer.clone();
+        lying_when_allowed.transfer = LYING_ALLOWED_TRANSFER.into();
+        let lying_allowed_upload = f.open(&lying_when_allowed).unwrap();
+        let lying_allowed_chunks: Vec<Chunk> = [P, T, C, SIDECAR_WITH_MEM]
+            .into_iter()
+            .map(|part| Chunk::Bytes(Bytes::from_static(part)))
+            .chain([Chunk::Finish])
+            .collect();
+        let lying_allowed_err = receive(&lying_allowed_upload, lying_allowed_chunks)
+            .await
+            .expect_err("undeclared memories must fail manifest integrity check");
+        assert_eq!(lying_allowed_err.kind(), io::ErrorKind::InvalidData);
+        assert!(!dir_contains_bytes(f.dir.path(), SECRET_NEEDLE));
+
+        // 2c. Mid-stream revocation on `TRANSFER`: `Upload::open` runs while `may_sync_memory`
+        //     is true, then operator revokes `may_sync_memory` before the sidecar arrives.
+        //     `receive` aborts without writing memories to disk AND rolls back unpublished
+        //     admission so the sender's rebuilt memory-free offer succeeds on the same `TRANSFER`!
+        let midstream_upload = f.open(&declared_mem_offer).unwrap();
+        let mut stream_items = [P, T, C, SIDECAR_WITH_MEM]
+            .into_iter()
+            .map(|part| Chunk::Bytes(Bytes::from_static(part)))
+            .chain([Chunk::Finish]);
+        let mut step = 0usize;
+        let state_for_revoke = f.state.clone();
+        let device_for_revoke = f.device.clone();
+        let mut frames = TestFrames(move || {
+            step += 1;
+            if step == 3 {
+                let mut locked = state_for_revoke.lock().unwrap();
+                set_sync_memory(&mut locked, &device_for_revoke, false);
+            }
+            Ok(stream_items.next().unwrap())
+        });
+        let mid_err = midstream_upload
+            .receive(&mut frames)
+            .await
+            .expect_err("mid-stream may_sync_memory revocation must abort before writing sidecar");
+        assert_eq!(mid_err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(crate::move_manifest::is_memory_sharing_disabled_error(
+            &mid_err
+        ));
+        assert!(!dir_contains_bytes(f.dir.path(), SECRET_NEEDLE));
+        assert!(!f.dir.path().join(DIRECTORY).join(TRANSFER).exists());
+
+        // 3. Sender rebuilds without memories (`portable_task_has_memories: false`, `memories: []`)
+        //    and retries on the SAME reserved `TRANSFER`: succeeds cleanly!
+        let rebuilt_offer = Offer {
+            source: SOURCE.into(),
+            target: TARGET.into(),
+            transfer: TRANSFER.into(),
+            manifest: Manifest {
+                plan: spec(P),
+                transcript: spec(T),
+                checkout: spec(C),
+                portable_task: Some(spec(SIDECAR_NO_MEM)),
+                portable_task_has_memories: false,
+            },
+        };
+        let rebuilt_upload = f.open(&rebuilt_offer).unwrap();
+        let rebuilt_chunks: Vec<Chunk> = [P, T, C, SIDECAR_NO_MEM]
+            .into_iter()
+            .map(|part| Chunk::Bytes(Bytes::from_static(part)))
+            .chain([Chunk::Finish])
+            .collect();
+        let staged = receive(&rebuilt_upload, rebuilt_chunks).await.unwrap();
+        assert_eq!(staged.offer.transfer, TRANSFER);
+        assert!(!dir_contains_bytes(f.dir.path(), SECRET_NEEDLE));
+        let staged_sidecar = fs::read(staged.plan.parent().unwrap().join(PORTABLE_TASK)).unwrap();
+        assert_eq!(staged_sidecar, SIDECAR_NO_MEM);
     }
 }
