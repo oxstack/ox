@@ -112,6 +112,8 @@ impl Engine {
                         }
                         if let Some(n) = d.worker_notices.pending.iter_mut().find(|n| n.id == id) {
                             n.submitted = false;
+                            n.submitted_after = None;
+                            n.baseline_matches = None;
                         }
                     }
                 }
@@ -347,7 +349,7 @@ impl Engine {
             && !self.notice_attempts.contains_key(&n.id)
             && store
                 .transcript(&n.session)
-                .is_some_and(|t| t.is_ready() && t.user_messages(&n.text, &[]) != 0)
+                .is_some_and(|t| notice_delivered_in_transcript(t, n))
         {
             self.ledger
                 .change(|d| d.worker_notices.pending.retain(|p| p.id != n.id))?;
@@ -388,12 +390,18 @@ impl Engine {
             }
         } else if n.submitted {
             // After a restart, a crash between the native send and the ledger
-            // acknowledgment is reconciled against all pages before retrying.
+            // acknowledgment is reconciled against all pages before retrying,
+            // unless `submitted_after` is already present in the loaded window.
             let transcript = store.transcript(&n.session).expect("verified above");
             if transcript.is_loading() || transcript.active_turn().is_some() {
                 return Ok(false);
             }
-            if let Some(cursor) = transcript.older_cursor() {
+            let mark_in_window = n
+                .submitted_after
+                .as_ref()
+                .and_then(|mark| transcript.user_messages_after(mark, &n.text, &[]))
+                .is_some();
+            if !mark_in_window && let Some(cursor) = transcript.older_cursor() {
                 if self
                     .notice_history
                     .entry(n.id)
@@ -406,9 +414,27 @@ impl Engine {
             }
             self.notice_history.remove(&n.id);
         }
+        let (current_after, current_matches) = {
+            let transcript = store.transcript(&n.session).expect("verified above");
+            (
+                transcript.last_key(),
+                transcript.user_messages(&n.text, &[]),
+            )
+        };
         self.ledger.change(|d| {
             if let Some(p) = d.worker_notices.pending.iter_mut().find(|p| p.id == n.id) {
-                p.submitted = true;
+                if !p.submitted {
+                    p.submitted = true;
+                    p.submitted_after = current_after;
+                    p.baseline_matches = Some(current_matches);
+                } else {
+                    if p.submitted_after.is_none() {
+                        p.submitted_after = current_after;
+                    }
+                    if p.baseline_matches.is_none() {
+                        p.baseline_matches = Some(current_matches);
+                    }
+                }
             }
         })?;
         self.notice_attempts.insert(n.id, Instant::now());
@@ -426,6 +452,8 @@ impl Engine {
             self.ledger.change(|d| {
                 if let Some(p) = d.worker_notices.pending.iter_mut().find(|p| p.id == n.id) {
                     p.submitted = false;
+                    p.submitted_after = None;
+                    p.baseline_matches = None;
                 }
             })?;
         } else {
@@ -440,6 +468,21 @@ impl Engine {
         }
         Ok(false)
     }
+}
+
+fn notice_delivered_in_transcript(t: &ox_desk_core::transcript::Transcript, n: &Notice) -> bool {
+    if !t.is_ready() {
+        return false;
+    }
+    if let Some(mark) = &n.submitted_after {
+        if let Some(after) = t.user_messages_after(mark, &n.text, &[]) {
+            return after > 0;
+        }
+        if t.older_cursor().is_some() {
+            return false;
+        }
+    }
+    t.user_messages(&n.text, &[]) > n.baseline_matches.unwrap_or(0)
 }
 
 #[cfg(test)]

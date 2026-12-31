@@ -158,6 +158,9 @@ pub(crate) fn merge(state: &Path, other: &Path) -> io::Result<()> {
     if worktrees.len() != before {
         crate::worktrees::save(state, &worktrees)?;
     }
+    crate::engine::pr_watch::absorb_sidecar(state, other)?;
+    crate::repo_config::absorb_sidecar(state, other)?;
+    crate::engine::quota_resume::absorb_sidecar(state, other)?;
     merge_moves(state, other)
 }
 

@@ -2346,6 +2346,8 @@ mod tests {
             workers: None,
             new_session: None,
             yolo_grant_folders: Vec::new(),
+            repo_actions: Vec::new(),
+            worktree_hooks: None,
         }];
         let rows = search(&hosts, &[&named, &[]], "arcade", NOW_MS);
         assert_eq!(rows[0], Row::Search(1));

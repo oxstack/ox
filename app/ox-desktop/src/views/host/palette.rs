@@ -15,6 +15,7 @@ mod search;
 enum Section {
     NeedsYou,
     Threads,
+    Transcripts,
     Projects,
     Settings,
     Commands,
@@ -22,9 +23,10 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::NeedsYou,
         Self::Threads,
+        Self::Transcripts,
         Self::Projects,
         Self::Settings,
         Self::Commands,
@@ -35,10 +37,11 @@ impl Section {
         match self {
             Self::NeedsYou => 0,
             Self::Threads => 1,
-            Self::Projects => 2,
-            Self::Settings => 3,
-            Self::Commands => 4,
-            Self::Detached => 5,
+            Self::Transcripts => 2,
+            Self::Projects => 3,
+            Self::Settings => 4,
+            Self::Commands => 5,
+            Self::Detached => 6,
         }
     }
 
@@ -46,6 +49,7 @@ impl Section {
         match self {
             Self::NeedsYou => "NEEDS YOU",
             Self::Threads => "THREADS",
+            Self::Transcripts => "TRANSCRIPTS",
             Self::Projects => "PROJECTS",
             Self::Settings => "SETTINGS",
             Self::Commands => "COMMANDS",
@@ -118,6 +122,21 @@ enum Target {
     /// Thread actions for the open thread.
     RenameThread,
     ArchiveThread,
+    /// Run a repository action declared in `[actions.<name>]`.
+    ProjectAction {
+        name: String,
+    },
+    /// Jump to a thread matched via host-side full-text transcript search.
+    TranscriptHit {
+        project: PathBuf,
+        route: Route,
+        thread_id: String,
+        parent_thread_id: Option<String>,
+        worker: bool,
+        title: String,
+        updated_at: i64,
+        query: String,
+    },
     /// A non-selectable arcade section header.
     Section(Section),
 }
@@ -126,6 +145,7 @@ impl Target {
     fn section(&self) -> Section {
         match self {
             Self::Fleet(_) | Self::Thread(..) | Self::Saved(..) => Section::Threads,
+            Self::TranscriptHit { .. } => Section::Transcripts,
             Self::Project(..) | Self::Route(..) | Self::NewProject => Section::Projects,
             Self::Settings | Self::SettingsPage(_) | Self::Setting(_) | Self::Memory => {
                 Section::Settings
@@ -140,6 +160,16 @@ impl Target {
             Self::Project(_, route) | Self::Route(_, route) | Self::NewThreadOn(route) => {
                 Some(cartridge_for_route(route))
             }
+            Self::TranscriptHit {
+                route,
+                worker,
+                parent_thread_id,
+                ..
+            } => Some(if *worker || parent_thread_id.is_some() {
+                Cartridge::Worker
+            } else {
+                cartridge_for_route(route)
+            }),
             Self::Fleet(destination) => destination
                 .scope
                 .as_ref()
@@ -171,6 +201,7 @@ impl Target {
 struct Item {
     title: String,
     context: String,
+    highlights: Vec<ox_desk_core::transcript_search::TranscriptHighlightSpan>,
     /// More words that find this row, which it does not show.
     keywords: &'static str,
     target: Target,
@@ -229,6 +260,7 @@ impl Item {
         Self {
             title,
             context,
+            highlights: Vec::new(),
             keywords: "",
             target,
             online,
@@ -246,6 +278,7 @@ impl Item {
         Self {
             title: section.title().into(),
             context: String::new(),
+            highlights: Vec::new(),
             keywords: "",
             target: Target::Section(section),
             online: false,
@@ -438,6 +471,8 @@ struct Sources {
     discovery_revision: usize,
     fleet_revision: u64,
     discovering: bool,
+    transcript_gen: u64,
+    repo_actions_count: usize,
 }
 pub(super) struct State {
     sources: Option<Sources>,
@@ -447,6 +482,11 @@ pub(super) struct State {
     cursor: usize,
     scroll: UniformListScrollHandle,
     debounce: Option<Task<()>>,
+    transcript_task: Option<Task<()>>,
+    transcript_query: String,
+    transcript_hits: Vec<ox_desk_core::transcript_search::TranscriptSearchHit>,
+    transcript_error: Option<String>,
+    transcript_gen: u64,
     dismissed_error: Option<String>,
     _input_events: Subscription,
     _command_updates: Subscription,
@@ -550,6 +590,8 @@ impl Host {
                     && (key.key == "escape" || binding == Some(Command::Shortcuts))
                 {
                     host.toggle_shortcut_list(window, cx);
+                } else if host.pending_worktree_start.is_some() && escape {
+                    host.cancel_pending_worktree_start(window, cx);
                 } else if host.covered() && host.preferences.is_some() && escape {
                     // Settings underneath listens for Esc as well, so close the
                     // top layer here.
@@ -680,6 +722,11 @@ impl Host {
             cursor: 0,
             scroll: Default::default(),
             debounce: None,
+            transcript_task: None,
+            transcript_query: String::new(),
+            transcript_hits: Vec::new(),
+            transcript_error: None,
+            transcript_gen: 0,
             dismissed_error: None,
             _input_events: events,
             _command_updates: updates,
@@ -689,6 +736,11 @@ impl Host {
     fn reset_palette_search(&mut self, cx: &mut Context<Self>) {
         if let Some(state) = &mut self.palette {
             state.debounce = None;
+            state.transcript_task = None;
+            state.transcript_query.clear();
+            state.transcript_hits.clear();
+            state.transcript_error = None;
+            state.transcript_gen = state.transcript_gen.wrapping_add(1);
             state.requested = None;
         }
         for pane in &self.panes {
@@ -717,6 +769,42 @@ impl Host {
             return;
         }
         self.palette.as_mut().unwrap().requested = Some(query.into());
+        let search_link = self.link.clone();
+        let search_text = query.to_owned();
+        let bg = cx.background_spawn(async move {
+            search_link.search_transcripts(ox_desk_core::transcript_search::TranscriptSearchQuery {
+                query: search_text,
+                project: None,
+                scope: None,
+                include_all_projects: true,
+                limit: Some(16),
+            })
+        });
+        let expected_query = query.to_owned();
+        self.palette.as_mut().unwrap().transcript_task = Some(cx.spawn(async move |this, cx| {
+            let result = bg.await;
+            let _ = this.update(cx, |s, cx| {
+                let Some(state) = s.palette.as_mut() else {
+                    return;
+                };
+                if state.input.read(cx).value().trim() != expected_query {
+                    return;
+                }
+                state.transcript_query = expected_query;
+                match result {
+                    Ok(hits) => {
+                        state.transcript_error = None;
+                        state.transcript_hits = hits;
+                    }
+                    Err(err) => {
+                        state.transcript_hits.clear();
+                        state.transcript_error = Some(err.to_string());
+                    }
+                }
+                state.transcript_gen = state.transcript_gen.wrapping_add(1);
+                cx.notify();
+            });
+        }));
         let mut profiles = HashSet::new();
         for pane in &self.panes {
             let p = pane.read(cx);
@@ -839,6 +927,19 @@ impl Host {
                     Target::RepairProjects,
                 );
             }
+        }
+        for act in &active.repo_actions {
+            let desc = match &act.description {
+                Some(d) if !d.trim().is_empty() => format!("Repository action · {d}"),
+                _ => format!("Repository action · {}", act.command_display),
+            };
+            add(
+                format!("Run action: {}", act.label),
+                desc,
+                Target::ProjectAction {
+                    name: act.name.clone(),
+                },
+            );
         }
         add(
             "Toggle sidebar".into(),
@@ -1404,6 +1505,241 @@ impl Host {
             more.section = Section::Threads;
             matches.push((-5000, more));
         }
+        if let Some(state) = &self.palette
+            && !query.is_empty()
+            && state.transcript_query == query
+        {
+            let workers = self.workers.read(cx);
+            let mut transcript_identities: HashMap<(PathBuf, Scope, String), Target> =
+                HashMap::new();
+            let mut transcript_by_route: HashMap<(PathBuf, Route, String), Target> = HashMap::new();
+            let mut transcript_by_project: HashMap<
+                (PathBuf, String, Option<Runtime>),
+                Option<Target>,
+            > = HashMap::new();
+            let mut transcript_by_runtime: HashMap<(Runtime, String), Option<Target>> =
+                HashMap::new();
+
+            let mut prepared_hits = Vec::with_capacity(state.transcript_hits.len());
+            for hit in &state.transcript_hits {
+                let hit_scope = Scope {
+                    runtime: hit.scope.route.runtime,
+                    api: hit.scope.route.is_api(),
+                };
+                if self.archived(&hit.scope.project, hit_scope, &hit.thread_id, cx) {
+                    continue;
+                }
+                let mkey = crate::sidebar_state::ThreadMetaKey::new(
+                    hit.scope.project.clone(),
+                    hit_scope.runtime,
+                    hit.thread_id.clone(),
+                );
+                if self.sidebar.thread(&mkey).is_some_and(|m| m.hidden) {
+                    continue;
+                }
+                let identity = (hit.scope.project.clone(), hit_scope, hit.thread_id.clone());
+                let live_origin = self.panes.iter().find_map(|p| {
+                    let pane = p.read(cx);
+                    if pane.project == hit.scope.project
+                        && pane.route.runtime == hit_scope.runtime
+                        && pane.route.is_api() == hit_scope.api
+                    {
+                        pane.store.as_ref()?.origin(&hit.thread_id).cloned()
+                    } else {
+                        None
+                    }
+                });
+                let origin = live_origin
+                    .as_ref()
+                    .or_else(|| workers.origins.get(&identity));
+                let discovered_row = self
+                    .discovery
+                    .all()
+                    .find(|s| {
+                        s.scope == hit_scope
+                            && s.row.cwd == hit.scope.project
+                            && s.row.id == hit.thread_id
+                    })
+                    .map(|s| &s.row);
+                let live_row = self.panes.iter().find_map(|p| {
+                    let pane = p.read(cx);
+                    if pane.project == hit.scope.project
+                        && pane.route.runtime == hit_scope.runtime
+                        && pane.route.is_api() == hit_scope.api
+                    {
+                        pane.store
+                            .as_ref()
+                            .and_then(|s| s.catalog_row(&hit.thread_id).cloned())
+                    } else {
+                        None
+                    }
+                });
+                let effective_parent_id = hit
+                    .parent_thread_id
+                    .clone()
+                    .or_else(|| live_row.as_ref().and_then(|r| r.parent_thread_id.clone()))
+                    .or_else(|| discovered_row.and_then(|r| r.parent_thread_id.clone()));
+                let effective_worker = hit.worker
+                    || live_row.as_ref().is_some_and(|r| r.worker)
+                    || discovered_row.is_some_and(|r| r.worker)
+                    || origin.is_some_and(|o| {
+                        o.relation != ox_desk_core::origin::Relation::Handoff && o.handoff.is_none()
+                    });
+                let parent_link = if let Some(o) = origin {
+                    ParentLink::from_origin(o)
+                } else {
+                    workers.parents.get(&identity).cloned().or_else(|| {
+                        Some(ParentLink {
+                            project: hit.scope.project.clone(),
+                            id: effective_parent_id.clone()?,
+                            title: None,
+                            route: None,
+                        })
+                    })
+                };
+                let subordinate = if let Some(o) = origin {
+                    o.relation != ox_desk_core::origin::Relation::Handoff && o.handoff.is_none()
+                } else {
+                    effective_worker || parent_link.is_some()
+                };
+                let role_label = if effective_worker {
+                    "Worker"
+                } else if subordinate {
+                    "Subagent"
+                } else {
+                    "Lead"
+                };
+                let target = Target::TranscriptHit {
+                    project: hit.scope.project.clone(),
+                    route: hit.scope.route.clone(),
+                    thread_id: hit.thread_id.clone(),
+                    parent_thread_id: effective_parent_id,
+                    worker: effective_worker,
+                    title: hit.title.clone(),
+                    updated_at: hit.updated_at,
+                    query: query.to_owned(),
+                };
+                transcript_identities.insert(identity.clone(), target.clone());
+                transcript_by_route.insert(
+                    (
+                        hit.scope.project.clone(),
+                        hit.scope.route.clone(),
+                        hit.thread_id.clone(),
+                    ),
+                    target.clone(),
+                );
+                for runtime in [Some(hit_scope.runtime), None] {
+                    crate::session_forest::record_candidate(
+                        &mut transcript_by_project,
+                        (identity.0.clone(), identity.2.clone(), runtime),
+                        target.clone(),
+                    );
+                }
+                crate::session_forest::record_candidate(
+                    &mut transcript_by_runtime,
+                    (hit_scope.runtime, hit.thread_id.clone()),
+                    target.clone(),
+                );
+                prepared_hits.push((
+                    hit,
+                    hit_scope,
+                    target,
+                    subordinate,
+                    role_label,
+                    parent_link,
+                    origin.is_none().then_some(hit_scope),
+                    origin.and_then(|o| o.parent.runtime),
+                ));
+            }
+
+            for (
+                hit,
+                _hit_scope,
+                target,
+                subordinate,
+                role_label,
+                parent_link,
+                native_scope,
+                origin_runtime,
+            ) in prepared_hits
+            {
+                let proj_name = project_label(&hit.scope.project);
+                let context_str = if hit.snippet.trim().is_empty() {
+                    format!("{role_label} · {proj_name} · {}", hit.scope.route.label())
+                } else {
+                    hit.snippet.clone()
+                };
+                let display_title = if subordinate {
+                    format!("{} · {role_label} · {proj_name}", hit.title)
+                } else {
+                    format!("{} · {proj_name}", hit.title)
+                };
+                let mut item = Item::new(display_title, context_str, target, true);
+                if !hit.snippet.trim().is_empty() {
+                    item.highlights.clone_from(&hit.highlights);
+                }
+                item.section = Section::Transcripts;
+                item.subordinate = subordinate;
+                item.parent = parent_link.and_then(|parent| {
+                    let in_transcripts = parent
+                        .route
+                        .as_ref()
+                        .and_then(|r| {
+                            transcript_by_route.get(&(
+                                parent.project.clone(),
+                                r.clone(),
+                                parent.id.clone(),
+                            ))
+                        })
+                        .or_else(|| {
+                            if let Some(scope) = native_scope {
+                                transcript_identities
+                                    .get(&(parent.project.clone(), scope, parent.id.clone()))
+                                    .or_else(|| {
+                                        transcript_by_runtime
+                                            .get(&(scope.runtime, parent.id.clone()))?
+                                            .as_ref()
+                                    })
+                            } else if parent.route.is_none() {
+                                transcript_by_project
+                                    .get(&(
+                                        parent.project.clone(),
+                                        parent.id.clone(),
+                                        origin_runtime,
+                                    ))?
+                                    .as_ref()
+                            } else {
+                                None
+                            }
+                        })
+                        .cloned();
+                    in_transcripts.or_else(|| {
+                        let exact = parent.route.as_ref().and_then(|r| {
+                            by_route.get(&(parent.project.clone(), r.clone(), parent.id.clone()))
+                        });
+                        exact
+                            .or_else(|| {
+                                if let Some(scope) = native_scope {
+                                    identities
+                                        .get(&(parent.project, scope, parent.id.clone()))
+                                        .or_else(|| {
+                                            by_runtime.get(&(scope.runtime, parent.id))?.as_ref()
+                                        })
+                                } else if parent.route.is_none() {
+                                    by_project
+                                        .get(&(parent.project, parent.id, origin_runtime))?
+                                        .as_ref()
+                                } else {
+                                    None
+                                }
+                            })
+                            .cloned()
+                    })
+                });
+                let score = 120 + (hit.score_millis as i64) / 25;
+                matches.push((score, item));
+            }
+        }
         let needs_you_first = query.is_empty() || selection.waiting;
         grouped(matches, context, !query.is_empty(), needs_you_first)
     }
@@ -1572,6 +1908,55 @@ impl Host {
                     self.panes[self.active].update(cx, |pane, cx| pane.request_archive(id, cx));
                 }
             }
+            Target::ProjectAction { name } => {
+                self.close_palette(window, cx);
+                self.panes[self.active]
+                    .update(cx, |pane, cx| pane.trigger_project_action(name, None, cx));
+            }
+            Target::TranscriptHit {
+                project,
+                route,
+                thread_id,
+                parent_thread_id,
+                worker,
+                title,
+                updated_at,
+                query,
+            } => {
+                self.close_palette(window, cx);
+                let scope = Scope {
+                    runtime: route.runtime,
+                    api: route.is_api(),
+                };
+                let existing = self
+                    .discovery
+                    .all()
+                    .find(|s| s.scope == scope && s.row.cwd == project && s.row.id == thread_id)
+                    .map(|s| s.row.clone())
+                    .unwrap_or(ox_desk_core::store::ThreadRow {
+                        id: thread_id,
+                        preview: title,
+                        name: None,
+                        parent_thread_id,
+                        agent_nickname: None,
+                        model_provider: String::new(),
+                        model: None,
+                        generated_title: None,
+                        worker,
+                        updated_at,
+                        cwd: project.clone(),
+                        status: None,
+                        unread: false,
+                        activity_order: 0,
+                    });
+                self.activate_row(project, scope, existing, window, cx);
+                if !query.is_empty() {
+                    let active_idx = self.active;
+                    self.panes[active_idx].update(cx, |pane, cx| {
+                        pane.find_in_transcript_with_query(&query, window, cx);
+                    });
+                }
+            }
             Target::Thread(i, id) => {
                 let row = self.panes[i]
                     .read(cx)
@@ -1728,6 +2113,8 @@ impl Host {
                     .map_or(0, |w| w.read(cx).navigation_revision())
             },
             discovering: self.discovery.pending > 0,
+            transcript_gen: state.transcript_gen,
+            repo_actions_count: self.panes[self.active].read(cx).repo_actions.len(),
         };
         if state.sources.as_ref() != Some(&sources) {
             let rows = self.palette_items(&query, cx);
@@ -1764,6 +2151,7 @@ impl Host {
             .panes
             .iter()
             .filter_map(|p| p.read(cx).store.as_ref()?.palette_search_error())
+            .chain(state.transcript_error.as_deref())
             .collect::<Vec<_>>()
             .join(" · ");
         let shown_errors = (!errors.is_empty()
@@ -1916,6 +2304,49 @@ impl Host {
                                                     ));
                                                 }
                                                 let shortcut = item.shortcut;
+                                                let context_el = if item.highlights.is_empty() {
+                                                    small(p, item.context.clone())
+                                                        .truncate()
+                                                        .into_any_element()
+                                                } else {
+                                                    let hl: Vec<_> = item
+                                                        .highlights
+                                                        .iter()
+                                                        .filter(|sp| {
+                                                            sp.start < sp.end
+                                                                && sp.end <= item.context.len()
+                                                                && item
+                                                                    .context
+                                                                    .is_char_boundary(sp.start)
+                                                                && item
+                                                                    .context
+                                                                    .is_char_boundary(sp.end)
+                                                        })
+                                                        .map(|sp| {
+                                                            (
+                                                                sp.start..sp.end,
+                                                                HighlightStyle {
+                                                                    color: Some(
+                                                                        rgb(p.accent).into(),
+                                                                    ),
+                                                                    font_weight: Some(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    ),
+                                                                    ..Default::default()
+                                                                },
+                                                            )
+                                                        })
+                                                        .collect();
+                                                    div()
+                                                        .text_size(p.text(Step::Meta))
+                                                        .text_color(rgb(p.muted))
+                                                        .truncate()
+                                                        .child(
+                                                            StyledText::new(item.context.clone())
+                                                                .with_highlights(hl),
+                                                        )
+                                                        .into_any_element()
+                                                };
                                                 Some(
                                                     line.child(
                                                         col()
@@ -1927,10 +2358,7 @@ impl Host {
                                                                     .truncate()
                                                                     .child(item.title.clone()),
                                                             )
-                                                            .child(
-                                                                small(p, item.context.clone())
-                                                                    .truncate(),
-                                                            ),
+                                                            .child(context_el),
                                                     )
                                                     .when_some(shortcut, |row, key| {
                                                         row.child(crate::kit::keycap(
@@ -2221,5 +2649,129 @@ mod tests {
         assert_eq!(oc_cmds, ["/new", "/clear", "/resume", "/status"]);
         assert!(!oc_cmds.iter().any(|c| c == "/terminal"));
         assert!(!oc.can_edit_thread_metadata());
+    }
+
+    #[test]
+    fn transcript_worker_hits_nest_under_lead_and_orphan_workers_detach() {
+        use ox_desk_core::{cartridge::Cartridge, runtime::Route};
+        use std::path::PathBuf;
+
+        let proj = PathBuf::from("/tmp/proj");
+        let route = Route::CODEX_SUBSCRIPTION;
+
+        let lead_target = Target::TranscriptHit {
+            project: proj.clone(),
+            route: route.clone(),
+            thread_id: "lead-1".into(),
+            parent_thread_id: None,
+            worker: false,
+            title: "Lead Architecture".into(),
+            updated_at: 100,
+            query: "trigram".into(),
+        };
+        let mut lead_item = Item::new(
+            "Lead Architecture · proj".into(),
+            "…trigram index…".into(),
+            lead_target.clone(),
+            true,
+        );
+        lead_item.section = Section::Transcripts;
+
+        let worker_target = Target::TranscriptHit {
+            project: proj.clone(),
+            route: route.clone(),
+            thread_id: "worker-1".into(),
+            parent_thread_id: Some("lead-1".into()),
+            worker: true,
+            title: "Worker Task".into(),
+            updated_at: 110,
+            query: "trigram".into(),
+        };
+        let mut worker_item = Item::new(
+            "Worker Task · Worker · proj".into(),
+            "…trigram postings…".into(),
+            worker_target.clone(),
+            true,
+        );
+        worker_item.section = Section::Transcripts;
+        worker_item.subordinate = true;
+        worker_item.parent = Some(lead_target);
+        assert!(matches!(worker_target.cartridge(), Some(Cartridge::Worker)));
+
+        // Second worker whose lead is only in `context` (lead didn't match query)
+        let context_lead = thread_item("context-lead");
+        let mut worker_under_context = Item::new(
+            "Saved Worker · Worker · proj".into(),
+            "…only worker matched…".into(),
+            Target::TranscriptHit {
+                project: proj.clone(),
+                route: route.clone(),
+                thread_id: "worker-2".into(),
+                parent_thread_id: Some("context-lead".into()),
+                worker: true,
+                title: "Saved Worker".into(),
+                updated_at: 120,
+                query: "trigram".into(),
+            },
+            true,
+        );
+        worker_under_context.section = Section::Transcripts;
+        worker_under_context.subordinate = true;
+        worker_under_context.parent = Some(context_lead.target.clone());
+
+        // Third worker whose lead is missing/unknown -> detaches into WORKERS WITHOUT A VISIBLE LEAD
+        let mut orphan_worker = Item::new(
+            "Orphan Worker · Worker · proj".into(),
+            "…orphan transcript hit…".into(),
+            Target::TranscriptHit {
+                project: proj,
+                route,
+                thread_id: "worker-orphan".into(),
+                parent_thread_id: Some("deleted-lead".into()),
+                worker: true,
+                title: "Orphan Worker".into(),
+                updated_at: 130,
+                query: "trigram".into(),
+            },
+            true,
+        );
+        orphan_worker.section = Section::Transcripts;
+        orphan_worker.subordinate = true;
+        orphan_worker.parent = None;
+
+        let rows = grouped(
+            vec![
+                (500, worker_item),
+                (450, lead_item),
+                (400, worker_under_context),
+                (300, orphan_worker),
+            ],
+            vec![context_lead],
+            true,
+            false,
+        );
+        let entries: Vec<_> = rows
+            .into_iter()
+            .filter(Item::selectable)
+            .map(|item| (item.title, item.depth, item.section))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                ("Lead Architecture · proj".into(), 0, Section::Transcripts),
+                (
+                    "Worker Task · Worker · proj".into(),
+                    1,
+                    Section::Transcripts
+                ),
+                ("context-lead".into(), 0, Section::Transcripts),
+                (
+                    "Saved Worker · Worker · proj".into(),
+                    1,
+                    Section::Transcripts
+                ),
+                ("Orphan Worker · Worker · proj".into(), 1, Section::Detached),
+            ]
+        );
     }
 }

@@ -347,6 +347,15 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.find_in_transcript_with_query("", window, cx);
+    }
+
+    pub(in crate::views) fn find_in_transcript_with_query(
+        &mut self,
+        initial: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(owner) = self
             .store
             .as_ref()
@@ -359,10 +368,20 @@ impl Workbench {
             return;
         };
         if let Some(find) = &view.find {
-            find.input.read(cx).focus_handle(cx).focus(window, cx);
+            if !initial.is_empty() {
+                let text = initial.to_owned();
+                find.input
+                    .update(cx, |input, cx| input.set_value(text, window, cx));
+                self.search_transcript(0, cx);
+            }
+            if let Some(view) = self.transcript_views.get(&owner)
+                && let Some(find) = &view.find
+            {
+                find.input.read(cx).focus_handle(cx).focus(window, cx);
+            }
             return;
         }
-        let input = field("", "Find in transcript", false, window, cx);
+        let input = field(initial, "Find in transcript", false, window, cx);
         let events = cx.subscribe(&input, move |s, _, event: &InputEvent, cx| match event {
             InputEvent::Change => s.search_transcript(0, cx),
             InputEvent::PressEnter { shift, .. } => {
@@ -386,6 +405,9 @@ impl Workbench {
             lowered: HashMap::new(),
             _events: events,
         });
+        if !initial.is_empty() {
+            self.search_transcript(0, cx);
+        }
         cx.notify();
     }
 

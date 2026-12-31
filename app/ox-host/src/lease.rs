@@ -296,7 +296,9 @@ fn serve(
             // and the actor verifies that the hinted thread has an active turn.
             let hint = if matches!(
                 request,
-                Ok(ParentCall::ListSessions | ParentCall::MessageSession { .. })
+                Ok(ParentCall::ListSessions
+                    | ParentCall::MessageSession { .. }
+                    | ParentCall::PrWatch { .. })
             ) {
                 bound.or_else(|| parent.filter(|id| crate::workers::valid_session(id)))
             } else {
@@ -326,7 +328,8 @@ fn serve(
                         ox_desk_core::origin::ParentCall::ReadThread { .. }
                         | ox_desk_core::origin::ParentCall::ListHosts
                         | ox_desk_core::origin::ParentCall::HostShell { .. }
-                        | ox_desk_core::origin::ParentCall::HostMaintenance { .. },
+                        | ox_desk_core::origin::ParentCall::HostMaintenance { .. }
+                        | ox_desk_core::origin::ParentCall::PrWatch { .. },
                     ),
                 ) => answer(&mut socket, &tx, caller, request, HOST_SHELL_ANSWER_SECS)?,
                 Ok(request @ Gateway::Call(ParentCall::RequestSecret { .. })) => answer(

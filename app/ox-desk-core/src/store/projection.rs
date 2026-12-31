@@ -958,7 +958,9 @@ impl Store {
             if !refresh_sessions
                 && !changed.catalog_row_dirty(id)
                 && !ask_dirty_threads.iter().any(|t| t == id)
-                && (changed.session_row_dirty(id) || !state.transcripts.contains_key(id))
+                && (changed.session_row_dirty(id)
+                    || t.usage.is_some()
+                    || !state.transcripts.contains_key(id))
                 && let Some(row) = self.catalog_row(id)
                 && let Some((idx, _)) = find_projected_session(&self.catalog, &state.sessions, id)
             {

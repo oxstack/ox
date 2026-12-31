@@ -1647,6 +1647,135 @@ fn checkpoint_routing_waits_for_owner_hello_and_sees_other_routes() {
         route(&pool, Some(&backend), true, &mut views, &mut req).unwrap(),
         Destination::Remote
     ));
+
+    // Multiple scopes on the same project hold independent open-file-description shared locks:
+    // dropping one keeps the peer lock active until all scopes on that project release.
+    let first = pool.owners.occupy(&scope.project, Slot::Primary).unwrap();
+    let second = pool.owners.occupy(&scope.project, Slot::Primary).unwrap();
+    assert!(pool.owners.peer_active(&scope.project, Slot::Secondary));
+    drop(first);
+    assert!(pool.owners.peer_active(&scope.project, Slot::Secondary));
+    drop(second);
+    assert!(!pool.owners.peer_active(&scope.project, Slot::Secondary));
+}
+
+#[test]
+fn project_occupancy_unlocks_immediately_under_concurrent_subprocess_spawns() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let owners = Ownership::open(&root).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let spawner_stop = stop.clone();
+    let spawner = thread::spawn(move || {
+        while !spawner_stop.load(Ordering::Relaxed) {
+            let _ = std::process::Command::new("/bin/sh")
+                .args(["-c", ":"])
+                .status();
+        }
+    });
+    for _ in 0..150 {
+        let guard = owners.occupy(&root, Slot::Primary).unwrap();
+        assert!(owners.peer_active(&root, Slot::Secondary));
+        drop(guard);
+        assert!(!owners.peer_active(&root, Slot::Secondary));
+    }
+    stop.store(true, Ordering::Relaxed);
+    spawner.join().unwrap();
+}
+
+#[test]
+fn mixed_wave2_capabilities_stamp_session_rows_even_when_git_diff_and_checkpoints_match() {
+    use super::views::Views;
+    use ox_desk_core::host_protocol::{
+        GIT_DIFF_SCOPES_CAPABILITY, OUTBOX_DEDUPE, PR_WATCH_CAPABILITY, QUOTA_RESUME_CAPABILITY,
+        TURN_CHECKPOINTS,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let pool = pool(&root, Some(backend(&root.join("s"), Slot::Secondary)));
+    let backend = pool.current().unwrap();
+    let scope = scope(&root);
+    pool.owners
+        .bind(&scope, "native", "pri-thread", Slot::Primary)
+        .unwrap();
+    pool.owners
+        .bind(&scope, "native", "sec-thread", Slot::Secondary)
+        .unwrap();
+
+    let mut views = Views::new();
+    views.set_engine_capabilities(
+        false,
+        &[
+            GIT_DIFF_SCOPES_CAPABILITY.into(),
+            TURN_CHECKPOINTS.into(),
+            OUTBOX_DEDUPE.into(),
+        ],
+    );
+    views.set_engine_capabilities(
+        true,
+        &[
+            GIT_DIFF_SCOPES_CAPABILITY.into(),
+            TURN_CHECKPOINTS.into(),
+            OUTBOX_DEDUPE.into(),
+            PR_WATCH_CAPABILITY.into(),
+            QUOTA_RESUME_CAPABILITY.into(),
+        ],
+    );
+    views.subscribe(true);
+    let snap = |remote: bool, id: &str| Server::Snapshot {
+        cursor: wire::Cursor {
+            seq: 1,
+            epoch: if remote { "s" } else { "p" }.into(),
+        },
+        scopes: vec![ScopeState {
+            scope: scope.clone(),
+            connection: "ready".into(),
+            capabilities: vec![OUTBOX_DEDUPE.into()],
+            sessions: vec![wire::SessionView {
+                id: id.into(),
+                title: id.into(),
+                status: "idle".into(),
+                updated_at: 1,
+                parent: None,
+                capabilities: vec![TURN_CHECKPOINTS.into(), OUTBOX_DEDUPE.into()],
+                detail: json!({"owned": true}),
+            }],
+            asks: vec![],
+            transcripts: Default::default(),
+            detail: json!({}),
+            synced: Default::default(),
+        }],
+    };
+    assert!(
+        views
+            .incoming(&pool, &backend, false, snap(false, "pri-thread"))
+            .unwrap()
+            .is_empty()
+    );
+    let mut emitted = views
+        .incoming(&pool, &backend, true, snap(true, "sec-thread"))
+        .unwrap();
+    let Server::Snapshot { scopes, .. } = emitted.pop().unwrap() else {
+        panic!("expected merged snapshot");
+    };
+    let pri = scopes[0]
+        .sessions
+        .iter()
+        .find(|r| r.id == "pri-thread")
+        .unwrap();
+    let sec = scopes[0]
+        .sessions
+        .iter()
+        .find(|r| r.id == "sec-thread")
+        .unwrap();
+    assert!(pri.capabilities.contains(&TURN_CHECKPOINTS.to_owned()));
+    assert!(sec.capabilities.contains(&TURN_CHECKPOINTS.to_owned()));
+    assert_eq!(pri.detail["pr_watch"], json!(false));
+    assert_eq!(pri.detail["quota_resume"], json!(false));
+    assert_eq!(sec.detail["pr_watch"], json!(true));
+    assert_eq!(sec.detail["quota_resume"], json!(true));
 }
 
 #[test]

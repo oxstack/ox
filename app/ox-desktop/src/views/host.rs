@@ -267,6 +267,7 @@ pub struct Host {
     list_scroll: UniformListScrollHandle,
     navigator: navigator::Navigator,
     choose_route: Option<(PathBuf, ThreadRow)>,
+    pending_worktree_start: Option<defined::PendingWorktreeThread>,
     stats: bool,
     list_rows: u64,
     max_range: usize,
@@ -442,6 +443,7 @@ impl Host {
             list_scroll: Default::default(),
             navigator: Default::default(),
             choose_route: None,
+            pending_worktree_start: None,
             stats,
             message,
             protocol_update: Default::default(),
@@ -5206,6 +5208,7 @@ impl Host {
             .children(self.model_overlay(cx))
             .children(self.cabinet_overlay(cx))
             .children(self.shortcut_overlay(window, cx))
+            .children(self.worktree_hook_overlay(window, cx))
     }
 }
 

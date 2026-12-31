@@ -70,6 +70,10 @@ impl Phone {
             native_commands: true,
             worker_placement: true,
             git_diff_scopes: true,
+            pr_watch: true,
+            project_actions: true,
+            transcript_search: true,
+            quota_resume: true,
             after,
             terminal: false,
         }

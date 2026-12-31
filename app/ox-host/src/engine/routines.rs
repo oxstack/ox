@@ -3280,17 +3280,18 @@ mod tests {
         );
 
         let started = Instant::now();
+        // 500ms gives python3 + fork() + setsid() headroom on macos-26-intel (raced 200ms in CI run 52915505554).
         let outcome = execute_routine_preflight(
             cwd,
             false,
             "routine-setsid-pipe-holder",
             Some(&cmd),
-            Duration::from_millis(200),
+            Duration::from_millis(500),
         );
         let elapsed = started.elapsed();
         assert!(
             elapsed < Duration::from_millis(1500),
-            "setsid descendant holding stdout/stderr open blocked past 200ms deadline: {elapsed:?}"
+            "setsid descendant holding stdout/stderr open blocked past 500ms deadline: {elapsed:?}"
         );
         assert!(
             pid_file.exists(),
@@ -3497,21 +3498,25 @@ mod tests {
                 .preflights
                 .contains_key(expected_run_id)
             {
+                let remaining = deadline.saturating_duration_since(Instant::now());
                 assert!(
-                    Instant::now() < deadline,
+                    !remaining.is_zero(),
                     "timed out waiting for preflight of {expected_run_id}"
                 );
-                match rx
-                    .recv_timeout(Duration::from_millis(250))
-                    .expect("preflight message")
-                {
-                    Message::RoutineWorktreeReady(id, attempt, res) => {
+                match rx.recv_timeout(remaining.min(Duration::from_millis(250))) {
+                    Ok(Message::RoutineWorktreeReady(id, attempt, res)) => {
                         engine.routine_worktree_ready(&id, attempt, res).unwrap();
                     }
-                    Message::RoutinePreflight(id, attempt, out) => {
+                    Ok(Message::RoutinePreflight(id, attempt, out)) => {
                         engine.finish_routine_preflight(&id, attempt, *out).unwrap();
                     }
-                    _ => {}
+                    Ok(_) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        panic!(
+                            "preflight channel disconnected while waiting for {expected_run_id}"
+                        );
+                    }
                 }
             }
         };
@@ -3709,21 +3714,25 @@ mod tests {
                 .preflights
                 .contains_key(expected_run_id)
             {
+                let remaining = deadline.saturating_duration_since(Instant::now());
                 assert!(
-                    Instant::now() < deadline,
+                    !remaining.is_zero(),
                     "timed out waiting for preflight of {expected_run_id}"
                 );
-                match rx
-                    .recv_timeout(Duration::from_millis(250))
-                    .expect("preflight message")
-                {
-                    Message::RoutineWorktreeReady(id, attempt, res) => {
+                match rx.recv_timeout(remaining.min(Duration::from_millis(250))) {
+                    Ok(Message::RoutineWorktreeReady(id, attempt, res)) => {
                         engine.routine_worktree_ready(&id, attempt, res).unwrap();
                     }
-                    Message::RoutinePreflight(id, attempt, out) => {
+                    Ok(Message::RoutinePreflight(id, attempt, out)) => {
                         engine.finish_routine_preflight(&id, attempt, *out).unwrap();
                     }
-                    _ => {}
+                    Ok(_) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        panic!(
+                            "preflight channel disconnected while waiting for {expected_run_id}"
+                        );
+                    }
                 }
             }
         };

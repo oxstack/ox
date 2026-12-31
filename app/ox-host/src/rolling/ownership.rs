@@ -50,6 +50,12 @@ pub fn target(action: &Action) -> Target<'_> {
         | RenameThread(id, _)
         | YoloGrant(id, _)
         | LinkedShellGrant(id, _)
+        | WatchPr(id, _)
+        | StopWatchingPr(id, _)
+        | InvestigatePr(id)
+        | ArmQuotaResume(id, _)
+        | CancelQuotaResume(id)
+        | CompactThread(id)
         | DismissError(id) => Target::Conversation(id),
         StartWorker(s) => Target::Conversation(&s.parent),
         StartHandoff(s) => Target::Conversation(&s.source),
@@ -80,6 +86,17 @@ pub fn target(action: &Action) -> Target<'_> {
     }
 }
 
+/// Shared advisory occupancy lock for one active `(project, slot)` scope.
+/// Explicitly unlocks on drop so a child forked concurrently on another thread
+/// cannot keep the open file description's lock alive between `fork` and `exec`.
+pub(crate) struct ProjectOccupancy(File);
+
+impl Drop for ProjectOccupancy {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub struct Ownership {
     directory: PathBuf,
     selection: PathBuf,
@@ -96,7 +113,7 @@ impl Ownership {
     }
 
     // A scoped subscription cannot see the peer's other routes. Share one
-    // advisory lock per project and engine, released automatically on exit.
+    // advisory lock per project and engine, released on drop or process exit.
     fn occupancy(&self, project: &Path, slot: Slot) -> io::Result<File> {
         let path = self.path(&("active-project", project, slot))?;
         File::options()
@@ -106,10 +123,10 @@ impl Ownership {
             .truncate(false)
             .open(path)
     }
-    pub fn occupy(&self, project: &Path, slot: Slot) -> io::Result<File> {
+    pub(crate) fn occupy(&self, project: &Path, slot: Slot) -> io::Result<ProjectOccupancy> {
         let file = self.occupancy(project, slot)?;
         file.lock_shared()?;
-        Ok(file)
+        Ok(ProjectOccupancy(file))
     }
     pub fn peer_active(&self, project: &Path, slot: Slot) -> bool {
         let other = match slot {
@@ -117,7 +134,14 @@ impl Ownership {
             Slot::Secondary => Slot::Primary,
         };
         self.occupancy(project, other)
-            .is_ok_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+            .is_ok_and(|file| match file.try_lock() {
+                Ok(()) => {
+                    let _ = file.unlock();
+                    false
+                }
+                Err(std::fs::TryLockError::WouldBlock) => true,
+                Err(_) => false,
+            })
     }
 
     pub fn ensure_writer(&self, scope: &Scope, thread: &str, slot: Slot) -> io::Result<()> {
