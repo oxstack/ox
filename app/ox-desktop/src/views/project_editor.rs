@@ -106,11 +106,13 @@ impl Fields {
 enum PendingWorktreeHooks {
     Create {
         name: Option<String>,
+        operation_id: String,
         prompts: Vec<ox_desk_core::host_protocol::HookApprovalPrompt>,
     },
     Remove {
         path: PathBuf,
         force: bool,
+        operation_id: String,
         prompts: Vec<ox_desk_core::host_protocol::HookApprovalPrompt>,
     },
 }
@@ -343,12 +345,14 @@ impl Editor {
     fn create_worktree(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let raw = self.worktree_name.read(cx).value().to_string();
         let name = normalize_worktree_name(&raw);
-        self.create_worktree_with_hooks(name, Vec::new(), false, w, cx);
+        let op_id = uuid::Uuid::new_v4().to_string();
+        self.create_worktree_with_hooks(name, op_id, Vec::new(), false, w, cx);
     }
 
     fn create_worktree_with_hooks(
         &mut self,
         name: Option<String>,
+        operation_id: String,
         approved_hooks: Vec<String>,
         skip_hooks: bool,
         w: &mut Window,
@@ -366,8 +370,15 @@ impl Editor {
         self.worktree_action_error = None;
         let link = self.target.link.clone();
         let retry_name = name.clone();
+        let retry_op = operation_id.clone();
         let task = cx.background_spawn(async move {
-            link.new_worktree_with_hooks(&source, name.as_deref(), approved_hooks, skip_hooks)
+            link.new_worktree_with_hooks(
+                &source,
+                name.as_deref(),
+                approved_hooks,
+                skip_hooks,
+                Some(operation_id),
+            )
         });
         cx.spawn_in(w, async move |this, cx| {
             let result = task.await;
@@ -381,6 +392,7 @@ impl Editor {
                     Ok(crate::platform::WorktreeCreateOutcome::ApprovalRequired(prompts)) => {
                         s.pending_worktree_hooks = Some(PendingWorktreeHooks::Create {
                             name: retry_name,
+                            operation_id: retry_op,
                             prompts,
                         });
                     }
@@ -401,13 +413,16 @@ impl Editor {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.remove_worktree_with_hooks(path, force, Vec::new(), false, w, cx);
+        let op_id = uuid::Uuid::new_v4().to_string();
+        self.remove_worktree_with_hooks(path, force, op_id, Vec::new(), false, w, cx);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn remove_worktree_with_hooks(
         &mut self,
         path: PathBuf,
         force: bool,
+        operation_id: String,
         approved_hooks: Vec<String>,
         skip_hooks: bool,
         w: &mut Window,
@@ -425,8 +440,16 @@ impl Editor {
         self.worktree_action_error = None;
         let link = self.target.link.clone();
         let retry_path = path.clone();
+        let retry_op = operation_id.clone();
         let task = cx.background_spawn(async move {
-            link.remove_worktree_with_hooks(&source, &path, force, approved_hooks, skip_hooks)
+            link.remove_worktree_with_hooks(
+                &source,
+                &path,
+                force,
+                approved_hooks,
+                skip_hooks,
+                Some(operation_id),
+            )
         });
         cx.spawn_in(w, async move |this, cx| {
             let result = task.await;
@@ -438,6 +461,7 @@ impl Editor {
                         s.pending_worktree_hooks = Some(PendingWorktreeHooks::Remove {
                             path: retry_path,
                             force,
+                            operation_id: retry_op,
                             prompts,
                         });
                     }
@@ -1022,7 +1046,6 @@ impl Render for Editor {
                             .font_family(crate::appearance::LABEL_FONT)
                             .text_size(p.text(crate::appearance::Step::Meta))
                             .text_color(rgb(p.muted))
-                            .truncate()
                             .child(format!("SHA-256: {}", pr.sha256)),
                     )
                     .when_some(pr.script_excerpt.clone(), |s, excerpt| {
@@ -1052,19 +1075,28 @@ impl Render for Editor {
                         false,
                         !self.busy,
                         cx.listener(move |s, _, w, cx| match &for_approve {
-                            PendingWorktreeHooks::Create { name, .. } => {
+                            PendingWorktreeHooks::Create {
+                                name, operation_id, ..
+                            } => {
                                 s.create_worktree_with_hooks(
                                     name.clone(),
+                                    operation_id.clone(),
                                     sha256s.clone(),
                                     false,
                                     w,
                                     cx,
                                 );
                             }
-                            PendingWorktreeHooks::Remove { path, force, .. } => {
+                            PendingWorktreeHooks::Remove {
+                                path,
+                                force,
+                                operation_id,
+                                ..
+                            } => {
                                 s.remove_worktree_with_hooks(
                                     path.clone(),
                                     *force,
+                                    operation_id.clone(),
                                     sha256s.clone(),
                                     false,
                                     w,
@@ -1080,13 +1112,28 @@ impl Render for Editor {
                         false,
                         !self.busy,
                         cx.listener(move |s, _, w, cx| match &for_skip {
-                            PendingWorktreeHooks::Create { name, .. } => {
-                                s.create_worktree_with_hooks(name.clone(), Vec::new(), true, w, cx);
+                            PendingWorktreeHooks::Create {
+                                name, operation_id, ..
+                            } => {
+                                s.create_worktree_with_hooks(
+                                    name.clone(),
+                                    operation_id.clone(),
+                                    Vec::new(),
+                                    true,
+                                    w,
+                                    cx,
+                                );
                             }
-                            PendingWorktreeHooks::Remove { path, force, .. } => {
+                            PendingWorktreeHooks::Remove {
+                                path,
+                                force,
+                                operation_id,
+                                ..
+                            } => {
                                 s.remove_worktree_with_hooks(
                                     path.clone(),
                                     *force,
+                                    operation_id.clone(),
                                     Vec::new(),
                                     true,
                                     w,

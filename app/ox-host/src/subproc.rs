@@ -1,12 +1,17 @@
 //! Bounded, isolated-process-group subprocess runner with non-blocking pipe
-//! draining (`O_NONBLOCK` + `libc::poll`) and race-free `WNOWAIT` + `killpg` cleanup.
+//! draining (`O_NONBLOCK` + `libc::poll`), optional timeouts (`None` = unlimited
+//! until cancelled), and race-free `WNOWAIT` + `killpg` cleanup.
 use std::{
+    collections::HashMap,
     ffi::{OsStr, OsString},
     io,
     os::{fd::AsRawFd as _, unix::process::CommandExt as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -36,7 +41,6 @@ impl SubprocControl {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn cancel(&self) {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         guard.cancelled = true;
@@ -55,6 +59,73 @@ impl SubprocControl {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .cancelled
+    }
+}
+
+#[derive(Default)]
+struct RegistryInner {
+    shutdown: bool,
+    active: HashMap<u64, Arc<SubprocControl>>,
+}
+
+/// Engine-scoped registry of in-flight hook/action subprocesses so stopping or
+/// dropping `Engine` immediately terminates even `timeout_seconds = 0` jobs.
+#[derive(Clone, Default)]
+pub(crate) struct SubprocRegistry {
+    next_id: Arc<AtomicU64>,
+    inner: Arc<Mutex<RegistryInner>>,
+}
+
+pub(crate) struct SubprocGuard {
+    id: u64,
+    control: Arc<SubprocControl>,
+    inner: Arc<Mutex<RegistryInner>>,
+}
+
+impl SubprocGuard {
+    pub(crate) fn control(&self) -> &SubprocControl {
+        &self.control
+    }
+}
+
+impl Drop for SubprocGuard {
+    fn drop(&mut self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.active.remove(&self.id);
+    }
+}
+
+impl SubprocRegistry {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn register(&self) -> SubprocGuard {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let control = Arc::new(SubprocControl::new());
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.shutdown {
+            control.cancel();
+        } else {
+            guard.active.insert(id, control.clone());
+        }
+        drop(guard);
+        SubprocGuard {
+            id,
+            control,
+            inner: self.inner.clone(),
+        }
+    }
+
+    pub(crate) fn cancel_all(&self) {
+        let controls: Vec<Arc<SubprocControl>> = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.shutdown = true;
+            guard.active.values().cloned().collect()
+        };
+        for ctrl in controls {
+            ctrl.cancel();
+        }
     }
 }
 
@@ -84,13 +155,18 @@ pub(crate) enum SubprocError {
 
 impl SubprocError {
     pub(crate) fn message(&self, timeout: Duration) -> String {
+        self.message_opt(Some(timeout))
+    }
+
+    pub(crate) fn message_opt(&self, timeout: Option<Duration>) -> String {
         match self {
             Self::Cancelled => "Command cancelled.".into(),
             Self::TimedOut { stderr, stdout } => {
+                let secs = timeout.map_or(0, |d| d.as_secs());
                 let tail = combined_snippet(stdout, stderr, 512);
                 match tail {
-                    Some(t) => format!("Command timed out after {}s: {t}", timeout.as_secs()),
-                    None => format!("Command timed out after {}s.", timeout.as_secs()),
+                    Some(t) => format!("Command timed out after {secs}s: {t}"),
+                    None => format!("Command timed out after {secs}s."),
                 }
             }
             Self::Spawn(err) => format!("Failed to start command: {err}"),
@@ -136,7 +212,7 @@ fn drain_nonblocking(
     cap: usize,
     dest: &mut Vec<u8>,
     truncated: &mut bool,
-    deadline: Instant,
+    deadline: Option<Instant>,
     control: &SubprocControl,
 ) {
     let Some(reader) = stream.as_mut() else {
@@ -145,7 +221,7 @@ fn drain_nonblocking(
     let mut drained = 0usize;
     let mut scratch = [0u8; 4096];
     while drained < DRAIN_TICK_BUDGET {
-        if control.is_cancelled() || Instant::now() >= deadline {
+        if control.is_cancelled() || deadline.is_some_and(|dl| Instant::now() >= dl) {
             break;
         }
         let to_read = scratch.len().min(DRAIN_TICK_BUDGET - drained);
@@ -221,6 +297,26 @@ pub(crate) fn run(
     stderr_cap: usize,
     control: Option<&SubprocControl>,
 ) -> Result<SubprocOutput, SubprocError> {
+    run_optional_timeout(
+        cmd_spec,
+        cwd,
+        envs,
+        Some(timeout),
+        stdout_cap,
+        stderr_cap,
+        control,
+    )
+}
+
+pub(crate) fn run_optional_timeout(
+    cmd_spec: SubprocCommand,
+    cwd: &Path,
+    envs: &[(&str, &OsStr)],
+    timeout: Option<Duration>,
+    stdout_cap: usize,
+    stderr_cap: usize,
+    control: Option<&SubprocControl>,
+) -> Result<SubprocOutput, SubprocError> {
     let local_control;
     let control = match control {
         Some(c) => c,
@@ -233,7 +329,7 @@ pub(crate) fn run(
         return Err(SubprocError::Cancelled);
     }
     let started = Instant::now();
-    let deadline = started + timeout;
+    let deadline = timeout.map(|t| started + t);
 
     let mut cmd = match &cmd_spec {
         SubprocCommand::Shell(script) => {
@@ -328,7 +424,7 @@ pub(crate) fn run(
         if control.is_cancelled() {
             break Outcome::Cancelled;
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
             break Outcome::TimedOut;
         }
         if !leader_exited && child_exited_unreaped(raw_pid) {
@@ -357,10 +453,12 @@ pub(crate) fn run(
             break Outcome::Finished;
         }
         let now = Instant::now();
-        if now >= deadline {
+        if deadline.is_some_and(|dl| now >= dl) {
             break Outcome::TimedOut;
         }
-        let wait_for = deadline - now;
+        let wait_for = deadline.map_or(Duration::from_millis(20), |dl| {
+            dl.saturating_duration_since(now)
+        });
         let mut fds = [
             libc::pollfd {
                 fd: -1,
@@ -497,4 +595,229 @@ pub(crate) fn find_executable(path_var: &OsStr, name: &str) -> Option<PathBuf> {
                 .metadata()
                 .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn continuous_stderr_flood_over_300_kib_does_not_deadlock_and_preserves_stdout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+
+        // 1. >370 KiB stderr flood interleaved with stdout (exceeding 64 KiB OS pipe buffers and 16 KiB cap).
+        let script = concat!(
+            "pad='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'; ",
+            "printf 'stdout-head\\n'; ",
+            "i=0; while [ $i -lt 3400 ]; do ",
+            "  printf 'warning: synthetic flood line %04d %s\\n' $i \"$pad\" >&2; ",
+            "  i=$((i + 1)); ",
+            "done; ",
+            "printf 'stdout-tail\\n'"
+        );
+        let out = run(
+            SubprocCommand::Shell(script.into()),
+            cwd,
+            &[],
+            Duration::from_secs(15),
+            64 * 1024,
+            16 * 1024,
+            None,
+        )
+        .expect("stderr flood must not deadlock");
+        assert_eq!(out.exit_code, Some(0));
+        assert!(!out.stdout_truncated);
+        assert!(out.stderr_truncated);
+        assert_eq!(out.stderr.len(), 16 * 1024);
+        let stdout_text = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout_text.contains("stdout-head"));
+        assert!(stdout_text.contains("stdout-tail"));
+
+        // 2. Non-zero exit after >370 KiB stderr flood preserves initial diagnostic lines.
+        let fail_script = concat!(
+            "pad='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'; ",
+            "printf 'fatal: primary failure before flood\\n' >&2; ",
+            "i=0; while [ $i -lt 3400 ]; do ",
+            "  printf 'warning: trailing flood %04d %s\\n' $i \"$pad\" >&2; ",
+            "  i=$((i + 1)); ",
+            "done; ",
+            "exit 42"
+        );
+        let fail_out = run(
+            SubprocCommand::Shell(fail_script.into()),
+            cwd,
+            &[],
+            Duration::from_secs(15),
+            64 * 1024,
+            16 * 1024,
+            None,
+        )
+        .expect("non-zero exit returns SubprocOutput");
+        assert_eq!(fail_out.exit_code, Some(42));
+        assert!(fail_out.stderr_truncated);
+        let snippet = combined_snippet(&fail_out.stdout, &fail_out.stderr, 200).unwrap();
+        assert!(snippet.contains("fatal: primary failure before flood"));
+    }
+
+    #[test]
+    fn timeout_reaps_process_group_and_detached_setsid_pipe_holder_within_200ms_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+
+        // 1. Forked background child in the same process group holding pipes open for 5s.
+        let bg_pid_file = cwd.join("bg.pid");
+        let bg_script = format!(
+            "printf 'partial-out\\n'; (sleep 5) & bg=$!; printf '%s\\n' \"$bg\" > '{}'.tmp && mv '{}'.tmp '{}'; wait",
+            bg_pid_file.display(),
+            bg_pid_file.display(),
+            bg_pid_file.display(),
+        );
+        let started = Instant::now();
+        let err = run(
+            SubprocCommand::Shell(bg_script),
+            cwd,
+            &[],
+            Duration::from_millis(200),
+            64 * 1024,
+            16 * 1024,
+            None,
+        )
+        .err()
+        .expect("forked background pipe holder must time out");
+        let elapsed = started.elapsed();
+        assert!(matches!(err, SubprocError::TimedOut { .. }));
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "forked background child delayed 200ms timeout: {elapsed:?}"
+        );
+        let bg_pid: libc::pid_t = fs::read_to_string(&bg_pid_file)
+            .expect("background PID written")
+            .trim()
+            .parse()
+            .unwrap();
+        let reap_wait = Instant::now();
+        while unsafe { libc::kill(bg_pid, 0) } == 0
+            && reap_wait.elapsed() < Duration::from_millis(250)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_ne!(
+            unsafe { libc::kill(bg_pid, 0) },
+            0,
+            "killpg must terminate forked background child {bg_pid}"
+        );
+
+        // 2. Detached `setsid()` descendant holding stdout/stderr open for 5s after leader exits.
+        // Pre-warm python3 once (AGENTS.md macOS cold-start rule).
+        let _ = Command::new("python3")
+            .args(["-c", "import os, time"])
+            .status();
+        let detached_pid_file = cwd.join("detached.pid");
+        struct DetachedPidGuard(PathBuf);
+        impl Drop for DetachedPidGuard {
+            fn drop(&mut self) {
+                if let Ok(raw) = fs::read_to_string(&self.0)
+                    && let Ok(pid) = raw.trim().parse::<libc::pid_t>()
+                    && pid > 0
+                {
+                    unsafe {
+                        let _ = libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+        let _cleanup = DetachedPidGuard(detached_pid_file.clone());
+
+        let started_detached = Instant::now();
+        let err_detached = run(
+            SubprocCommand::Argv {
+                program: PathBuf::from("python3"),
+                args: vec![
+                    "-c".into(),
+                    concat!(
+                        "import os, sys, time\n",
+                        "p = sys.argv[1]\n",
+                        "sys.stdout.write('before setsid\\n')\n",
+                        "sys.stdout.flush()\n",
+                        "pid = os.fork()\n",
+                        "if pid == 0:\n",
+                        "    os.setsid()\n",
+                        "    tmp = p + '.tmp'\n",
+                        "    with open(tmp, 'w') as f:\n",
+                        "        f.write(str(os.getpid()))\n",
+                        "    os.replace(tmp, p)\n",
+                        "    time.sleep(5)\n",
+                        "    os._exit(0)\n",
+                        "while not os.path.exists(p):\n",
+                        "    time.sleep(0.005)\n",
+                        "os._exit(0)\n",
+                    )
+                    .into(),
+                    detached_pid_file.clone().into_os_string(),
+                ],
+            },
+            cwd,
+            &[],
+            Duration::from_millis(200),
+            64 * 1024,
+            16 * 1024,
+            None,
+        )
+        .err()
+        .expect("detached setsid pipe holder must time out");
+        let detached_elapsed = started_detached.elapsed();
+        match err_detached {
+            SubprocError::TimedOut { stdout, .. } => {
+                assert!(String::from_utf8_lossy(&stdout).contains("before setsid"));
+            }
+            other => panic!("expected TimedOut, got {other:?}"),
+        }
+        assert!(
+            detached_elapsed < Duration::from_millis(1500),
+            "detached setsid descendant holding pipes open blocked 200ms timeout: {detached_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn unlimited_timeout_respects_registry_cancellation_immediately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().to_path_buf();
+        let ready_file = cwd.join("ready");
+        let registry = SubprocRegistry::new();
+        let guard = registry.register();
+        let ready_for_thread = ready_file.clone();
+
+        let canceller = {
+            let registry = registry.clone();
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !ready_for_thread.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                registry.cancel_all();
+            })
+        };
+
+        let script = format!(
+            "touch '{}'.tmp && mv '{}'.tmp '{}'; sleep 10",
+            ready_file.display(),
+            ready_file.display(),
+            ready_file.display()
+        );
+        let started = Instant::now();
+        let res = run_optional_timeout(
+            SubprocCommand::Shell(script),
+            &cwd,
+            &[],
+            None,
+            16 * 1024,
+            16 * 1024,
+            Some(guard.control()),
+        );
+        canceller.join().unwrap();
+        assert!(matches!(res, Err(SubprocError::Cancelled)));
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
 }

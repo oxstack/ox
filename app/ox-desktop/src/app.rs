@@ -124,6 +124,7 @@ pub struct Workspace {
     inventory: std::collections::HashMap<Option<String>, Entity<fleet::Inventory>>,
     page: Option<fleet::Page>,
     chooser: Option<projects::Chooser>,
+    pending_worktree_start: Option<projects::PendingWorkspaceWorktree>,
     project_request: u64,
     tree: fleet::tree::Expansion,
     pub(crate) tree_cursor: Option<String>,
@@ -246,6 +247,19 @@ impl Workspace {
             }
             let key = &event.keystroke;
             if key.key == "escape"
+                && owner
+                    .read_with(cx, |s, _| s.pending_worktree_start.is_some())
+                    .unwrap_or(false)
+            {
+                let _ = owner.update(cx, |s, cx| {
+                    s.pending_worktree_start = None;
+                    cx.notify();
+                });
+                w.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+            if key.key == "escape"
                 && let Some(host) = owner
                     .read_with(cx, |s, _| s.covered_host().cloned())
                     .ok()
@@ -284,6 +298,7 @@ impl Workspace {
             terminal_return: None,
             inventory: Default::default(),
             chooser: None,
+            pending_worktree_start: None,
             project_request: 0,
             tree: Default::default(),
             tree_cursor: None,
@@ -620,6 +635,7 @@ impl Render for Workspace {
                 .or(self.local.as_ref());
             let bar = self.host_strip(p, window, cx);
             let mut view = kit::col()
+                .relative()
                 .size_full()
                 .bg(rgb(p.bg))
                 .text_color(rgb(p.fg))
@@ -711,6 +727,9 @@ impl Render for Workspace {
                             .min_h_0(),
                         ),
                 );
+            }
+            if let Some(overlay) = self.workspace_worktree_hook_overlay(window, cx) {
+                view = view.child(overlay);
             }
             return view.into_any_element();
         }

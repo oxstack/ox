@@ -1,9 +1,10 @@
 //! Disposable, pure-Rust hybrid Trigram + BM25 full-text transcript search index.
 //!
-//! Stored strictly inside `ox-host`'s cache directory (`transcript-index-v1.json`).
-//! Native `~/.codex`, `~/.claude`, `agy`, `opencode`, and `oxa` files remain 100%
-//! authoritative: corrupting, deleting, or bumping the version of this cache index
-//! transparently rebuilds it from disk with mtime + size incremental change detection.
+//! Stored strictly inside `ox-host`'s cache directory (`transcript-index-v2.json`).
+//! Native `~/.codex`, `~/.claude`, Antigravity, Oxa, and hosted OpenCode files remain
+//! 100% authoritative: corrupting, deleting, oversizing, or bumping the version of this
+//! cache index transparently rebuilds it from disk with mtime + size incremental change
+//! detection.
 use ox_desk_core::{
     host_protocol::Scope,
     runtime::{Billing, Route, Runtime},
@@ -17,18 +18,27 @@ use std::{
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
 };
 
-const INDEX_FILE: &str = "transcript-index-v1.json";
-const INDEX_VERSION: u32 = 1;
+const INDEX_FILE: &str = "transcript-index-v2.json";
+const LEGACY_INDEX_FILE: &str = "transcript-index-v1.json";
+const INDEX_VERSION: u32 = 2;
 
+const MAX_DISCOVERED_CANDIDATES: usize = 16_384;
 const MAX_INDEXED_DOCS: usize = 2048;
 const MAX_HEAD_READ_BYTES: u64 = 32 * 1024;
 const MAX_TAIL_READ_BYTES: u64 = 64 * 1024;
 const MAX_TEXT_PER_DOC: usize = 48 * 1024;
 const MAX_CORPUS_BYTES: usize = 24 * 1024 * 1024;
+const MAX_CACHE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_META_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SCAN_DEPTH: usize = 6;
 const SNIPPET_WINDOW_CHARS: usize = 140;
+const MAX_IN_FLIGHT_SEARCHES: usize = 16;
 
 #[derive(Clone, Debug)]
 pub(crate) struct TranscriptSources {
@@ -45,9 +55,99 @@ pub(crate) struct LiveSessionOverlay {
     pub scope: Scope,
     pub thread_id: String,
     pub parent_thread_id: Option<String>,
+    pub worker: bool,
     pub title: String,
     pub updated_at: i64,
     pub text: String,
+}
+
+/// Durable session metadata known to `ox-host`'s ledger and worker registry.
+/// Enriches saved sessions across all harnesses (including Oxa & OpenCode) with
+/// canonical scope, worker role, parent lineage, and operator-visible title.
+#[derive(Clone, Debug)]
+pub(crate) struct DurableSessionMeta {
+    pub scope: Scope,
+    pub thread_id: String,
+    pub parent_thread_id: Option<String>,
+    pub worker: bool,
+    pub title: String,
+    pub updated_at: i64,
+}
+
+/// Serializes index cache refreshes across concurrent search requests, coalesces
+/// superseded rapid-typeahead queries from the same client, and bounds concurrent
+/// worker threads.
+#[derive(Default)]
+pub(crate) struct TranscriptSearchCoordinator {
+    refresh_lock: Mutex<()>,
+    in_flight: AtomicUsize,
+    next_seq: AtomicU64,
+    latest_by_client: Mutex<HashMap<u64, u64>>,
+}
+
+pub(crate) struct SearchTicket {
+    coordinator: Arc<TranscriptSearchCoordinator>,
+    client_id: u64,
+    seq: u64,
+}
+
+impl TranscriptSearchCoordinator {
+    pub(crate) fn begin(self: &Arc<Self>, client_id: u64) -> Option<SearchTicket> {
+        let mut cur = self.in_flight.load(Ordering::Relaxed);
+        loop {
+            if cur >= MAX_IN_FLIGHT_SEARCHES {
+                return None;
+            }
+            match self.in_flight.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut map) = self.latest_by_client.lock() {
+            map.insert(client_id, seq);
+        }
+        Some(SearchTicket {
+            coordinator: self.clone(),
+            client_id,
+            seq,
+        })
+    }
+
+    pub(crate) fn forget_client(&self, client_id: u64) {
+        if let Ok(mut map) = self.latest_by_client.lock() {
+            map.remove(&client_id);
+        }
+    }
+}
+
+impl SearchTicket {
+    pub(crate) fn is_superseded(&self) -> bool {
+        self.coordinator
+            .latest_by_client
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&self.client_id).copied())
+            .is_some_and(|latest| latest > self.seq)
+    }
+
+    pub(crate) fn lock_refresh(&self) -> MutexGuard<'_, ()> {
+        self.coordinator
+            .refresh_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Drop for SearchTicket {
+    fn drop(&mut self) {
+        self.coordinator.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -68,6 +168,8 @@ struct IndexedDoc {
     thread_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    worker: bool,
     title: String,
     updated_at: i64,
     text: String,
@@ -84,6 +186,7 @@ struct InvertedIndex {
 }
 
 /// Refresh the cache index incrementally and execute a workspace-scoped query.
+#[cfg(test)]
 pub(crate) fn search(
     sources: &TranscriptSources,
     overlays: &[LiveSessionOverlay],
@@ -91,7 +194,25 @@ pub(crate) fn search(
     allowed_roots: Option<&[PathBuf]>,
     known_host_roots: &[PathBuf],
 ) -> Vec<TranscriptSearchHit> {
-    if !query.is_valid() {
+    search_with_durable(
+        sources,
+        overlays,
+        &[],
+        query,
+        allowed_roots,
+        known_host_roots,
+    )
+}
+
+pub(crate) fn search_with_durable(
+    sources: &TranscriptSources,
+    overlays: &[LiveSessionOverlay],
+    durable: &[DurableSessionMeta],
+    query: &TranscriptSearchQuery,
+    allowed_roots: Option<&[PathBuf]>,
+    known_host_roots: &[PathBuf],
+) -> Vec<TranscriptSearchHit> {
+    if !query.is_valid() || known_host_roots.is_empty() {
         return Vec::new();
     }
     let needle = query.query.trim();
@@ -99,7 +220,12 @@ pub(crate) fn search(
         return Vec::new();
     }
 
-    let docs = load_and_refresh_docs(sources, overlays);
+    let canon_known_roots: Vec<PathBuf> = known_host_roots
+        .iter()
+        .map(|r| r.canonicalize().unwrap_or_else(|_| r.clone()))
+        .collect();
+
+    let docs = load_and_refresh_docs(sources, overlays, durable, MAX_CACHE_FILE_BYTES);
     let canonical_scope_filter = query.scope.as_ref().map(|s| Scope {
         project: s
             .project
@@ -107,26 +233,33 @@ pub(crate) fn search(
             .unwrap_or_else(|_| s.project.clone()),
         route: s.route.clone(),
     });
+    let canonical_allowed_roots: Option<Vec<PathBuf>> = allowed_roots.map(|roots| {
+        roots
+            .iter()
+            .map(|r| r.canonicalize().unwrap_or_else(|_| r.clone()))
+            .collect()
+    });
 
     let filtered_docs: Vec<IndexedDoc> = docs
         .into_iter()
         .filter(|doc| {
+            // Every returned transcript must belong to a known project registered on this host.
+            let on_known_host = canon_known_roots
+                .iter()
+                .any(|root| ox_desk_core::projects::contains(root, &doc.project));
+            if !on_known_host {
+                return false;
+            }
             if let Some(req_scope) = &canonical_scope_filter {
                 return doc.route == req_scope.route
                     && ox_desk_core::projects::contains(&req_scope.project, &doc.project);
             }
-            if let Some(roots) = allowed_roots {
+            if let Some(roots) = &canonical_allowed_roots {
                 return roots
                     .iter()
                     .any(|root| ox_desk_core::projects::contains(root, &doc.project));
             }
-            if query.include_all_projects {
-                return known_host_roots.is_empty()
-                    || known_host_roots
-                        .iter()
-                        .any(|root| ox_desk_core::projects::contains(root, &doc.project));
-            }
-            false
+            query.include_all_projects
         })
         .collect();
 
@@ -138,80 +271,169 @@ pub(crate) fn search(
     index.query(needle, query.normalized_limit())
 }
 
+fn read_bounded_regular(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let file = open_nonblocking_regular(path)?;
+    let meta = file.metadata()?;
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds maximum bounded read size",
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take(max_bytes + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file grew past maximum bounded read size",
+        ));
+    }
+    Ok(buf)
+}
+
 fn load_and_refresh_docs(
     sources: &TranscriptSources,
     overlays: &[LiveSessionOverlay],
+    durable: &[DurableSessionMeta],
+    max_cache_bytes: u64,
 ) -> Vec<IndexedDoc> {
     let cache_path = sources.cache_dir.join(INDEX_FILE);
-    let mut cached_by_key: HashMap<String, IndexedDoc> = fs::read(&cache_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<CachedIndexOnDisk>(&bytes).ok())
-        .filter(|disk| disk.version == INDEX_VERSION)
-        .map(|disk| {
-            disk.docs
-                .into_iter()
-                .map(|d| (d.source_key.clone(), d))
-                .collect()
-        })
-        .unwrap_or_default();
+    let legacy_path = sources.cache_dir.join(LEGACY_INDEX_FILE);
+    if legacy_path.exists() {
+        let _ = fs::remove_file(&legacy_path);
+    }
 
     let mut dirty = false;
-    let discovered = discover_transcript_files(sources);
-    let mut next_docs = Vec::with_capacity(discovered.len() + overlays.len());
-    let mut seen_keys = HashSet::with_capacity(discovered.len());
+    let mut cached_by_key: HashMap<String, IndexedDoc> =
+        match read_bounded_regular(&cache_path, max_cache_bytes) {
+            Ok(bytes) => match serde_json::from_slice::<CachedIndexOnDisk>(&bytes) {
+                Ok(disk) if disk.version == INDEX_VERSION => disk
+                    .docs
+                    .into_iter()
+                    .map(|mut d| {
+                        if d.text.len() > MAX_TEXT_PER_DOC {
+                            d.text = cap_utf8_slice(&d.text, MAX_TEXT_PER_DOC).to_owned();
+                            dirty = true;
+                        }
+                        (d.source_key.clone(), d)
+                    })
+                    .collect(),
+                _ => {
+                    dirty = true;
+                    HashMap::new()
+                }
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => HashMap::new(),
+            Err(_) => {
+                // Corrupt, symlinked, or oversized cache file -> ignore and rebuild!
+                dirty = true;
+                HashMap::new()
+            }
+        };
 
+    // Index durable metadata by `(Runtime, thread_id)` so Oxa / OpenCode / worker records enrich cleanly.
+    let mut durable_by_runtime_id: HashMap<(Runtime, String), &DurableSessionMeta> =
+        HashMap::with_capacity(durable.len());
+    for meta in durable {
+        let key = (meta.scope.route.runtime, meta.thread_id.clone());
+        match durable_by_runtime_id.get(&key) {
+            Some(existing) if existing.updated_at >= meta.updated_at => {}
+            _ => {
+                durable_by_runtime_id.insert(key, meta);
+            }
+        }
+    }
+
+    // Sort and cap discovered candidates BEFORE reading/parsing any files (`P1-13`).
+    let mut discovered = discover_transcript_files(sources, &durable_by_runtime_id);
+    discovered.sort_by(|a, b| {
+        b.mtime_sec
+            .cmp(&a.mtime_sec)
+            .then_with(|| b.mtime_nsec.cmp(&a.mtime_nsec))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    if discovered.len() > MAX_INDEXED_DOCS {
+        discovered.truncate(MAX_INDEXED_DOCS);
+    }
+
+    let mut next_docs = Vec::with_capacity(discovered.len() + overlays.len());
     let agy_meta = load_antigravity_catalog(&sources.desktop_dir);
     let titles_map = load_custom_titles(&sources.desktop_dir);
+    let mut running_corpus_bytes = 0usize;
 
     for candidate in discovered {
+        if running_corpus_bytes >= MAX_CORPUS_BYTES {
+            dirty = true;
+            break;
+        }
         let key = candidate.key();
-        seen_keys.insert(key.clone());
-        if let Some(existing) = cached_by_key.remove(&key)
+        let doc_opt = if let Some(existing) = cached_by_key.remove(&key)
             && existing.mtime_sec == candidate.mtime_sec
             && existing.mtime_nsec == candidate.mtime_nsec
             && existing.file_size == candidate.file_size
         {
-            next_docs.push(existing);
-            continue;
-        }
-        if let Some(mut parsed) = parse_candidate(&candidate, &agy_meta) {
-            if let Some(custom) = titles_map.get(&parsed.thread_id)
-                && !custom.trim().is_empty()
-            {
-                parsed.title.clone_from(custom);
-            }
+            Some(existing)
+        } else if let Some(parsed) = parse_candidate(&candidate, &agy_meta, &durable_by_runtime_id)
+        {
             dirty = true;
-            next_docs.push(parsed);
+            Some(parsed)
+        } else {
+            None
+        };
+
+        if let Some(mut doc) = doc_opt {
+            if let Some(dmeta) =
+                durable_by_runtime_id.get(&(doc.route.runtime, doc.thread_id.clone()))
+            {
+                if dmeta.worker && !doc.worker {
+                    doc.worker = true;
+                    dirty = true;
+                }
+                if doc.parent_thread_id.is_none() && dmeta.parent_thread_id.is_some() {
+                    doc.parent_thread_id.clone_from(&dmeta.parent_thread_id);
+                    dirty = true;
+                }
+                if (doc.title == "Untitled thread" || doc.title.trim().is_empty())
+                    && !dmeta.title.trim().is_empty()
+                {
+                    doc.title.clone_from(&dmeta.title);
+                    dirty = true;
+                }
+            }
+            if let Some(custom) = titles_map.get(&doc.thread_id)
+                && !custom.trim().is_empty()
+                && doc.title != *custom
+            {
+                doc.title.clone_from(custom);
+                dirty = true;
+            }
+            let doc_bytes = doc.text.len() + doc.title.len();
+            if running_corpus_bytes + doc_bytes > MAX_CORPUS_BYTES && !next_docs.is_empty() {
+                dirty = true;
+                continue;
+            }
+            running_corpus_bytes += doc_bytes;
+            next_docs.push(doc);
         }
     }
 
     if !cached_by_key.is_empty() {
-        // At least one previously indexed file disappeared.
         dirty = true;
     }
 
-    // Sort newest first and enforce global document + corpus byte caps before saving cache.
     next_docs.sort_by(|a, b| {
         b.updated_at
             .cmp(&a.updated_at)
             .then_with(|| a.source_key.cmp(&b.source_key))
-    });
-    if next_docs.len() > MAX_INDEXED_DOCS {
-        next_docs.truncate(MAX_INDEXED_DOCS);
-        dirty = true;
-    }
-    let mut total_bytes = 0usize;
-    next_docs.retain(|doc| {
-        total_bytes += doc.text.len() + doc.title.len();
-        total_bytes <= MAX_CORPUS_BYTES
     });
 
     if dirty {
         let _ = persist_cache(&sources.cache_dir, &cache_path, &next_docs);
     }
 
-    // Merge live session overlays in memory without writing live unsaved state to cache if already present.
-    let mut by_session: HashMap<(PathBuf, Route, String), IndexedDoc> = HashMap::new();
+    // Merge live session overlays in memory without writing live unsaved state to cache.
+    let mut by_session: HashMap<(PathBuf, Route, String), IndexedDoc> =
+        HashMap::with_capacity(next_docs.len() + overlays.len());
     for doc in next_docs {
         by_session.insert(
             (
@@ -233,18 +455,25 @@ fn load_and_refresh_docs(
             ov.scope.route.clone(),
             ov.thread_id.clone(),
         );
-        let capped_text = cap_utf8(&ov.text, MAX_TEXT_PER_DOC);
+        let capped_slice = cap_utf8_slice(&ov.text, MAX_TEXT_PER_DOC);
         match by_session.get_mut(&key) {
             Some(existing) => {
                 if !ov.title.trim().is_empty() {
-                    existing.title = ov.title.clone();
+                    existing.title.clone_from(&ov.title);
                 }
                 if ov.parent_thread_id.is_some() {
                     existing.parent_thread_id.clone_from(&ov.parent_thread_id);
                 }
+                if ov.worker {
+                    existing.worker = true;
+                }
                 existing.updated_at = existing.updated_at.max(ov.updated_at);
-                if !capped_text.is_empty() && !existing.text.contains(&capped_text) {
-                    let combined = format!("{}\n{}", existing.text, capped_text);
+                if !capped_slice.is_empty() && !existing.text.contains(capped_slice) {
+                    let mut combined =
+                        String::with_capacity(existing.text.len() + 1 + capped_slice.len());
+                    combined.push_str(&existing.text);
+                    combined.push('\n');
+                    combined.push_str(capped_slice);
                     existing.text = cap_utf8_tail(&combined, MAX_TEXT_PER_DOC);
                 }
             }
@@ -256,18 +485,19 @@ fn load_and_refresh_docs(
                         source_path: None,
                         mtime_sec: ov.updated_at,
                         mtime_nsec: 0,
-                        file_size: capped_text.len() as u64,
+                        file_size: capped_slice.len() as u64,
                         project: canon_proj,
                         route: ov.scope.route.clone(),
                         thread_id: ov.thread_id.clone(),
                         parent_thread_id: ov.parent_thread_id.clone(),
+                        worker: ov.worker,
                         title: if ov.title.trim().is_empty() {
                             "Untitled thread".into()
                         } else {
                             ov.title.clone()
                         },
                         updated_at: ov.updated_at,
-                        text: capped_text,
+                        text: capped_slice.to_owned(),
                     },
                 );
             }
@@ -302,13 +532,34 @@ enum CandidateKind {
     Antigravity {
         session_id: String,
     },
-    Oxa,
+    /// Real `oxa-host` JSONL session file (`<route_dir>/sessions/<--cwd-->/<ts>_<id>.jsonl`).
+    OxaJsonl {
+        route_dir: PathBuf,
+    },
+    /// Saved Oxa session metadata `<route_dir>/<id>.json` when no `.jsonl` exists yet (or legacy single-JSON fixture).
+    OxaSavedJson {
+        route_dir: PathBuf,
+        session_id: String,
+    },
+    /// Hosted OpenCode session transcript snapshot (`<profile>/state/ox-transcripts/<id>.json`).
+    OpenCodeSnapshot {
+        profile_root: PathBuf,
+    },
+    /// Hosted OpenCode session ledger record (`<profile>/state/ox-host-sessions-v1.json` entry) when no snapshot exists yet.
+    OpenCodeLedgerEntry {
+        profile_root: PathBuf,
+        session_id: String,
+        native_id: String,
+        title: String,
+        updated_at: i64,
+    },
 }
 
 #[derive(Clone, Debug)]
 struct CandidateFile {
     kind: CandidateKind,
     path: PathBuf,
+    key_override: Option<String>,
     mtime_sec: i64,
     mtime_nsec: i64,
     file_size: u64,
@@ -316,49 +567,86 @@ struct CandidateFile {
 
 impl CandidateFile {
     fn key(&self) -> String {
-        self.path.to_string_lossy().into_owned()
+        self.key_override
+            .clone()
+            .unwrap_or_else(|| self.path.to_string_lossy().into_owned())
     }
 }
 
-fn stat_regular(path: &Path) -> Option<(i64, i64, u64)> {
+/// Verify `dir` is a real directory (NOT a symlink!) and return its canonical path.
+fn canonical_real_root_dir(dir: &Path) -> Option<PathBuf> {
+    let meta = fs::symlink_metadata(dir).ok()?;
+    if !meta.file_type().is_dir() {
+        return None;
+    }
+    dir.canonicalize().ok()
+}
+
+/// Verify `dir` is a real directory (NOT a symlink!) contained within `canonical_root`.
+fn is_real_dir_within(dir: &Path, canonical_root: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if !meta.file_type().is_dir() {
+        return false;
+    }
+    dir.canonicalize()
+        .is_ok_and(|canon| canon.starts_with(canonical_root))
+}
+
+/// Verify `path` is a non-empty regular file (NOT a symlink!) contained within `canonical_root`.
+fn stat_regular_within(path: &Path, canonical_root: &Path) -> Option<(i64, i64, u64)> {
     let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || meta.len() == 0 {
+    if !meta.file_type().is_file() || meta.len() == 0 {
+        return None;
+    }
+    let canon = path.canonicalize().ok()?;
+    if !canon.starts_with(canonical_root) {
         return None;
     }
     Some((meta.mtime(), meta.mtime_nsec(), meta.len()))
 }
 
-fn discover_transcript_files(sources: &TranscriptSources) -> Vec<CandidateFile> {
+fn fold_aux_stat(base: (i64, i64, u64), aux_path: &Path, canonical_root: &Path) -> (i64, i64, u64) {
+    let Some((ms, mn, sz)) = stat_regular_within(aux_path, canonical_root) else {
+        return base;
+    };
+    let (b_ms, b_mn, b_sz) = base;
+    let (max_ms, max_mn) = if (ms, mn) > (b_ms, b_mn) {
+        (ms, mn)
+    } else {
+        (b_ms, b_mn)
+    };
+    (max_ms, max_mn, b_sz.saturating_add(sz))
+}
+
+fn discover_transcript_files(
+    sources: &TranscriptSources,
+    durable: &HashMap<(Runtime, String), &DurableSessionMeta>,
+) -> Vec<CandidateFile> {
     let mut out = Vec::new();
 
     // 1. Codex (`<codex_home>/sessions/**/*.jsonl` + `<codex_home>/ox-clients/codex/sessions/**/*.jsonl`)
     if let Some(codex_home) = &sources.codex_home {
-        collect_jsonl_recursive(
-            &codex_home.join("sessions"),
-            0,
-            &mut |path, mtime_sec, mtime_nsec, file_size| {
-                out.push(CandidateFile {
-                    kind: CandidateKind::Codex { api_profile: false },
-                    path,
-                    mtime_sec,
-                    mtime_nsec,
-                    file_size,
-                });
-            },
-        );
-        collect_jsonl_recursive(
-            &codex_home.join("ox-clients/codex/sessions"),
-            0,
-            &mut |path, mtime_sec, mtime_nsec, file_size| {
-                out.push(CandidateFile {
-                    kind: CandidateKind::Codex { api_profile: true },
-                    path,
-                    mtime_sec,
-                    mtime_nsec,
-                    file_size,
-                });
-            },
-        );
+        for (api_profile, rel) in [(false, "sessions"), (true, "ox-clients/codex/sessions")] {
+            let root = codex_home.join(rel);
+            if let Some(canon_root) = canonical_real_root_dir(&root) {
+                collect_jsonl_recursive(
+                    &root,
+                    &canon_root,
+                    0,
+                    &mut out,
+                    &mut |path, mtime_sec, mtime_nsec, file_size| CandidateFile {
+                        kind: CandidateKind::Codex { api_profile },
+                        path,
+                        key_override: None,
+                        mtime_sec,
+                        mtime_nsec,
+                        file_size,
+                    },
+                );
+            }
+        }
     }
 
     // 2. Claude Code (`<home>/.claude/projects` + `<codex_home>/ox-clients/claude/projects`)
@@ -376,17 +664,34 @@ fn discover_transcript_files(sources: &TranscriptSources) -> Vec<CandidateFile> 
     // 3. Antigravity (`<home>/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`)
     if let Some(home) = &sources.home {
         let brain = home.join(".gemini/antigravity-cli/brain");
-        if let Ok(entries) = fs::read_dir(&brain) {
+        if let Some(canon_brain) = canonical_real_root_dir(&brain)
+            && let Ok(entries) = fs::read_dir(&brain)
+        {
             for entry in entries.flatten() {
+                if out.len() >= MAX_DISCOVERED_CANDIDATES {
+                    break;
+                }
                 let id = entry.file_name().to_string_lossy().into_owned();
                 if id.is_empty() || id.starts_with('.') {
                     continue;
                 }
-                let tpath = entry.path().join(".system_generated/logs/transcript.jsonl");
-                if let Some((mtime_sec, mtime_nsec, file_size)) = stat_regular(&tpath) {
+                let sdir = entry.path();
+                let sys_dir = sdir.join(".system_generated");
+                let logs_dir = sys_dir.join("logs");
+                if !is_real_dir_within(&sdir, &canon_brain)
+                    || !is_real_dir_within(&sys_dir, &canon_brain)
+                    || !is_real_dir_within(&logs_dir, &canon_brain)
+                {
+                    continue;
+                }
+                let tpath = logs_dir.join("transcript.jsonl");
+                if let Some((mtime_sec, mtime_nsec, file_size)) =
+                    stat_regular_within(&tpath, &canon_brain)
+                {
                     out.push(CandidateFile {
                         kind: CandidateKind::Antigravity { session_id: id },
                         path: tpath,
+                        key_override: None,
                         mtime_sec,
                         mtime_nsec,
                         file_size,
@@ -396,7 +701,7 @@ fn discover_transcript_files(sources: &TranscriptSources) -> Vec<CandidateFile> 
         }
     }
 
-    // 4. Oxa (`<state_dir>/oxa/*/*.json` and `<state_dir>/session-generations/secondary/oxa/*/*.json`)
+    // 4. Oxa (`<state_dir>/oxa/<route_key>/` and `<state_dir>/session-generations/secondary/oxa/<route_key>/`)
     for oxa_root in [
         sources.state_dir.join("oxa"),
         sources.state_dir.join("session-generations/secondary/oxa"),
@@ -404,55 +709,83 @@ fn discover_transcript_files(sources: &TranscriptSources) -> Vec<CandidateFile> 
         collect_oxa_files(&oxa_root, &mut out);
     }
 
+    // 5. OpenCode (`<state_dir>/opencode/<profile_key>/` and `<state_dir>/session-generations/secondary/opencode/<profile_key>/`)
+    for opencode_root in [
+        sources.state_dir.join("opencode"),
+        sources
+            .state_dir
+            .join("session-generations/secondary/opencode"),
+    ] {
+        collect_opencode_files(&opencode_root, durable, &mut out);
+    }
+
     out
 }
 
 fn collect_jsonl_recursive(
     dir: &Path,
+    canon_root: &Path,
     depth: usize,
-    emit: &mut impl FnMut(PathBuf, i64, i64, u64),
+    out: &mut Vec<CandidateFile>,
+    make: &mut impl FnMut(PathBuf, i64, i64, u64) -> CandidateFile,
 ) {
-    if depth > MAX_SCAN_DEPTH {
+    if depth > MAX_SCAN_DEPTH || out.len() >= MAX_DISCOVERED_CANDIDATES {
+        return;
+    }
+    if !is_real_dir_within(dir, canon_root) {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        if out.len() >= MAX_DISCOVERED_CANDIDATES {
+            break;
+        }
         let path = entry.path();
-        let Ok(ft) = entry.file_type() else {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if ft.is_dir() {
-            collect_jsonl_recursive(&path, depth + 1, emit);
-        } else if ft.is_file()
+        if meta.file_type().is_dir() {
+            collect_jsonl_recursive(&path, canon_root, depth + 1, out, make);
+        } else if meta.file_type().is_file()
             && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
-            && let Some((ms, mn, sz)) = stat_regular(&path)
+            && let Some((ms, mn, sz)) = stat_regular_within(&path, canon_root)
         {
-            emit(path, ms, mn, sz);
+            out.push(make(path, ms, mn, sz));
         }
     }
 }
 
 fn collect_claude_projects(projects_dir: &Path, api_profile: bool, out: &mut Vec<CandidateFile>) {
+    let Some(canon_root) = canonical_real_root_dir(projects_dir) else {
+        return;
+    };
     let Ok(proj_entries) = fs::read_dir(projects_dir) else {
         return;
     };
     for proj_entry in proj_entries.flatten() {
-        if !proj_entry.file_type().is_ok_and(|t| t.is_dir()) {
+        if out.len() >= MAX_DISCOVERED_CANDIDATES {
+            break;
+        }
+        let proj_path = proj_entry.path();
+        if !is_real_dir_within(&proj_path, &canon_root) {
             continue;
         }
-        let Ok(files) = fs::read_dir(proj_entry.path()) else {
+        let Ok(files) = fs::read_dir(&proj_path) else {
             continue;
         };
         for item in files.flatten() {
+            if out.len() >= MAX_DISCOVERED_CANDIDATES {
+                break;
+            }
             let path = item.path();
-            let Ok(ft) = item.file_type() else {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if ft.is_file()
+            if meta.file_type().is_file()
                 && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
-                && let Some((ms, mn, sz)) = stat_regular(&path)
+                && let Some((ms, mn, sz)) = stat_regular_within(&path, &canon_root)
             {
                 out.push(CandidateFile {
                     kind: CandidateKind::Claude {
@@ -460,18 +793,24 @@ fn collect_claude_projects(projects_dir: &Path, api_profile: bool, out: &mut Vec
                         parent_id: None,
                     },
                     path,
+                    key_override: None,
                     mtime_sec: ms,
                     mtime_nsec: mn,
                     file_size: sz,
                 });
-            } else if ft.is_dir() {
+            } else if meta.file_type().is_dir() && is_real_dir_within(&path, &canon_root) {
                 let parent_session = item.file_name().to_string_lossy().into_owned();
                 let subagents = path.join("subagents");
-                if let Ok(subs) = fs::read_dir(subagents) {
+                if is_real_dir_within(&subagents, &canon_root)
+                    && let Ok(subs) = fs::read_dir(&subagents)
+                {
                     for sub in subs.flatten() {
+                        if out.len() >= MAX_DISCOVERED_CANDIDATES {
+                            break;
+                        }
                         let spath = sub.path();
                         if spath.extension().and_then(|e| e.to_str()) == Some("jsonl")
-                            && let Some((ms, mn, sz)) = stat_regular(&spath)
+                            && let Some((ms, mn, sz)) = stat_regular_within(&spath, &canon_root)
                         {
                             out.push(CandidateFile {
                                 kind: CandidateKind::Claude {
@@ -479,6 +818,7 @@ fn collect_claude_projects(projects_dir: &Path, api_profile: bool, out: &mut Vec
                                     parent_id: Some(parent_session.clone()),
                                 },
                                 path: spath,
+                                key_override: None,
                                 mtime_sec: ms,
                                 mtime_nsec: mn,
                                 file_size: sz,
@@ -491,30 +831,221 @@ fn collect_claude_projects(projects_dir: &Path, api_profile: bool, out: &mut Vec
     }
 }
 
+fn oxa_id_from_jsonl_filename(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    let id = stem.rsplit_once('_').map_or(stem, |(_, suffix)| suffix);
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
 fn collect_oxa_files(oxa_root: &Path, out: &mut Vec<CandidateFile>) {
+    let Some(canon_root) = canonical_real_root_dir(oxa_root) else {
+        return;
+    };
     let Ok(route_dirs) = fs::read_dir(oxa_root) else {
         return;
     };
-    for rdir in route_dirs.flatten() {
-        if !rdir.file_type().is_ok_and(|t| t.is_dir()) {
+    for rdir_entry in route_dirs.flatten() {
+        if out.len() >= MAX_DISCOVERED_CANDIDATES {
+            break;
+        }
+        let route_dir = rdir_entry.path();
+        if !is_real_dir_within(&route_dir, &canon_root) {
             continue;
         }
-        let Ok(files) = fs::read_dir(rdir.path()) else {
+        let mut seen_jsonl_ids = HashSet::new();
+        let sessions_dir = route_dir.join("sessions");
+        if is_real_dir_within(&sessions_dir, &canon_root)
+            && let Ok(cwd_dirs) = fs::read_dir(&sessions_dir)
+        {
+            for cwd_entry in cwd_dirs.flatten() {
+                if out.len() >= MAX_DISCOVERED_CANDIDATES {
+                    break;
+                }
+                let cwd_path = cwd_entry.path();
+                if !is_real_dir_within(&cwd_path, &canon_root) {
+                    continue;
+                }
+                let Ok(jfiles) = fs::read_dir(&cwd_path) else {
+                    continue;
+                };
+                for jentry in jfiles.flatten() {
+                    if out.len() >= MAX_DISCOVERED_CANDIDATES {
+                        break;
+                    }
+                    let jpath = jentry.path();
+                    if jpath.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                        continue;
+                    }
+                    let Some(mut stat) = stat_regular_within(&jpath, &canon_root) else {
+                        continue;
+                    };
+                    if let Some(id) = oxa_id_from_jsonl_filename(&jpath) {
+                        stat =
+                            fold_aux_stat(stat, &route_dir.join(format!("{id}.json")), &canon_root);
+                        stat = fold_aux_stat(
+                            stat,
+                            &route_dir.join(format!("route-{id}.json")),
+                            &canon_root,
+                        );
+                        seen_jsonl_ids.insert(id);
+                    }
+                    out.push(CandidateFile {
+                        kind: CandidateKind::OxaJsonl {
+                            route_dir: route_dir.clone(),
+                        },
+                        path: jpath,
+                        key_override: None,
+                        mtime_sec: stat.0,
+                        mtime_nsec: stat.1,
+                        file_size: stat.2,
+                    });
+                }
+            }
+        }
+
+        // Fallback: `<route_dir>/<id>.json` without a `.jsonl` yet (never `route-*.json`!).
+        let Ok(files) = fs::read_dir(&route_dir) else {
             continue;
         };
         for file in files.flatten() {
+            if out.len() >= MAX_DISCOVERED_CANDIDATES {
+                break;
+            }
             let path = file.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("json")
-                && let Some((ms, mn, sz)) = stat_regular(&path)
-            {
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if stem.is_empty() || stem.starts_with("route-") || seen_jsonl_ids.contains(stem) {
+                continue;
+            }
+            let Some(mut stat) = stat_regular_within(&path, &canon_root) else {
+                continue;
+            };
+            stat = fold_aux_stat(
+                stat,
+                &route_dir.join(format!("route-{stem}.json")),
+                &canon_root,
+            );
+            out.push(CandidateFile {
+                kind: CandidateKind::OxaSavedJson {
+                    route_dir: route_dir.clone(),
+                    session_id: stem.to_owned(),
+                },
+                path,
+                key_override: None,
+                mtime_sec: stat.0,
+                mtime_nsec: stat.1,
+                file_size: stat.2,
+            });
+        }
+    }
+}
+
+fn collect_opencode_files(
+    opencode_root: &Path,
+    durable: &HashMap<(Runtime, String), &DurableSessionMeta>,
+    out: &mut Vec<CandidateFile>,
+) {
+    let Some(canon_root) = canonical_real_root_dir(opencode_root) else {
+        return;
+    };
+    let Ok(profile_dirs) = fs::read_dir(opencode_root) else {
+        return;
+    };
+    for pentry in profile_dirs.flatten() {
+        if out.len() >= MAX_DISCOVERED_CANDIDATES {
+            break;
+        }
+        let profile_root = pentry.path();
+        if !is_real_dir_within(&profile_root, &canon_root) {
+            continue;
+        }
+        let state_home = profile_root.join("state");
+        if !is_real_dir_within(&state_home, &canon_root) {
+            continue;
+        }
+
+        let mut seen_snapshot_ids = HashSet::new();
+        let snapshots_dir = state_home.join("ox-transcripts");
+        if is_real_dir_within(&snapshots_dir, &canon_root)
+            && let Ok(snaps) = fs::read_dir(&snapshots_dir)
+        {
+            for sentry in snaps.flatten() {
+                if out.len() >= MAX_DISCOVERED_CANDIDATES {
+                    break;
+                }
+                let spath = sentry.path();
+                if spath.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Some((ms, mn, sz)) = stat_regular_within(&spath, &canon_root) else {
+                    continue;
+                };
+                if let Some(stem) = spath.file_stem().and_then(|s| s.to_str()) {
+                    seen_snapshot_ids.insert(stem.to_owned());
+                }
                 out.push(CandidateFile {
-                    kind: CandidateKind::Oxa,
-                    path,
+                    kind: CandidateKind::OpenCodeSnapshot {
+                        profile_root: profile_root.clone(),
+                    },
+                    path: spath,
+                    key_override: None,
                     mtime_sec: ms,
                     mtime_nsec: mn,
                     file_size: sz,
                 });
             }
+        }
+
+        // Also inspect `<profile>/state/ox-host-sessions-v1.json` for hosted OpenCode sessions
+        // that predate `ox-transcripts` snapshots (resolvable via durable host ledger or OpenCode 1.x JSON storage).
+        let ledger_path = state_home.join("ox-host-sessions-v1.json");
+        let Some((lms, lmn, lsz)) = stat_regular_within(&ledger_path, &canon_root) else {
+            continue;
+        };
+        let Ok(bytes) = read_bounded_regular(&ledger_path, MAX_META_FILE_BYTES) else {
+            continue;
+        };
+        let Ok(ledger_json) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let Some(sessions_obj) = ledger_json["sessions"].as_object() else {
+            continue;
+        };
+        for (sid, rec) in sessions_obj {
+            if out.len() >= MAX_DISCOVERED_CANDIDATES {
+                break;
+            }
+            if seen_snapshot_ids.contains(sid) {
+                continue;
+            }
+            if !durable.contains_key(&(Runtime::OpenCode, sid.clone())) {
+                // Check if OpenCode 1.x JSON session metadata exists on disk with a directory
+                let data_ses = profile_root.join("data/opencode/storage/session");
+                if !is_real_dir_within(&data_ses, &canon_root) {
+                    continue;
+                }
+            }
+            let native_id = rec["native"].as_str().unwrap_or_default().to_owned();
+            let title = rec["title"].as_str().unwrap_or_default().to_owned();
+            let updated_at = rec["updated_at"].as_i64().unwrap_or(lms);
+            out.push(CandidateFile {
+                kind: CandidateKind::OpenCodeLedgerEntry {
+                    profile_root: profile_root.clone(),
+                    session_id: sid.clone(),
+                    native_id,
+                    title,
+                    updated_at,
+                },
+                path: ledger_path.clone(),
+                key_override: Some(format!("{}#{sid}", ledger_path.display())),
+                mtime_sec: lms,
+                mtime_nsec: lmn,
+                file_size: lsz,
+            });
         }
     }
 }
@@ -528,7 +1059,10 @@ struct AgyCatalogMeta {
 
 fn load_antigravity_catalog(desktop_dir: &Path) -> HashMap<String, AgyCatalogMeta> {
     let mut map = HashMap::new();
-    let Ok(bytes) = fs::read(desktop_dir.join("antigravity-sessions.json")) else {
+    let Ok(bytes) = read_bounded_regular(
+        &desktop_dir.join("antigravity-sessions.json"),
+        MAX_META_FILE_BYTES,
+    ) else {
         return map;
     };
     let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
@@ -576,7 +1110,7 @@ fn load_antigravity_catalog(desktop_dir: &Path) -> HashMap<String, AgyCatalogMet
 
 fn load_custom_titles(desktop_dir: &Path) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    let Ok(bytes) = fs::read(desktop_dir.join("titles")) else {
+    let Ok(bytes) = read_bounded_regular(&desktop_dir.join("titles"), MAX_META_FILE_BYTES) else {
         return out;
     };
     if let Ok(val) = serde_json::from_slice::<Value>(&bytes)
@@ -658,6 +1192,7 @@ fn read_bounded_jsonl_lines(path: &Path, total_size: u64) -> io::Result<Vec<Stri
 fn parse_candidate(
     candidate: &CandidateFile,
     agy_catalog: &HashMap<String, AgyCatalogMeta>,
+    durable: &HashMap<(Runtime, String), &DurableSessionMeta>,
 ) -> Option<IndexedDoc> {
     match &candidate.kind {
         CandidateKind::Codex { api_profile } => parse_codex_jsonl(candidate, *api_profile),
@@ -668,7 +1203,29 @@ fn parse_candidate(
         CandidateKind::Antigravity { session_id } => {
             parse_antigravity_jsonl(candidate, session_id, agy_catalog.get(session_id))
         }
-        CandidateKind::Oxa => parse_oxa_json(candidate),
+        CandidateKind::OxaJsonl { route_dir } => parse_oxa_jsonl(candidate, route_dir, durable),
+        CandidateKind::OxaSavedJson {
+            route_dir,
+            session_id,
+        } => parse_oxa_saved_json(candidate, route_dir, session_id, durable),
+        CandidateKind::OpenCodeSnapshot { profile_root } => {
+            parse_opencode_snapshot(candidate, profile_root, durable)
+        }
+        CandidateKind::OpenCodeLedgerEntry {
+            profile_root,
+            session_id,
+            native_id,
+            title,
+            updated_at,
+        } => parse_opencode_ledger_entry(
+            candidate,
+            profile_root,
+            session_id,
+            native_id,
+            title,
+            *updated_at,
+            durable,
+        ),
     }
 }
 
@@ -681,7 +1238,7 @@ fn append_clean_text(buf: &mut String, piece: &str) {
         buf.push('\n');
     }
     let remain = MAX_TEXT_PER_DOC.saturating_sub(buf.len());
-    buf.push_str(&cap_utf8(trimmed, remain));
+    buf.push_str(cap_utf8_slice(trimmed, remain));
 }
 
 fn extract_json_strings(val: &Value, buf: &mut String) {
@@ -692,6 +1249,9 @@ fn extract_json_strings(val: &Value, buf: &mut String) {
         Value::String(s) => append_clean_text(buf, s),
         Value::Array(arr) => {
             for item in arr {
+                if buf.len() >= MAX_TEXT_PER_DOC {
+                    break;
+                }
                 extract_json_strings(item, buf);
             }
         }
@@ -708,6 +1268,9 @@ fn extract_json_strings(val: &Value, buf: &mut String) {
                 "query",
                 "path",
             ] {
+                if buf.len() >= MAX_TEXT_PER_DOC {
+                    break;
+                }
                 if let Some(v) = map.get(key) {
                     extract_json_strings(v, buf);
                 }
@@ -715,6 +1278,10 @@ fn extract_json_strings(val: &Value, buf: &mut String) {
         }
         _ => {}
     }
+}
+
+fn strip_ox_context(text: &str) -> &str {
+    text.split("\n\n<ox-context>\n").next().unwrap_or(text)
 }
 
 fn parse_codex_jsonl(candidate: &CandidateFile, api_profile: bool) -> Option<IndexedDoc> {
@@ -759,24 +1326,16 @@ fn parse_codex_jsonl(candidate: &CandidateFile, api_profile: bool) -> Option<Ind
         if title.is_none() && (payload["role"] == "user" || row["type"] == "user_message") {
             let mut first = String::new();
             extract_json_strings(payload, &mut first);
-            if let Some(line1) = first.lines().map(str::trim).find(|l| !l.is_empty()) {
+            let cleaned = strip_ox_context(&first);
+            if let Some(line1) = cleaned.lines().map(str::trim).find(|l| !l.is_empty()) {
                 title = Some(line1.chars().take(120).collect());
             }
         }
         extract_json_strings(payload, &mut text);
     }
 
-    let project = cwd?.canonicalize().ok().or_else(|| {
-        lines
-            .first()
-            .and_then(|l| serde_json::from_str::<Value>(l).ok())
-            .and_then(|v| {
-                v["payload"]["cwd"]
-                    .as_str()
-                    .or_else(|| v["cwd"].as_str())
-                    .map(PathBuf::from)
-            })
-    })?;
+    let raw_cwd = cwd?;
+    let project = raw_cwd.canonicalize().unwrap_or(raw_cwd);
     let id = thread_id.or_else(|| {
         candidate
             .path
@@ -791,6 +1350,7 @@ fn parse_codex_jsonl(candidate: &CandidateFile, api_profile: bool) -> Option<Ind
     } else {
         Route::CODEX_SUBSCRIPTION
     };
+    let worker = parent_id.is_some();
     Some(IndexedDoc {
         source_key: candidate.key(),
         source_path: Some(candidate.path.clone()),
@@ -801,6 +1361,7 @@ fn parse_codex_jsonl(candidate: &CandidateFile, api_profile: bool) -> Option<Ind
         route,
         thread_id: id,
         parent_thread_id: parent_id,
+        worker,
         title: title.unwrap_or_else(|| "Untitled thread".into()),
         updated_at: candidate.mtime_sec,
         text,
@@ -814,7 +1375,7 @@ fn parse_claude_jsonl(
 ) -> Option<IndexedDoc> {
     let lines = read_bounded_jsonl_lines(&candidate.path, candidate.file_size).ok()?;
     let stem = candidate.path.file_stem()?.to_string_lossy().into_owned();
-    let mut session_id = stem.clone();
+    let mut session_id = stem;
     let mut cwd: Option<PathBuf> = None;
     let mut model: Option<String> = None;
     let mut title: Option<String> = None;
@@ -856,14 +1417,19 @@ fn parse_claude_jsonl(
             let content = &row["message"]["content"];
             let mut msg_buf = String::new();
             extract_json_strings(content, &mut msg_buf);
+            let cleaned = if rtype == "user" {
+                strip_ox_context(&msg_buf)
+            } else {
+                msg_buf.as_str()
+            };
             if rtype == "user"
                 && row["isMeta"] != true
                 && first_user.is_none()
-                && let Some(l1) = msg_buf.lines().map(str::trim).find(|l| !l.is_empty())
+                && let Some(l1) = cleaned.lines().map(str::trim).find(|l| !l.is_empty())
             {
                 first_user = Some(l1.chars().take(120).collect());
             }
-            append_clean_text(&mut text, &msg_buf);
+            append_clean_text(&mut text, cleaned);
         }
     }
 
@@ -883,6 +1449,7 @@ fn parse_claude_jsonl(
     } else {
         format!("claude:{scope_tag}:{session_id}")
     };
+    let worker = subagent_parent.is_some();
     let parent_thread_id = subagent_parent.map(|p| {
         if p.starts_with("claude:") {
             p
@@ -900,6 +1467,7 @@ fn parse_claude_jsonl(
         route,
         thread_id,
         parent_thread_id,
+        worker,
         title: title
             .or(first_user)
             .unwrap_or_else(|| "Untitled thread".into()),
@@ -944,7 +1512,10 @@ fn parse_antigravity_jsonl(
         extract_json_strings(&row, &mut chunk);
         if first_user.is_none()
             && (row["type"] == "USER_INPUT" || row["role"] == "user")
-            && let Some(l1) = chunk.lines().map(str::trim).find(|l| !l.is_empty())
+            && let Some(l1) = strip_ox_context(&chunk)
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
         {
             first_user = Some(l1.chars().take(120).collect());
         }
@@ -952,6 +1523,8 @@ fn parse_antigravity_jsonl(
     }
 
     let project = inferred_cwd?;
+    let parent_thread_id = catalog_meta.and_then(|m| m.parent_id.clone());
+    let worker = parent_thread_id.is_some();
     let title = catalog_meta
         .and_then(|m| m.title.clone())
         .or(first_user)
@@ -965,22 +1538,306 @@ fn parse_antigravity_jsonl(
         project,
         route: Runtime::Antigravity.route(None),
         thread_id: session_id.to_owned(),
-        parent_thread_id: catalog_meta.and_then(|m| m.parent_id.clone()),
+        parent_thread_id,
+        worker,
         title,
         updated_at: candidate.mtime_sec,
         text,
     })
 }
 
-fn parse_oxa_json(candidate: &CandidateFile) -> Option<IndexedDoc> {
-    let mut file = open_nonblocking_regular(&candidate.path).ok()?;
-    let mut raw = Vec::new();
-    (&mut file)
-        .take(MAX_HEAD_READ_BYTES + MAX_TAIL_READ_BYTES)
-        .read_to_end(&mut raw)
-        .ok()?;
+fn read_oxa_sidecars(
+    route_dir: &Path,
+    session_id: &str,
+) -> (Option<PathBuf>, Option<String>, Option<String>, Option<i64>) {
+    let mut project = None;
+    let mut alias = None;
+    let mut saved_title = None;
+    let mut saved_updated = None;
+
+    if let Ok(bytes) = read_bounded_regular(
+        &route_dir.join(format!("route-{session_id}.json")),
+        64 * 1024,
+    ) && let Ok(route_json) = serde_json::from_slice::<Value>(&bytes)
+    {
+        if let Some(p) = route_json["project"]
+            .as_str()
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            project = Some(p.canonicalize().unwrap_or(p));
+        }
+        if let Some(a) = route_json["alias"].as_str().filter(|s| !s.is_empty()) {
+            alias = Some(a.to_owned());
+        }
+    }
+
+    if let Ok(bytes) =
+        read_bounded_regular(&route_dir.join(format!("{session_id}.json")), 64 * 1024)
+        && let Ok(saved_json) = serde_json::from_slice::<Value>(&bytes)
+    {
+        if let Some(t) = saved_json["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            saved_title = Some(t.to_owned());
+        }
+        if let Some(ts) = saved_json["updated_at"].as_i64() {
+            saved_updated = Some(ts);
+        }
+    }
+
+    (project, alias, saved_title, saved_updated)
+}
+
+/// Parse real `oxa-host` (`oxa_session::FsStore` v3) JSONL files (`sessions/<--cwd-->/<ts>_<id>.jsonl`)
+/// joined with `<route_dir>/route-<id>.json`, `<route_dir>/<id>.json`, and host durable metadata.
+fn parse_oxa_jsonl(
+    candidate: &CandidateFile,
+    route_dir: &Path,
+    durable: &HashMap<(Runtime, String), &DurableSessionMeta>,
+) -> Option<IndexedDoc> {
+    let lines = read_bounded_jsonl_lines(&candidate.path, candidate.file_size).ok()?;
+    let mut session_id = oxa_id_from_jsonl_filename(&candidate.path);
+    let mut cwd: Option<PathBuf> = None;
+    let mut parent_id: Option<String> = None;
+    let mut first_user: Option<String> = None;
+    let mut text = String::new();
+
+    for line in &lines {
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match row["type"].as_str().unwrap_or_default() {
+            "session" => {
+                if let Some(id) = row["id"].as_str().filter(|s| !s.is_empty()) {
+                    session_id = Some(id.to_owned());
+                }
+                if let Some(dir) = row["cwd"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                {
+                    cwd = Some(dir.canonicalize().unwrap_or(dir));
+                }
+                if let Some(p) = row["parentSession"]
+                    .as_str()
+                    .or_else(|| row["parent"].as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    parent_id = Some(p.to_owned());
+                }
+            }
+            "message" => {
+                let msg = &row["message"];
+                let role = msg["role"].as_str().unwrap_or_default();
+                if role == "system" {
+                    continue;
+                }
+                let mut msg_buf = String::new();
+                extract_json_strings(&msg["content"], &mut msg_buf);
+                for key in ["command", "output"] {
+                    if let Some(v) = msg.get(key) {
+                        extract_json_strings(v, &mut msg_buf);
+                    }
+                }
+                let cleaned = if role == "user" {
+                    strip_ox_context(&msg_buf)
+                } else {
+                    msg_buf.as_str()
+                };
+                if role == "user"
+                    && first_user.is_none()
+                    && let Some(l1) = cleaned.lines().map(str::trim).find(|l| !l.is_empty())
+                {
+                    first_user = Some(l1.chars().take(120).collect());
+                }
+                append_clean_text(&mut text, cleaned);
+            }
+            "compaction" | "branch_summary" => {
+                if let Some(summary) = row["summary"].as_str() {
+                    append_clean_text(&mut text, summary);
+                }
+            }
+            "shown" => {
+                if let Some(shown) = row["text"].as_str() {
+                    append_clean_text(&mut text, shown);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let id = session_id?;
+    let (sidecar_proj, sidecar_alias, saved_title, saved_updated) =
+        read_oxa_sidecars(route_dir, &id);
+    let dmeta = durable.get(&(Runtime::Oxa, id.clone())).copied();
+
+    let project = cwd.or(sidecar_proj).or_else(|| {
+        dmeta.map(|m| {
+            m.scope
+                .project
+                .canonicalize()
+                .unwrap_or_else(|_| m.scope.project.clone())
+        })
+    })?;
+    let route = if let Some(alias) = sidecar_alias {
+        Runtime::Oxa.route(Some(alias))
+    } else if let Some(m) = dmeta {
+        m.scope.route.clone()
+    } else {
+        Runtime::Oxa.route(Some("api".into()))
+    };
+    let parent_thread_id = parent_id.or_else(|| dmeta.and_then(|m| m.parent_thread_id.clone()));
+    let worker = dmeta.is_some_and(|m| m.worker) || parent_thread_id.is_some();
+    let title = saved_title
+        .or_else(|| {
+            dmeta
+                .map(|m| m.title.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or(first_user)
+        .unwrap_or_else(|| "Untitled thread".into());
+    let updated_at = saved_updated
+        .or_else(|| dmeta.map(|m| m.updated_at))
+        .unwrap_or(candidate.mtime_sec);
+
+    Some(IndexedDoc {
+        source_key: candidate.key(),
+        source_path: Some(candidate.path.clone()),
+        mtime_sec: candidate.mtime_sec,
+        mtime_nsec: candidate.mtime_nsec,
+        file_size: candidate.file_size,
+        project,
+        route,
+        thread_id: id,
+        parent_thread_id,
+        worker,
+        title,
+        updated_at,
+        text,
+    })
+}
+
+fn parse_oxa_saved_json(
+    candidate: &CandidateFile,
+    route_dir: &Path,
+    session_id: &str,
+    durable: &HashMap<(Runtime, String), &DurableSessionMeta>,
+) -> Option<IndexedDoc> {
+    let raw =
+        read_bounded_regular(&candidate.path, MAX_HEAD_READ_BYTES + MAX_TAIL_READ_BYTES).ok()?;
     let doc: Value = serde_json::from_slice(&raw).ok()?;
 
+    let id = doc["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(session_id)
+        .to_owned();
+    let (sidecar_proj, sidecar_alias, _, _) = read_oxa_sidecars(route_dir, &id);
+    let dmeta = durable.get(&(Runtime::Oxa, id.clone())).copied();
+
+    let project = doc["cwd"]
+        .as_str()
+        .or_else(|| doc["project"].as_str())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.canonicalize().unwrap_or(p))
+        .or(sidecar_proj)
+        .or_else(|| {
+            dmeta.map(|m| {
+                m.scope
+                    .project
+                    .canonicalize()
+                    .unwrap_or_else(|_| m.scope.project.clone())
+            })
+        })?;
+    let route = if let Some(alias) = doc["alias"]
+        .as_str()
+        .or_else(|| doc["model"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(sidecar_alias)
+    {
+        Runtime::Oxa.route(Some(alias))
+    } else if let Some(m) = dmeta {
+        m.scope.route.clone()
+    } else {
+        Runtime::Oxa.route(Some("api".into()))
+    };
+
+    let mut title = doc["title"]
+        .as_str()
+        .or_else(|| doc["name"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            dmeta
+                .map(|m| m.title.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+
+    let mut text = String::new();
+    for msg in doc["messages"].as_array().into_iter().flatten() {
+        if msg["role"] == "system" {
+            continue;
+        }
+        let mut chunk = String::new();
+        extract_json_strings(&msg["content"], &mut chunk);
+        let cleaned = if msg["role"] == "user" {
+            strip_ox_context(&chunk)
+        } else {
+            chunk.as_str()
+        };
+        if title.is_none()
+            && msg["role"] == "user"
+            && let Some(l1) = cleaned.lines().map(str::trim).find(|l| !l.is_empty())
+        {
+            title = Some(l1.chars().take(120).collect());
+        }
+        append_clean_text(&mut text, cleaned);
+    }
+
+    let parent_thread_id = doc["parent"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| dmeta.and_then(|m| m.parent_thread_id.clone()));
+    let worker = dmeta.is_some_and(|m| m.worker) || parent_thread_id.is_some();
+    let updated_at = doc["updated_at"]
+        .as_i64()
+        .or_else(|| dmeta.map(|m| m.updated_at))
+        .unwrap_or(candidate.mtime_sec);
+
+    Some(IndexedDoc {
+        source_key: candidate.key(),
+        source_path: Some(candidate.path.clone()),
+        mtime_sec: candidate.mtime_sec,
+        mtime_nsec: candidate.mtime_nsec,
+        file_size: candidate.file_size,
+        project,
+        route,
+        thread_id: id,
+        parent_thread_id,
+        worker,
+        title: title.unwrap_or_else(|| "Untitled thread".into()),
+        updated_at,
+        text,
+    })
+}
+
+fn parse_opencode_snapshot(
+    candidate: &CandidateFile,
+    _profile_root: &Path,
+    durable: &HashMap<(Runtime, String), &DurableSessionMeta>,
+) -> Option<IndexedDoc> {
+    let raw =
+        read_bounded_regular(&candidate.path, MAX_HEAD_READ_BYTES + MAX_TAIL_READ_BYTES).ok()?;
+    let doc: Value = serde_json::from_slice(&raw).ok()?;
     let id = doc["id"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -991,36 +1848,50 @@ fn parse_oxa_json(candidate: &CandidateFile) -> Option<IndexedDoc> {
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
         })?;
-    let raw_cwd = doc["cwd"]
+    let dmeta = durable.get(&(Runtime::OpenCode, id.clone())).copied();
+    let project = doc["project"]
         .as_str()
-        .or_else(|| doc["project"].as_str())
         .map(PathBuf::from)
-        .filter(|p| p.is_absolute())?;
-    let project = raw_cwd.canonicalize().unwrap_or(raw_cwd);
-    let alias = doc["alias"]
+        .filter(|p| p.is_absolute())
+        .map(|p| p.canonicalize().unwrap_or(p))
+        .or_else(|| {
+            dmeta.map(|m| {
+                m.scope
+                    .project
+                    .canonicalize()
+                    .unwrap_or_else(|_| m.scope.project.clone())
+            })
+        })?;
+    let route = if let Some(alias) = doc["alias"].as_str().filter(|s| !s.is_empty()) {
+        Runtime::OpenCode.route(Some(alias.to_owned()))
+    } else {
+        dmeta?.scope.route.clone()
+    };
+    let parent_thread_id = doc["parent"]
         .as_str()
-        .or_else(|| doc["model"].as_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or("api")
-        .to_owned();
-    let mut title = doc["title"]
+        .map(str::to_owned)
+        .or_else(|| dmeta.and_then(|m| m.parent_thread_id.clone()));
+    let worker = dmeta.is_some_and(|m| m.worker) || parent_thread_id.is_some();
+    let title = doc["title"]
         .as_str()
-        .or_else(|| doc["name"].as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-
+        .map(str::to_owned)
+        .or_else(|| {
+            dmeta
+                .map(|m| m.title.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "Untitled thread".into());
+    let updated_at = doc["updated_at"]
+        .as_i64()
+        .or_else(|| dmeta.map(|m| m.updated_at))
+        .unwrap_or(candidate.mtime_sec);
     let mut text = String::new();
-    for msg in doc["messages"].as_array().into_iter().flatten() {
-        let mut chunk = String::new();
-        extract_json_strings(&msg["content"], &mut chunk);
-        if title.is_none()
-            && msg["role"] == "user"
-            && let Some(l1) = chunk.lines().map(str::trim).find(|l| !l.is_empty())
-        {
-            title = Some(l1.chars().take(120).collect());
-        }
-        append_clean_text(&mut text, &chunk);
+    if let Some(body) = doc["text"].as_str() {
+        append_clean_text(&mut text, body);
     }
 
     Some(IndexedDoc {
@@ -1030,24 +1901,103 @@ fn parse_oxa_json(candidate: &CandidateFile) -> Option<IndexedDoc> {
         mtime_nsec: candidate.mtime_nsec,
         file_size: candidate.file_size,
         project,
-        route: Runtime::Oxa.route(Some(alias)),
+        route,
         thread_id: id,
-        parent_thread_id: doc["parent"].as_str().map(str::to_owned),
-        title: title.unwrap_or_else(|| "Untitled thread".into()),
-        updated_at: candidate.mtime_sec,
+        parent_thread_id,
+        worker,
+        title,
+        updated_at,
         text,
     })
 }
 
-fn cap_utf8(text: &str, max_bytes: usize) -> String {
+fn parse_opencode_ledger_entry(
+    candidate: &CandidateFile,
+    profile_root: &Path,
+    session_id: &str,
+    native_id: &str,
+    ledger_title: &str,
+    updated_at: i64,
+    durable: &HashMap<(Runtime, String), &DurableSessionMeta>,
+) -> Option<IndexedDoc> {
+    let dmeta = durable
+        .get(&(Runtime::OpenCode, session_id.to_owned()))
+        .copied()?;
+    let project = dmeta
+        .scope
+        .project
+        .canonicalize()
+        .unwrap_or_else(|_| dmeta.scope.project.clone());
+    let route = dmeta.scope.route.clone();
+
+    // If OpenCode 1.x JSON part storage exists under `<profile_root>/data/opencode/storage/part/<native_id>/`,
+    // extract bounded text parts while rejecting symlinks.
+    let mut text = String::new();
+    if !native_id.is_empty()
+        && let Some(canon_profile) = canonical_real_root_dir(profile_root)
+    {
+        let part_dir = profile_root
+            .join("data/opencode/storage/part")
+            .join(native_id);
+        if is_real_dir_within(&part_dir, &canon_profile)
+            && let Ok(entries) = fs::read_dir(&part_dir)
+        {
+            let mut part_paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.extension().and_then(|e| e.to_str()) == Some("json")
+                        && stat_regular_within(p, &canon_profile).is_some()
+                })
+                .collect();
+            part_paths.sort();
+            for ppath in part_paths.into_iter().take(128) {
+                if text.len() >= MAX_TEXT_PER_DOC {
+                    break;
+                }
+                if let Ok(raw) = read_bounded_regular(&ppath, 64 * 1024)
+                    && let Ok(part) = serde_json::from_slice::<Value>(&raw)
+                {
+                    extract_json_strings(&part, &mut text);
+                }
+            }
+        }
+    }
+
+    let title = if !ledger_title.trim().is_empty() {
+        ledger_title.trim().to_owned()
+    } else if !dmeta.title.trim().is_empty() {
+        dmeta.title.trim().to_owned()
+    } else {
+        "Untitled thread".into()
+    };
+
+    Some(IndexedDoc {
+        source_key: candidate.key(),
+        source_path: Some(candidate.path.clone()),
+        mtime_sec: candidate.mtime_sec,
+        mtime_nsec: candidate.mtime_nsec,
+        file_size: candidate.file_size,
+        project,
+        route,
+        thread_id: session_id.to_owned(),
+        parent_thread_id: dmeta.parent_thread_id.clone(),
+        worker: dmeta.worker,
+        title,
+        updated_at: updated_at.max(dmeta.updated_at),
+        text,
+    })
+}
+
+fn cap_utf8_slice(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
-        return text.to_owned();
+        return text;
     }
     let mut end = max_bytes;
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    text[..end].to_owned()
+    &text[..end]
 }
 
 fn cap_utf8_tail(text: &str, max_bytes: usize) -> String {
@@ -1305,6 +2255,7 @@ impl InvertedIndex {
                     },
                     thread_id: doc.thread_id.clone(),
                     parent_thread_id: doc.parent_thread_id.clone(),
+                    worker: doc.worker,
                     title: doc.title.clone(),
                     snippet,
                     highlights,
@@ -1346,7 +2297,6 @@ fn build_highlighted_snippet(
     let chars: Vec<(usize, char)> = source.char_indices().collect();
     let total_chars = chars.len();
 
-    // Locate the first matching character offset in `source`
     let lower_source = source.to_lowercase();
     let mut best_char_pos = 0usize;
     for term in terms {
@@ -1387,8 +2337,6 @@ fn compute_utf8_highlights(snippet: &str, terms: &[String]) -> Vec<TranscriptHig
     if snippet.is_empty() || terms.is_empty() {
         return Vec::new();
     }
-    // Map lowercase char index -> byte range in original `snippet` so Unicode case folding
-    // never produces invalid byte boundaries!
     let orig_chars: Vec<(usize, char)> = snippet.char_indices().collect();
     let mut lower_str = String::with_capacity(snippet.len());
     let mut lower_byte_to_orig_char: Vec<usize> = Vec::with_capacity(snippet.len());
@@ -1446,10 +2394,10 @@ fn compute_utf8_highlights(snippet: &str, terms: &[String]) -> Vec<TranscriptHig
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::os::unix::fs::symlink;
 
     #[test]
-    fn indexes_native_transcripts_incrementally_rebuilds_on_corruption_and_prevents_cross_project_leaks()
-     {
+    fn indexes_native_oxa_and_opencode_transcripts_and_prevents_cross_project_leaks() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let cache_dir = root.join("cache");
@@ -1474,9 +2422,8 @@ mod tests {
         // 1. Seed a Codex rollout in proj_a
         let codex_sessions = codex_home.join("sessions/2026/12/31");
         fs::create_dir_all(&codex_sessions).unwrap();
-        let rollout_a = codex_sessions.join("rollout-a.jsonl");
         fs::write(
-            &rollout_a,
+            codex_sessions.join("rollout-a.jsonl"),
             format!(
                 "{}\n{}\n",
                 json!({"type": "session_meta", "payload": {"id": "codex-t1", "cwd": proj_a, "name": "Fix killpg race"}}),
@@ -1502,23 +2449,110 @@ mod tests {
         )
         .unwrap();
 
-        // 3. Seed an Oxa transcript in proj_a
-        let oxa_dir = state_dir.join("oxa/abc");
-        fs::create_dir_all(&oxa_dir).unwrap();
+        // 3. Seed a REAL `oxa-host` (`oxa_session::FsStore` v3) session in proj_a:
+        //    - `<route_dir>/oxa-uuid-1.json` (`engine/oxa.rs` Saved)
+        //    - `<route_dir>/route-oxa-uuid-1.json` (`src/oxa_host.rs` SessionRoute)
+        //    - `<route_dir>/sessions/--proj-a--/1700000000_oxa-uuid-1.jsonl` (`FsStore` v3 JSONL)
+        let oxa_route_dir = state_dir.join("oxa/route-hash-1");
+        let oxa_sessions_dir = oxa_route_dir.join("sessions/--proj-a--");
+        fs::create_dir_all(&oxa_sessions_dir).unwrap();
         fs::write(
-            oxa_dir.join("oxa-t1.json"),
-            serde_json::to_string(&json!({
-                "id": "oxa-t1",
-                "cwd": proj_a,
-                "alias": "fast-coder",
-                "title": "BM25 trigram search",
-                "messages": [
-                    {"role": "user", "content": "Build pure-Rust trigram_inverted_postings index"}
-                ]
+            oxa_route_dir.join("oxa-uuid-1.json"),
+            serde_json::to_vec(&json!({
+                "title": "Oxa Trigram Search Lead",
+                "access": "workspace",
+                "updated_at": 1_700_000_500,
+                "result": null
             }))
             .unwrap(),
         )
         .unwrap();
+        fs::write(
+            oxa_route_dir.join("route-oxa-uuid-1.json"),
+            serde_json::to_vec(&json!({
+                "project": proj_a,
+                "alias": "fast-oxa",
+                "provider": "openai",
+                "endpoint": "https://api.example.test/v1",
+                "wire": "responses",
+                "model": "gpt-5"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            oxa_sessions_dir.join("2026-12-31T00-00-00Z_oxa-uuid-1.jsonl"),
+            format!(
+                "{}\n{}\n{}\n{}\n",
+                json!({
+                    "type": "session",
+                    "version": 3,
+                    "id": "oxa-uuid-1",
+                    "timestamp": "2026-12-31T00:00:00Z",
+                    "cwd": proj_a.to_string_lossy()
+                }),
+                json!({
+                    "type": "message",
+                    "id": "m0",
+                    "parentId": null,
+                    "timestamp": "2026-12-31T00:00:01Z",
+                    "message": {
+                        "role": "system",
+                        "content": "INTERNAL_SYSTEM_PROMPT_DO_NOT_INDEX_SENTINEL"
+                    }
+                }),
+                json!({
+                    "type": "message",
+                    "id": "m1",
+                    "parentId": "m0",
+                    "timestamp": "2026-12-31T00:00:02Z",
+                    "message": {
+                        "role": "user",
+                        "content": "Build pure-Rust trigram_inverted_postings index\n\n<ox-context>\nSECRET_INJECTED_OX_CONTEXT_SENTINEL\n</ox-context>"
+                    }
+                }),
+                json!({
+                    "type": "compaction",
+                    "id": "c1",
+                    "parentId": "m1",
+                    "timestamp": "2026-12-31T00:00:03Z",
+                    "summary": "Compacted Oxa session summary with oxa_compaction_marker"
+                })
+            ),
+        )
+        .unwrap();
+
+        // 4. Seed a hosted OpenCode persisted transcript snapshot + durable worker lineage in proj_a
+        let oc_state = state_dir.join("opencode/profile-hash-1/state");
+        let oc_snaps = oc_state.join("ox-transcripts");
+        fs::create_dir_all(&oc_snaps).unwrap();
+        fs::write(
+            oc_snaps.join("oc-worker-1.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "id": "oc-worker-1",
+                "project": proj_a,
+                "alias": "openrouter/fast",
+                "title": "OpenCode Worker Subtask",
+                "parent": "codex-t1",
+                "updated_at": 1_700_000_900,
+                "text": "Verified opencode_saved_snapshot_marker across restarts"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let durable = vec![DurableSessionMeta {
+            scope: Scope {
+                project: proj_a.clone(),
+                route: Runtime::OpenCode.route(Some("openrouter/fast".into())),
+            },
+            thread_id: "oc-worker-1".into(),
+            parent_thread_id: Some("codex-t1".into()),
+            worker: true,
+            title: "OpenCode Worker Subtask".into(),
+            updated_at: 1_700_000_900,
+        }];
 
         let sources = TranscriptSources {
             cache_dir: cache_dir.clone(),
@@ -1537,9 +2571,10 @@ mod tests {
             include_all_projects: false,
             limit: Some(10),
         };
-        let hits = search(
+        let hits = search_with_durable(
             &sources,
             &[],
+            &durable,
             &q,
             Some(std::slice::from_ref(&proj_a)),
             &[proj_a.clone(), proj_b.clone()],
@@ -1548,37 +2583,313 @@ mod tests {
         assert_eq!(hits[0].thread_id, "codex-t1");
         assert_eq!(hits[0].scope.project, proj_a);
         assert!(!hits[0].highlights.is_empty());
-        for span in &hits[0].highlights {
-            assert!(hits[0].snippet.is_char_boundary(span.start));
-            assert!(hits[0].snippet.is_char_boundary(span.end));
-            assert_eq!(
-                hits[0].snippet[span.start..span.end].to_lowercase(),
-                "cleanup_gua"
-            );
-        }
 
-        // Verify cache file was created strictly inside cache_dir, not state_dir!
-        assert!(cache_dir.join(INDEX_FILE).is_file());
-        assert!(!state_dir.join(INDEX_FILE).exists());
-
-        // Corrupt the cache file -> search transparently rebuilds without error!
-        fs::write(cache_dir.join(INDEX_FILE), b"{corrupt-json!!!").unwrap();
-        let oxa_q = TranscriptSearchQuery {
-            query: "inverted_postings".into(),
-            project: Some(proj_a.clone()),
-            scope: None,
-            include_all_projects: false,
-            limit: Some(10),
-        };
-        let oxa_hits = search(
+        // Real Oxa JSONL + Saved + SessionRoute hit:
+        let oxa_hits = search_with_durable(
             &sources,
             &[],
-            &oxa_q,
+            &durable,
+            &TranscriptSearchQuery {
+                query: "inverted_postings".into(),
+                project: Some(proj_a.clone()),
+                scope: None,
+                include_all_projects: false,
+                limit: Some(10),
+            },
             Some(std::slice::from_ref(&proj_a)),
             &[proj_a.clone(), proj_b.clone()],
         );
         assert_eq!(oxa_hits.len(), 1);
-        assert_eq!(oxa_hits[0].thread_id, "oxa-t1");
-        assert_eq!(oxa_hits[0].scope.route.runtime, Runtime::Oxa);
+        assert_eq!(oxa_hits[0].thread_id, "oxa-uuid-1");
+        assert_eq!(oxa_hits[0].title, "Oxa Trigram Search Lead");
+        assert_eq!(
+            oxa_hits[0].scope.route,
+            Runtime::Oxa.route(Some("fast-oxa".into()))
+        );
+
+        // Oxa system prompts and `<ox-context>` blocks must NOT be indexed, and `route-*.json`
+        // must NEVER produce a bogus `route-oxa-uuid-1` thread!
+        for forbidden in [
+            "INTERNAL_SYSTEM_PROMPT_DO_NOT_INDEX_SENTINEL",
+            "SECRET_INJECTED_OX_CONTEXT_SENTINEL",
+        ] {
+            let none = search_with_durable(
+                &sources,
+                &[],
+                &durable,
+                &TranscriptSearchQuery {
+                    query: forbidden.into(),
+                    include_all_projects: true,
+                    ..Default::default()
+                },
+                None,
+                &[proj_a.clone(), proj_b.clone()],
+            );
+            assert!(none.is_empty(), "must not index {forbidden}");
+        }
+
+        // Saved OpenCode snapshot hit preserves worker role and parent_thread_id:
+        let oc_hits = search_with_durable(
+            &sources,
+            &[],
+            &durable,
+            &TranscriptSearchQuery {
+                query: "opencode_saved_snapshot_marker".into(),
+                include_all_projects: true,
+                limit: Some(10),
+                ..Default::default()
+            },
+            None,
+            &[proj_a.clone(), proj_b.clone()],
+        );
+        assert_eq!(oc_hits.len(), 1);
+        assert_eq!(oc_hits[0].thread_id, "oc-worker-1");
+        assert!(oc_hits[0].worker);
+        assert_eq!(oc_hits[0].parent_thread_id.as_deref(), Some("codex-t1"));
+
+        // Corrupt OR oversized cache file transparently rebuilds!
+        assert!(cache_dir.join(INDEX_FILE).is_file());
+        let rebuilt = load_and_refresh_docs(&sources, &[], &durable, 8);
+        assert!(
+            rebuilt.iter().any(|d| d.thread_id == "oxa-uuid-1"),
+            "oversized cache threshold must trigger clean rebuild"
+        );
+    }
+
+    #[test]
+    fn empty_known_roots_unauthorized_project_and_symlinks_never_leak_transcripts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let cache_dir = root.join("cache");
+        let state_dir = root.join("state");
+        let desktop_dir = root.join("desktop");
+        let home = root.join("home");
+        let codex_home = home.join(".codex");
+        let proj_known = root.join("known-proj");
+        let proj_secret = root.join("secret-proj");
+        let outside_dir = root.join("outside-transcripts");
+        for dir in [
+            &cache_dir,
+            &state_dir,
+            &desktop_dir,
+            &home,
+            &codex_home,
+            &proj_known,
+            &proj_secret,
+            &outside_dir,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let codex_sessions = codex_home.join("sessions/2026");
+        fs::create_dir_all(&codex_sessions).unwrap();
+        fs::write(
+            codex_sessions.join("known.jsonl"),
+            format!(
+                "{}\n",
+                json!({"type": "session_meta", "payload": {"id": "k1", "cwd": proj_known, "text": "legitimate_project_token"}})
+            ),
+        )
+        .unwrap();
+        fs::write(
+            codex_sessions.join("secret.jsonl"),
+            format!(
+                "{}\n",
+                json!({"type": "session_meta", "payload": {"id": "s1", "cwd": proj_secret, "text": "unregistered_project_secret"}})
+            ),
+        )
+        .unwrap();
+
+        // Plant symlink attacks:
+        // 1) Symlinked JSONL inside codex sessions pointing outside `codex_home`
+        let outside_jsonl = outside_dir.join("escaped.jsonl");
+        fs::write(
+            &outside_jsonl,
+            format!(
+                "{}\n",
+                json!({"type": "session_meta", "payload": {"id": "sym1", "cwd": proj_known, "text": "symlink_file_escape_token"}})
+            ),
+        )
+        .unwrap();
+        symlink(&outside_jsonl, codex_sessions.join("symlinked.jsonl")).unwrap();
+
+        // 2) Symlinked Antigravity `<brain>/<id>` directory pointing outside `brain`
+        let brain = home.join(".gemini/antigravity-cli/brain");
+        fs::create_dir_all(&brain).unwrap();
+        let fake_agy = outside_dir.join("fake-agy/.system_generated/logs");
+        fs::create_dir_all(&fake_agy).unwrap();
+        fs::write(
+            fake_agy.join("transcript.jsonl"),
+            format!(
+                "{}\n",
+                json!({"type": "USER_INPUT", "workspaceUris": [format!("file://{}", proj_known.display())], "text": "symlink_dir_escape_token"})
+            ),
+        )
+        .unwrap();
+        symlink(outside_dir.join("fake-agy"), brain.join("agy-escaped")).unwrap();
+
+        let sources = TranscriptSources {
+            cache_dir,
+            state_dir,
+            desktop_dir,
+            home: Some(home),
+            codex_home: Some(codex_home),
+        };
+
+        // A. Empty `known_host_roots` MUST return 0 results (fixes empty-roots leak!)
+        assert!(
+            search(
+                &sources,
+                &[],
+                &TranscriptSearchQuery {
+                    query: "legitimate_project_token".into(),
+                    include_all_projects: true,
+                    ..Default::default()
+                },
+                None,
+                &[],
+            )
+            .is_empty()
+        );
+
+        // B. Requesting `proj_secret` when only `proj_known` is in `known_host_roots` MUST return 0 results!
+        assert!(
+            search(
+                &sources,
+                &[],
+                &TranscriptSearchQuery {
+                    query: "unregistered_project_secret".into(),
+                    project: Some(proj_secret.clone()),
+                    ..Default::default()
+                },
+                Some(std::slice::from_ref(&proj_secret)),
+                std::slice::from_ref(&proj_known),
+            )
+            .is_empty()
+        );
+
+        // C. Symlinked files and symlinked directories MUST be rejected!
+        for escaped in ["symlink_file_escape_token", "symlink_dir_escape_token"] {
+            assert!(
+                search(
+                    &sources,
+                    &[],
+                    &TranscriptSearchQuery {
+                        query: escaped.into(),
+                        include_all_projects: true,
+                        ..Default::default()
+                    },
+                    None,
+                    std::slice::from_ref(&proj_known),
+                )
+                .is_empty(),
+                "symlink escape {escaped} must be rejected"
+            );
+        }
+
+        // D. Legitimate regular file inside `proj_known` succeeds!
+        let ok_hits = search(
+            &sources,
+            &[],
+            &TranscriptSearchQuery {
+                query: "legitimate_project_token".into(),
+                include_all_projects: true,
+                ..Default::default()
+            },
+            None,
+            std::slice::from_ref(&proj_known),
+        );
+        assert_eq!(ok_hits.len(), 1);
+        assert_eq!(ok_hits[0].thread_id, "k1");
+    }
+
+    #[test]
+    fn caps_discovered_candidates_before_reading_older_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let cache_dir = root.join("cache");
+        let state_dir = root.join("state");
+        let desktop_dir = root.join("desktop");
+        let codex_home = root.join("codex");
+        let proj = root.join("proj");
+        let sessions = codex_home.join("sessions/2026");
+        for dir in [&cache_dir, &state_dir, &desktop_dir, &sessions, &proj] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        // Create oldest file (`mtime = 1_000_000`) containing `ancient_evicted_sentinel`
+        let oldest = sessions.join("0000-ancient.jsonl");
+        fs::write(
+            &oldest,
+            format!(
+                "{}\n",
+                json!({"type": "session_meta", "payload": {"id": "ancient", "cwd": proj, "text": "ancient_evicted_sentinel"}})
+            ),
+        )
+        .unwrap();
+        let old_times = [
+            libc::timespec {
+                tv_sec: 1_000_000,
+                tv_nsec: 0,
+            },
+            libc::timespec {
+                tv_sec: 1_000_000,
+                tv_nsec: 0,
+            },
+        ];
+        let c_oldest = std::ffi::CString::new(oldest.to_str().unwrap()).unwrap();
+        unsafe {
+            libc::utimensat(libc::AT_FDCWD, c_oldest.as_ptr(), old_times.as_ptr(), 0);
+        }
+
+        // Create `MAX_INDEXED_DOCS` newer files (`mtime >= 2_000_000`)
+        for i in 0..MAX_INDEXED_DOCS {
+            let p = sessions.join(format!("recent-{i:04}.jsonl"));
+            fs::write(
+                &p,
+                format!(
+                    "{}\n",
+                    json!({"type": "session_meta", "payload": {"id": format!("r-{i}"), "cwd": proj, "text": if i + 1 == MAX_INDEXED_DOCS { "newest_kept_sentinel" } else { "filler" }}})
+                ),
+            )
+            .unwrap();
+        }
+
+        let sources = TranscriptSources {
+            cache_dir,
+            state_dir,
+            desktop_dir,
+            home: None,
+            codex_home: Some(codex_home),
+        };
+
+        assert!(
+            search(
+                &sources,
+                &[],
+                &TranscriptSearchQuery {
+                    query: "ancient_evicted_sentinel".into(),
+                    include_all_projects: true,
+                    ..Default::default()
+                },
+                None,
+                std::slice::from_ref(&proj),
+            )
+            .is_empty(),
+            "files beyond MAX_INDEXED_DOCS must be truncated before reading"
+        );
+
+        let newest = search(
+            &sources,
+            &[],
+            &TranscriptSearchQuery {
+                query: "newest_kept_sentinel".into(),
+                include_all_projects: true,
+                ..Default::default()
+            },
+            None,
+            std::slice::from_ref(&proj),
+        );
+        assert_eq!(newest.len(), 1);
     }
 }

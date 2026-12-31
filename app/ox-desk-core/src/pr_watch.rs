@@ -33,19 +33,79 @@ pub struct PrWatchSpec {
     pub reset_wakes: bool,
 }
 
+/// Validate a strict `owner/repo` slug (`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`),
+/// forbidding leading `-`, `.` or `..` segments, `..` traversal, and extra slashes.
+pub fn is_valid_github_repo(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.contains("..") {
+        return false;
+    }
+    let Some((owner, repo)) = trimmed.split_once('/') else {
+        return false;
+    };
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && !part.starts_with('-')
+            && !part.contains('/')
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    };
+    valid_part(owner) && valid_part(repo)
+}
+
+/// Validate a pull request selector (`123`, `#123`, `owner/repo#123`, PR URL, or safe Git branch name),
+/// forbidding leading `-`, `..`, `0` PR numbers, whitespace, and control characters.
+pub fn is_valid_pr_selector(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.starts_with('-')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    if let Some(num) = trimmed.strip_prefix('#') {
+        return num.parse::<u64>().is_ok_and(|n| n > 0);
+    }
+    if let Some(after_scheme) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        let path_part = after_scheme
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('/');
+        let parts: Vec<&str> = path_part.split('/').collect();
+        // `<host>/<owner>/<repo>/pull/<number>`
+        if parts.len() != 5 || parts[0].is_empty() || parts[3] != "pull" {
+            return false;
+        }
+        let repo_slug = format!("{}/{}", parts[1], parts[2]);
+        return is_valid_github_repo(&repo_slug) && parts[4].parse::<u64>().is_ok_and(|n| n > 0);
+    }
+    if let Some((repo_part, num_part)) = trimmed.split_once('#') {
+        return is_valid_github_repo(repo_part) && num_part.parse::<u64>().is_ok_and(|n| n > 0);
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return trimmed.parse::<u64>().is_ok_and(|n| n > 0);
+    }
+    // Safe Git branch name
+    trimmed.len() <= 256
+        && !trimmed.contains("@{")
+        && !trimmed
+            .chars()
+            .any(|c| matches!(c, '\\' | ':' | '?' | '*' | '[' | '~' | '^'))
+}
+
 impl PrWatchSpec {
     pub fn is_valid(&self) -> bool {
-        let ok_str = |opt: &Option<String>, max_len: usize| {
-            opt.as_ref().is_none_or(|s| {
-                let trimmed = s.trim();
-                !trimmed.is_empty()
-                    && trimmed.len() <= max_len
-                    && !trimmed.starts_with('-')
-                    && !trimmed.chars().any(char::is_control)
-            })
-        };
-        ok_str(&self.pr, 512)
-            && ok_str(&self.repo, 256)
+        self.pr.as_deref().is_none_or(is_valid_pr_selector)
+            && self.repo.as_deref().is_none_or(is_valid_github_repo)
             && self
                 .interval_secs
                 .is_none_or(|secs| (MIN_INTERVAL_SECS..=MAX_INTERVAL_SECS).contains(&secs))

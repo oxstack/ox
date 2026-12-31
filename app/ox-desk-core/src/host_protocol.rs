@@ -333,6 +333,8 @@ pub enum Client {
         approved_hooks: Vec<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         skip_hooks: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_id: Option<String>,
     },
     /// Every Git worktree of `project`'s repository, with what each one holds. Send only
     /// to a host that lists `WORKTREES`. Answered by `Server::Worktrees`.
@@ -354,6 +356,8 @@ pub enum Client {
         approved_hooks: Vec<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         skip_hooks: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_id: Option<String>,
     },
     /// Execute a repository `[actions.<name>]` task configured in `codeox.toml`.
     /// Send only to a host that lists `PROJECT_ACTIONS_CAPABILITY`.
@@ -790,6 +794,8 @@ pub struct RepoActionView {
     pub host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
     pub sha256: String,
     #[serde(default)]
     pub approved: bool,
@@ -814,6 +820,8 @@ pub struct WorktreeHooksView {
     pub setup: Vec<WorktreeHookView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cleanup: Vec<WorktreeHookView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
 }
 
 /// Which worktree lifecycle operation triggered an unapproved hook gate.

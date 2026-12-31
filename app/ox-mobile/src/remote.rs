@@ -699,6 +699,37 @@ pub(crate) enum WorktreeRemoveOutcome {
     ApprovalRequired(Vec<ox_desk_core::host_protocol::HookApprovalPrompt>),
 }
 
+pub(crate) fn new_worktree_operation_id() -> String {
+    match (getrandom::u64(), getrandom::u64()) {
+        (Ok(hi), Ok(lo)) => format!("op-{hi:016x}{lo:016x}"),
+        _ => format!(
+            "op-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ),
+    }
+}
+
+fn is_interrupted_worktree_transport(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    ) || {
+        let lower = err.to_string().to_ascii_lowercase();
+        lower.contains("timed out")
+            || lower.contains("connection reset")
+            || lower.contains("unexpected eof")
+            || lower.contains("broken pipe")
+    }
+}
+
 /// Ask the paired host for a Git worktree of `project`, started from its committed
 /// `HEAD`. The path it returns is an ordinary checkout for the next subscribe.
 #[allow(dead_code)]
@@ -707,7 +738,8 @@ pub(crate) fn new_worktree(
     project: PathBuf,
     name: Option<String>,
 ) -> io::Result<PathBuf> {
-    match new_worktree_with_hooks(client, project, name, Vec::new(), false)? {
+    let op_id = new_worktree_operation_id();
+    match new_worktree_with_hooks(client, project, name, Vec::new(), false, Some(op_id))? {
         WorktreeCreateOutcome::Created(path) => Ok(path),
         WorktreeCreateOutcome::ApprovalRequired(hooks) => {
             let first = hooks
@@ -727,6 +759,7 @@ pub(crate) fn new_worktree_with_hooks(
     name: Option<String>,
     approved_hooks: Vec<String>,
     skip_hooks: bool,
+    operation_id: Option<String>,
 ) -> io::Result<WorktreeCreateOutcome> {
     let mut link = Link::open(&client)?;
     if !link.directory.support.worktrees {
@@ -744,22 +777,34 @@ pub(crate) fn new_worktree_with_hooks(
             name,
             approved_hooks,
             skip_hooks,
+            operation_id,
         },
     )?;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        match read_frame_until(&mut link, deadline)? {
-            Server::Worktree { id: got, path, .. } if got == id => {
-                return Ok(WorktreeCreateOutcome::Created(path));
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let rpc_res = loop {
+        match read_frame_until(&mut link, deadline) {
+            Ok(Server::Worktree { id: got, path, .. }) if got == id => {
+                break Ok(WorktreeCreateOutcome::Created(path));
             }
-            Server::WorktreeHookApprovalRequired { id: got, hooks, .. } if got == id => {
-                return Ok(WorktreeCreateOutcome::ApprovalRequired(hooks));
+            Ok(Server::WorktreeHookApprovalRequired { id: got, hooks, .. }) if got == id => {
+                break Ok(WorktreeCreateOutcome::ApprovalRequired(hooks));
             }
-            Server::Error { id: got, message } if got.as_deref().is_none_or(|got| got == id) => {
-                return Err(io::Error::other(message));
+            Ok(Server::Error { id: got, message })
+                if got.as_deref().is_none_or(|got| got == id) =>
+            {
+                break Err(io::Error::other(message));
             }
-            _ => {}
+            Ok(_) => {}
+            Err(err) => break Err(err),
         }
+    };
+    match rpc_res {
+        Ok(outcome) => Ok(outcome),
+        Err(err) if is_interrupted_worktree_transport(&err) => Err(io::Error::new(
+            err.kind(),
+            "Connection interrupted while creating the worktree (setup hooks may still be running on the host). Check the project's Worktrees list before starting another.",
+        )),
+        Err(err) => Err(err),
     }
 }
 
@@ -794,7 +839,9 @@ pub(crate) fn remove_worktree(
     path: PathBuf,
     force: bool,
 ) -> io::Result<()> {
-    match remove_worktree_with_hooks(client, project, path, force, Vec::new(), false)? {
+    let op_id = new_worktree_operation_id();
+    match remove_worktree_with_hooks(client, project, path, force, Vec::new(), false, Some(op_id))?
+    {
         WorktreeRemoveOutcome::Removed => Ok(()),
         WorktreeRemoveOutcome::ApprovalRequired(hooks) => {
             let first = hooks
@@ -815,6 +862,7 @@ pub(crate) fn remove_worktree_with_hooks(
     force: bool,
     approved_hooks: Vec<String>,
     skip_hooks: bool,
+    operation_id: Option<String>,
 ) -> io::Result<WorktreeRemoveOutcome> {
     let mut link = Link::open(&client)?;
     if !link.directory.support.worktrees {
@@ -824,6 +872,8 @@ pub(crate) fn remove_worktree_with_hooks(
         ));
     }
     let id = request_id("mobile-worktree-remove")?;
+    let reconcile_project = project.clone();
+    let reconcile_path = path.clone();
     write_frame(
         &mut link.socket,
         &Client::RemoveWorktree {
@@ -833,22 +883,41 @@ pub(crate) fn remove_worktree_with_hooks(
             force,
             approved_hooks,
             skip_hooks,
+            operation_id,
         },
     )?;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        match read_frame_until(&mut link, deadline)? {
-            Server::WorktreeRemoved { id: got, .. } if got == id => {
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let rpc_res = loop {
+        match read_frame_until(&mut link, deadline) {
+            Ok(Server::WorktreeRemoved { id: got, .. }) if got == id => {
+                break Ok(WorktreeRemoveOutcome::Removed);
+            }
+            Ok(Server::WorktreeHookApprovalRequired { id: got, hooks, .. }) if got == id => {
+                break Ok(WorktreeRemoveOutcome::ApprovalRequired(hooks));
+            }
+            Ok(Server::Error { id: got, message })
+                if got.as_deref().is_none_or(|got| got == id) =>
+            {
+                break Err(io::Error::other(message));
+            }
+            Ok(_) => {}
+            Err(err) => break Err(err),
+        }
+    };
+    match rpc_res {
+        Ok(outcome) => Ok(outcome),
+        Err(err) if is_interrupted_worktree_transport(&err) => {
+            if let Ok(list) = worktrees(client, reconcile_project)
+                && !list.iter().any(|w| w.path == reconcile_path)
+            {
                 return Ok(WorktreeRemoveOutcome::Removed);
             }
-            Server::WorktreeHookApprovalRequired { id: got, hooks, .. } if got == id => {
-                return Ok(WorktreeRemoveOutcome::ApprovalRequired(hooks));
-            }
-            Server::Error { id: got, message } if got.as_deref().is_none_or(|got| got == id) => {
-                return Err(io::Error::other(message));
-            }
-            _ => {}
+            Err(io::Error::new(
+                err.kind(),
+                "Connection interrupted while removing the worktree — its state on the host is uncertain. Refresh Worktrees before retrying.",
+            ))
         }
+        Err(err) => Err(err),
     }
 }
 
@@ -882,7 +951,7 @@ pub(crate) fn run_project_action(
             automatic,
             approved_sha256: approved_sha256.clone(),
         };
-        link.request_with_timeout(&frame, &id, Duration::from_secs(125), |frame| match frame {
+        link.request_with_timeout(&frame, &id, Duration::from_secs(300), |frame| match frame {
             Server::ProjectActionResult { outcome, .. } => Some(Ok(outcome)),
             Server::Error { message, .. } => Some(Err(io::Error::other(message))),
             _ => None,

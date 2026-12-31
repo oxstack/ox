@@ -2262,6 +2262,12 @@
                 "null"
               ]
             },
+            "operation_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "project": {
               "type": "string"
             },
@@ -2317,6 +2323,12 @@
             },
             "id": {
               "type": "string"
+            },
+            "operation_id": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "path": {
               "type": "string"
@@ -5098,6 +5110,14 @@
         },
         "sha256": {
           "type": "string"
+        },
+        "timeout_seconds": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [
@@ -7240,6 +7260,9 @@
           "default": 0,
           "format": "int64",
           "type": "integer"
+        },
+        "worker": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -7544,6 +7567,14 @@
             "$ref": "#/$defs/WorktreeHookView"
           },
           "type": "array"
+        },
+        "timeout_seconds": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "type": "object"

@@ -1299,6 +1299,7 @@ label = "Run quick checks"
 command = ["cargo", "test", "--lib"]
 cwd = "."
 description = "Fast library unit tests"
+timeout_seconds = 180
 
 [actions.lint-gpu]
 label = "GPU lint"
@@ -1308,25 +1309,31 @@ host = "label:gpu"
 [worktrees]
 setup = ["./scripts/setup-worktree.sh"]
 cleanup = ["rm -rf .cache/tmp"]
+timeout_seconds = 300
 ```
 
 - `[actions.<name>]` supports `command` (shell string or argv array), optional
   `label`, optional workspace-contained relative `cwd`, optional `host`
-  selector (`"local"`, host name/ID, or `"label:<tag>"`), and optional
-  `description`. Actions appear in the OX Desktop workspace header (**Actions**
-  menu) and Command Cabinet (`Cmd/Ctrl+K`), and in the OX Mobile Project Hub.
+  selector (`"local"`, host name/ID, or `"label:<tag>"`), optional
+  `description`, and optional `timeout_seconds` (`60` by default; `0` disables
+  the deadline while still cancelling cleanly when the host stops). Actions
+  appear in the OX Desktop workspace header (**Actions** menu) and Command
+  Cabinet (`Cmd/Ctrl+K`), and in the OX Mobile Project Hub.
 - `[worktrees]` `setup` and `cleanup` commands run in isolated process groups
-  with bounded timeouts and `OX_WORKTREE_PATH` and `OX_REPO_ROOT` set in their
-  environment.
-- **SHA-256 content approval:** Before running any `[worktrees]` hook (or an
-  automatically triggered repository script), `ox-host` hashes the command and
-  any referenced workspace script file with SHA-256 and requires explicit
-  per-repository per-digest operator approval (stored in
-  `approved-hooks-v1.json`). Editing a script changes its SHA-256 digest and
-  invalidates the prior approval automatically. To trust repository worktree
-  hooks on a machine without per-digest prompts, enable **Settings → HOST &
-  FLEET → Hosts → Repository hooks** (`trust_repo_worktree_hooks = true`
-  under `[host]` in the host's `codeox.toml`, or `OX_TRUST_REPO_WORKTREE_HOOKS=1`).
+  with `OX_WORKTREE_PATH` and `OX_REPO_ROOT` set in their environment. Set
+  `timeout_seconds` under `[worktrees]` (or `hook_timeout_seconds` under
+  `[host]` in the host's `codeox.toml`, or `OX_HOOK_TIMEOUT_SECONDS` in the
+  host environment; `0` disables the deadline) when hooks run longer builds or
+  dependency steps than the 60-second default.
+- **SHA-256 content approval:** Before running any `[worktrees]` hook or
+  `[actions.<name>]` command, `ox-host` hashes the command and any referenced
+  workspace script file with SHA-256 and requires explicit per-repository,
+  per-kind, per-digest operator approval (stored in `approved-hooks-v1.json`).
+  Editing a script changes its SHA-256 digest and invalidates the prior
+  approval automatically. To trust repository hooks and actions on a machine
+  without per-digest prompts, enable **Settings → HOST & FLEET → Hosts →
+  Repository hooks** (`trust_repo_worktree_hooks = true` under `[host]` in the
+  host's `codeox.toml`, or `OX_TRUST_REPO_WORKTREE_HOOKS=1`).
 
 ### Watch a pull request from a session
 
@@ -1352,12 +1359,16 @@ the `watch_ox_pr`, `unwatch_ox_pr`, and `list_ox_pr_watches` MCP tools:
 
 On hosts advertising `transcript_search`, `ox-host` maintains a derived
 pure-Rust Trigram + BM25 full-text index in its cache directory
-(`transcript-index-v1.json`). Native `~/.codex`, `~/.claude`, Antigravity,
-OpenCode, and Oxa session files remain authoritative: deleting or corrupting
-the cache index rebuilds it incrementally using file `mtime` and byte size
-checks. Queries enforce strict workspace and project containment and surface
-matching thread titles, runtime badges, and highlighted snippets in OX Desktop's
-Command Cabinet (`Cmd/Ctrl+K`) and OX Mobile's **Activity** search.
+(`transcript-index-v2.json`). Native `~/.codex`, `~/.claude`, Antigravity, and
+Oxa session files plus hosted OpenCode session snapshots (`ox-transcripts`) and
+live session overlays remain authoritative (standalone OpenCode CLI SQLite
+sessions created outside `ox-host` become searchable once opened on the host):
+deleting, corrupting, or exceeding the cache size cap rebuilds the index
+incrementally using file `mtime` and byte size checks. Queries enforce strict
+workspace, symlink, and known-project containment and surface matching thread
+titles (preserving lead/worker hierarchy), runtime badges, and highlighted
+snippets in OX Desktop's Command Cabinet (`Cmd/Ctrl+K`) and OX Mobile's
+**Activity** search.
 
 ### Quota-reset auto-resume and prompt-cache idle compaction
 

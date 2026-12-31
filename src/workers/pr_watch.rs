@@ -92,15 +92,93 @@ pub(super) fn tools() -> Vec<Value> {
     ]
 }
 
-fn validate_clean_str(val: &Value, field: &str, max_len: usize) -> Result<String, String> {
+fn is_valid_github_repo(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.contains("..") {
+        return false;
+    }
+    let Some((owner, repo)) = trimmed.split_once('/') else {
+        return false;
+    };
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && !part.starts_with('-')
+            && !part.contains('/')
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    };
+    valid_part(owner) && valid_part(repo)
+}
+
+fn is_valid_pr_selector(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.starts_with('-')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    if let Some(num) = trimmed.strip_prefix('#') {
+        return num.parse::<u64>().is_ok_and(|n| n > 0);
+    }
+    if let Some(after_scheme) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        let path_part = after_scheme
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('/');
+        let parts: Vec<&str> = path_part.split('/').collect();
+        if parts.len() != 5 || parts[0].is_empty() || parts[3] != "pull" {
+            return false;
+        }
+        let repo_slug = format!("{}/{}", parts[1], parts[2]);
+        return is_valid_github_repo(&repo_slug) && parts[4].parse::<u64>().is_ok_and(|n| n > 0);
+    }
+    if let Some((repo_part, num_part)) = trimmed.split_once('#') {
+        return is_valid_github_repo(repo_part) && num_part.parse::<u64>().is_ok_and(|n| n > 0);
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return trimmed.parse::<u64>().is_ok_and(|n| n > 0);
+    }
+    trimmed.len() <= 256
+        && !trimmed.contains("@{")
+        && !trimmed
+            .chars()
+            .any(|c| matches!(c, '\\' | ':' | '?' | '*' | '[' | '~' | '^'))
+}
+
+fn validate_pr_arg(val: &Value) -> Result<String, String> {
     let s = val
         .as_str()
-        .ok_or_else(|| format!("{field} must be a string."))?
+        .ok_or_else(|| "pr must be a string.".to_owned())?
         .trim();
-    if s.is_empty() || s.len() > max_len || s.starts_with('-') || s.chars().any(char::is_control) {
-        return Err(format!(
-            "Provide a valid {field} of up to {max_len} characters without leading dashes."
-        ));
+    if !is_valid_pr_selector(s) {
+        return Err(
+            "Provide a valid pull request number, `#number`, `owner/repo#number`, PR URL, or branch name without leading dashes or `..`."
+                .into(),
+        );
+    }
+    Ok(s.to_owned())
+}
+
+fn validate_repo_arg(val: &Value) -> Result<String, String> {
+    let s = val
+        .as_str()
+        .ok_or_else(|| "repo must be a string.".to_owned())?
+        .trim();
+    if !is_valid_github_repo(s) {
+        return Err(
+            "Provide repo as `owner/repo` using `[A-Za-z0-9_.-]` without leading dashes or `..`."
+                .into(),
+        );
     }
     Ok(s.to_owned())
 }
@@ -127,10 +205,10 @@ pub(super) fn build_request(name: &str, args: Option<&Value>) -> Result<Value, S
             let mut req = serde_json::Map::new();
             req.insert("action".into(), json!("watch"));
             if let Some(v) = map.get("pr").filter(|v| !v.is_null()) {
-                req.insert("pr".into(), json!(validate_clean_str(v, "pr", 512)?));
+                req.insert("pr".into(), json!(validate_pr_arg(v)?));
             }
             if let Some(v) = map.get("repo").filter(|v| !v.is_null()) {
-                req.insert("repo".into(), json!(validate_clean_str(v, "repo", 256)?));
+                req.insert("repo".into(), json!(validate_repo_arg(v)?));
             }
             if let Some(v) = map.get("interval_secs").filter(|v| !v.is_null()) {
                 let secs = v

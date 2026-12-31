@@ -797,6 +797,25 @@ pub(crate) fn reserve_idle_update(store: &std::path::Path) -> io::Result<IdlePro
 /// Shown when the host is not up. Polls treat it as a quiet state, not an error.
 pub(crate) const HOST_NOT_RUNNING: &str = "Session host not running";
 
+fn is_interrupted_worktree_transport(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    ) || {
+        let lower = err.to_string().to_ascii_lowercase();
+        lower.contains("timed out")
+            || lower.contains("connection reset")
+            || lower.contains("unexpected eof")
+            || lower.contains("broken pipe")
+    }
+}
+
 /// Connects to a host that is already up and never starts one, so a background poll
 /// cannot revive a host the user stopped.
 fn connect_existing(paths: &Paths) -> io::Result<BufReader<UnixStream>> {
@@ -1173,12 +1192,14 @@ impl HostLink {
     }
     /// Make a Git worktree for one session of `project`, started from its committed
     /// `HEAD`. The checkout it returns is an ordinary project path from then on.
+    #[allow(dead_code)]
     pub(crate) fn new_worktree(
         &self,
         project: &std::path::Path,
         name: Option<&str>,
     ) -> io::Result<std::path::PathBuf> {
-        match self.new_worktree_with_hooks(project, name, Vec::new(), false)? {
+        let op_id = uuid::Uuid::new_v4().to_string();
+        match self.new_worktree_with_hooks(project, name, Vec::new(), false, Some(op_id))? {
             WorktreeCreateOutcome::Created(path) => Ok(path),
             WorktreeCreateOutcome::ApprovalRequired(prompts) => {
                 let first = prompts
@@ -1199,13 +1220,48 @@ impl HostLink {
         name: Option<&str>,
         approved_hooks: Vec<String>,
         skip_hooks: bool,
+        operation_id: Option<String>,
     ) -> io::Result<WorktreeCreateOutcome> {
-        if let Self::Remote(host) = self {
-            let name = name.map(str::to_owned);
-            return remote_read_project(host, project, move |link| {
-                if !link
-                    .hello
-                    .caps
+        let rpc_res =
+            if let Self::Remote(host) = self {
+                let name = name.map(str::to_owned);
+                let op_id = operation_id.clone();
+                remote_read_project(host, project, move |link| {
+                    if !link
+                        .hello
+                        .caps
+                        .iter()
+                        .any(|c| c == ox_desk_core::host_protocol::WORKTREES)
+                    {
+                        return Err(io::Error::other(
+                            "Update the host to start sessions in worktrees.",
+                        ));
+                    }
+                    let id = remote_request_id("desktop-new-worktree")?;
+                    let frame = Client::NewWorktree {
+                        id: id.clone(),
+                        project: project.into(),
+                        name: name.clone(),
+                        approved_hooks: approved_hooks.clone(),
+                        skip_hooks,
+                        operation_id: op_id.clone(),
+                    };
+                    link.request_with_timeout(&frame, &id, Duration::from_secs(300), |frame| {
+                        match frame {
+                            Server::Worktree { path, .. } => {
+                                Some(Ok(WorktreeCreateOutcome::Created(path)))
+                            }
+                            Server::WorktreeHookApprovalRequired { hooks, .. } => {
+                                Some(Ok(WorktreeCreateOutcome::ApprovalRequired(hooks)))
+                            }
+                            Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+                            _ => None,
+                        }
+                    })
+                })
+            } else {
+                let (mut input, mut stream, caps, _) = self.handshake()?;
+                if !caps
                     .iter()
                     .any(|c| c == ox_desk_core::host_protocol::WORKTREES)
                 {
@@ -1213,59 +1269,35 @@ impl HostLink {
                         "Update the host to start sessions in worktrees.",
                     ));
                 }
-                let id = remote_request_id("desktop-new-worktree")?;
-                let frame = Client::NewWorktree {
-                    id: id.clone(),
-                    project: project.into(),
-                    name: name.clone(),
-                    approved_hooks: approved_hooks.clone(),
-                    skip_hooks,
-                };
-                link.request_with_timeout(
-                    &frame,
-                    &id,
-                    Duration::from_secs(120),
-                    |frame| match frame {
-                        Server::Worktree { path, .. } => {
-                            Some(Ok(WorktreeCreateOutcome::Created(path)))
-                        }
-                        Server::WorktreeHookApprovalRequired { hooks, .. } => {
-                            Some(Ok(WorktreeCreateOutcome::ApprovalRequired(hooks)))
-                        }
-                        Server::Error { message, .. } => Some(Err(io::Error::other(message))),
-                        _ => None,
+                stream.set_read_timeout(Some(Duration::from_secs(300)))?;
+                write_frame(
+                    &mut stream,
+                    &Client::NewWorktree {
+                        id: "worktree".into(),
+                        project: project.into(),
+                        name: name.map(str::to_owned),
+                        approved_hooks,
+                        skip_hooks,
+                        operation_id,
                     },
-                )
-            });
-        }
-        let (mut input, mut stream, caps, _) = self.handshake()?;
-        if !caps
-            .iter()
-            .any(|c| c == ox_desk_core::host_protocol::WORKTREES)
-        {
-            return Err(io::Error::other(
-                "Update the host to start sessions in worktrees.",
-            ));
-        }
-        // Checking out a tree can take seconds on a large repository.
-        stream.set_read_timeout(Some(Duration::from_secs(120)))?;
-        write_frame(
-            &mut stream,
-            &Client::NewWorktree {
-                id: "worktree".into(),
-                project: project.into(),
-                name: name.map(str::to_owned),
-                approved_hooks,
-                skip_hooks,
-            },
-        )?;
-        match read_frame(&mut input)? {
-            Server::Worktree { path, .. } => Ok(WorktreeCreateOutcome::Created(path)),
-            Server::WorktreeHookApprovalRequired { hooks, .. } => {
-                Ok(WorktreeCreateOutcome::ApprovalRequired(hooks))
-            }
-            Server::Error { message, .. } => Err(io::Error::other(message)),
-            _ => Err(io::Error::other("The host did not make a worktree.")),
+                )?;
+                match read_frame(&mut input) {
+                    Ok(Server::Worktree { path, .. }) => Ok(WorktreeCreateOutcome::Created(path)),
+                    Ok(Server::WorktreeHookApprovalRequired { hooks, .. }) => {
+                        Ok(WorktreeCreateOutcome::ApprovalRequired(hooks))
+                    }
+                    Ok(Server::Error { message, .. }) => Err(io::Error::other(message)),
+                    Ok(_) => Err(io::Error::other("The host did not make a worktree.")),
+                    Err(e) => Err(e),
+                }
+            };
+        match rpc_res {
+            Ok(outcome) => Ok(outcome),
+            Err(err) if is_interrupted_worktree_transport(&err) => Err(io::Error::new(
+                err.kind(),
+                "Connection interrupted while creating the worktree (setup hooks may still be running on the host). Check the project's Worktrees list before starting another.",
+            )),
+            Err(err) => Err(err),
         }
     }
     /// Every worktree of the repository `project` belongs to.
@@ -1326,7 +1358,15 @@ impl HostLink {
         path: &std::path::Path,
         force: bool,
     ) -> io::Result<()> {
-        match self.remove_worktree_with_hooks(project, path, force, Vec::new(), false)? {
+        let op_id = uuid::Uuid::new_v4().to_string();
+        match self.remove_worktree_with_hooks(
+            project,
+            path,
+            force,
+            Vec::new(),
+            false,
+            Some(op_id),
+        )? {
             WorktreeRemoveOutcome::Removed => Ok(()),
             WorktreeRemoveOutcome::ApprovalRequired(prompts) => {
                 let first = prompts
@@ -1348,9 +1388,11 @@ impl HostLink {
         force: bool,
         approved_hooks: Vec<String>,
         skip_hooks: bool,
+        operation_id: Option<String>,
     ) -> io::Result<WorktreeRemoveOutcome> {
-        if let Self::Remote(host) = self {
-            return remote_read_project(host, project, move |link| {
+        let rpc_res = if let Self::Remote(host) = self {
+            let op_id = operation_id.clone();
+            remote_read_project(host, project, move |link| {
                 if !link
                     .hello
                     .caps
@@ -1367,44 +1409,67 @@ impl HostLink {
                     force,
                     approved_hooks: approved_hooks.clone(),
                     skip_hooks,
+                    operation_id: op_id.clone(),
                 };
-                link.request_with_timeout(&frame, &id, Duration::from_secs(60), |frame| match frame
-                {
-                    Server::WorktreeRemoved { .. } => Some(Ok(WorktreeRemoveOutcome::Removed)),
-                    Server::WorktreeHookApprovalRequired { hooks, .. } => {
-                        Some(Ok(WorktreeRemoveOutcome::ApprovalRequired(hooks)))
-                    }
-                    Server::Error { message, .. } => Some(Err(io::Error::other(message))),
-                    _ => None,
-                })
-            });
-        }
-        let (mut input, mut stream, caps, _) = self.handshake()?;
-        if !caps
-            .iter()
-            .any(|c| c == ox_desk_core::host_protocol::WORKTREES)
-        {
-            return Err(io::Error::other("Update the host to remove worktrees."));
-        }
-        stream.set_read_timeout(Some(Duration::from_secs(60)))?;
-        write_frame(
-            &mut stream,
-            &Client::RemoveWorktree {
-                id: "remove-worktree".into(),
-                project: project.into(),
-                path: path.into(),
-                force,
-                approved_hooks,
-                skip_hooks,
-            },
-        )?;
-        match read_frame(&mut input)? {
-            Server::WorktreeRemoved { .. } => Ok(WorktreeRemoveOutcome::Removed),
-            Server::WorktreeHookApprovalRequired { hooks, .. } => {
-                Ok(WorktreeRemoveOutcome::ApprovalRequired(hooks))
+                link.request_with_timeout(
+                    &frame,
+                    &id,
+                    Duration::from_secs(300),
+                    |frame| match frame {
+                        Server::WorktreeRemoved { .. } => Some(Ok(WorktreeRemoveOutcome::Removed)),
+                        Server::WorktreeHookApprovalRequired { hooks, .. } => {
+                            Some(Ok(WorktreeRemoveOutcome::ApprovalRequired(hooks)))
+                        }
+                        Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+                        _ => None,
+                    },
+                )
+            })
+        } else {
+            let (mut input, mut stream, caps, _) = self.handshake()?;
+            if !caps
+                .iter()
+                .any(|c| c == ox_desk_core::host_protocol::WORKTREES)
+            {
+                return Err(io::Error::other("Update the host to remove worktrees."));
             }
-            Server::Error { message, .. } => Err(io::Error::other(message)),
-            _ => Err(io::Error::other("The host did not remove the worktree.")),
+            stream.set_read_timeout(Some(Duration::from_secs(300)))?;
+            write_frame(
+                &mut stream,
+                &Client::RemoveWorktree {
+                    id: "remove-worktree".into(),
+                    project: project.into(),
+                    path: path.into(),
+                    force,
+                    approved_hooks,
+                    skip_hooks,
+                    operation_id,
+                },
+            )?;
+            match read_frame(&mut input) {
+                Ok(Server::WorktreeRemoved { .. }) => Ok(WorktreeRemoveOutcome::Removed),
+                Ok(Server::WorktreeHookApprovalRequired { hooks, .. }) => {
+                    Ok(WorktreeRemoveOutcome::ApprovalRequired(hooks))
+                }
+                Ok(Server::Error { message, .. }) => Err(io::Error::other(message)),
+                Ok(_) => Err(io::Error::other("The host did not remove the worktree.")),
+                Err(e) => Err(e),
+            }
+        };
+        match rpc_res {
+            Ok(outcome) => Ok(outcome),
+            Err(err) if is_interrupted_worktree_transport(&err) => {
+                if let Ok(list) = self.worktrees(project)
+                    && !list.iter().any(|w| w.path == path)
+                {
+                    return Ok(WorktreeRemoveOutcome::Removed);
+                }
+                Err(io::Error::new(
+                    err.kind(),
+                    "Connection interrupted while removing the worktree — its state on the host is uncertain. Refresh Worktrees before retrying.",
+                ))
+            }
+            Err(err) => Err(err),
         }
     }
     /// Run a repository action declared in `[actions.<name>]`.
@@ -1441,7 +1506,7 @@ impl HostLink {
                 link.request_with_timeout(
                     &frame,
                     &id,
-                    Duration::from_secs(125),
+                    Duration::from_secs(300),
                     |frame| match frame {
                         Server::ProjectActionResult { outcome, .. } => Some(Ok(outcome)),
                         Server::Error { message, .. } => Some(Err(io::Error::other(message))),
@@ -1460,7 +1525,7 @@ impl HostLink {
                 "Update OX on this host to run repository actions.",
             ));
         }
-        stream.set_read_timeout(Some(Duration::from_secs(125)))?;
+        stream.set_read_timeout(Some(Duration::from_secs(300)))?;
         write_frame(
             &mut stream,
             &Client::RunProjectAction {

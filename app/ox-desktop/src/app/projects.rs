@@ -1,9 +1,12 @@
 //! Match project checkouts by the repository identity supplied by their owning hosts.
 use super::Workspace;
 use crate::{appearance::Palette, kit, workspace_state::Checkout};
-use gpui::*;
+use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::menu::DropdownMenu as _;
-use ox_desk_core::{host_protocol::ProjectDirectory, store::Route};
+use ox_desk_core::{
+    host_protocol::{HookApprovalPrompt, ProjectDirectory},
+    store::Route,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -85,6 +88,29 @@ pub(super) struct Chooser {
     request: Option<u64>,
     error: Option<String>,
     previous_focus: Option<FocusHandle>,
+}
+
+#[derive(Clone)]
+pub(super) enum WorkspaceWorktreeContinuation {
+    OpenNewCheckout {
+        host: Option<String>,
+        source: PathBuf,
+        route: Route,
+    },
+    OpenDraft {
+        host: Option<String>,
+        host_name: String,
+        remote: Option<crate::platform::hosts::SavedHost>,
+        source: PathBuf,
+        route: Route,
+    },
+}
+
+#[derive(Clone)]
+pub(super) struct PendingWorkspaceWorktree {
+    pub continuation: WorkspaceWorktreeContinuation,
+    pub operation_id: String,
+    pub hooks: Vec<HookApprovalPrompt>,
 }
 
 fn project_name(path: &Path) -> String {
@@ -691,25 +717,261 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(entry) = self.inventory.get(&start.checkout.host).cloned() else {
-            return;
+        let op_id = uuid::Uuid::new_v4().to_string();
+        self.run_workspace_worktree_start(
+            WorkspaceWorktreeContinuation::OpenNewCheckout {
+                host: start.checkout.host.clone(),
+                source: start.checkout.path.clone(),
+                route: start.route.clone(),
+            },
+            op_id,
+            Vec::new(),
+            false,
+            w,
+            cx,
+        );
+    }
+
+    pub(super) fn run_workspace_worktree_start(
+        &mut self,
+        continuation: WorkspaceWorktreeContinuation,
+        operation_id: String,
+        approved_hooks: Vec<String>,
+        skip_hooks: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_worktree_start = None;
+        let (host, host_label, source) = match &continuation {
+            WorkspaceWorktreeContinuation::OpenNewCheckout { host, source, .. } => {
+                (host.clone(), None, source.clone())
+            }
+            WorkspaceWorktreeContinuation::OpenDraft {
+                host,
+                host_name,
+                source,
+                ..
+            } => (host.clone(), Some(host_name.clone()), source.clone()),
         };
-        let link = entry.read(cx).link.clone();
-        let source = start.checkout.path.clone();
-        let host = start.checkout.host.clone();
-        let route = start.route.clone();
-        let task = cx.background_spawn(async move { link.new_worktree(&source, None) });
+        let link = self
+            .inventory
+            .get(&host)
+            .map(|entry| entry.read(cx).link.clone());
+        let retry_cont = continuation.clone();
+        let retry_op = operation_id.clone();
+        let task = cx.background_spawn(async move {
+            match link {
+                Some(link) => link.new_worktree_with_hooks(
+                    &source,
+                    None,
+                    approved_hooks,
+                    skip_hooks,
+                    Some(operation_id),
+                ),
+                None => Err(std::io::Error::other(
+                    "The host pairing changed. Choose the host again.",
+                )),
+            }
+        });
         cx.spawn_in(w, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |s, w, cx| {
                 match result {
-                    Ok(path) => s.open_new_checkout(host, path, route, w, cx),
-                    Err(e) => s.error = Some(e.to_string()),
+                    Ok(crate::platform::WorktreeCreateOutcome::Created(path)) => match continuation
+                    {
+                        WorkspaceWorktreeContinuation::OpenNewCheckout { host, route, .. } => {
+                            s.open_new_checkout(host, path, route, w, cx);
+                        }
+                        WorkspaceWorktreeContinuation::OpenDraft {
+                            host,
+                            remote,
+                            route,
+                            ..
+                        } => {
+                            s.open_draft(host, remote, path, route, w, cx);
+                        }
+                    },
+                    Ok(crate::platform::WorktreeCreateOutcome::ApprovalRequired(hooks)) => {
+                        s.pending_worktree_start = Some(PendingWorkspaceWorktree {
+                            continuation: retry_cont,
+                            operation_id: retry_op,
+                            hooks,
+                        });
+                    }
+                    Err(error) => {
+                        s.error = Some(match host_label {
+                            Some(name) => format!("{name}: {error}"),
+                            None => error.to_string(),
+                        });
+                    }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub(super) fn workspace_worktree_hook_overlay(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let pending = self.pending_worktree_start.as_ref()?;
+        let p = Palette::get(cx);
+        let sha256s: Vec<String> = pending.hooks.iter().map(|h| h.sha256.clone()).collect();
+        let approve_cont = pending.continuation.clone();
+        let approve_op = pending.operation_id.clone();
+        let skip_cont = pending.continuation.clone();
+        let skip_op = pending.operation_id.clone();
+
+        let hook_cards = pending.hooks.iter().map(|pr| {
+            kit::col()
+                .gap(px(kit::SPACE_XS))
+                .p(px(kit::SPACE_S))
+                .rounded(px(kit::CONTROL_RADIUS))
+                .border_1()
+                .border_color(rgb(p.line))
+                .bg(rgb(p.bg))
+                .child(
+                    div()
+                        .text_size(p.text(crate::appearance::Step::Ui))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .whitespace_normal()
+                        .text_color(rgb(p.fg))
+                        .child(format!("{} · {}", pr.label, pr.command_display)),
+                )
+                .child(
+                    div()
+                        .text_size(p.text(crate::appearance::Step::Meta))
+                        .whitespace_normal()
+                        .text_color(rgb(p.muted))
+                        .child(format!("SHA-256: {}", pr.sha256)),
+                )
+                .when_some(pr.script_excerpt.clone(), |card, excerpt| {
+                    card.child(
+                        div()
+                            .pt(px(2.))
+                            .text_size(p.text(crate::appearance::Step::Meta))
+                            .whitespace_normal()
+                            .text_color(rgb(p.muted))
+                            .child(excerpt),
+                    )
+                })
+        });
+
+        Some(
+            div()
+                .id("workspace-worktree-hook-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(black().opacity(0.58))
+                .flex()
+                .justify_center()
+                .items_start()
+                .py(px(32.))
+                .px_2()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, _, _, cx| {
+                        s.pending_worktree_start = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    kit::col()
+                        .id("workspace-worktree-hook-approval")
+                        .w_full()
+                        .max_w(px(620.))
+                        .max_h((window.viewport_size().height - px(112.)).max(px(180.)))
+                        .overflow_y_scroll()
+                        .p(px(kit::SPACE_L))
+                        .gap(px(kit::SPACE_M))
+                        .bg(rgb(p.panel))
+                        .border_1()
+                        .border_color(rgb(p.warning))
+                        .rounded(px(kit::OVERLAY_RADIUS))
+                        .shadow_lg()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            kit::row()
+                                .flex_shrink_0()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    kit::micro_label(p, "REPOSITORY HOOK APPROVAL")
+                                        .text_color(rgb(p.warning)),
+                                )
+                                .child(kit::icon_button(
+                                    p,
+                                    "close-workspace-worktree-hook-approval",
+                                    "×",
+                                    "Close",
+                                    cx.listener(|s, _, _, cx| {
+                                        s.pending_worktree_start = None;
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(kit::small(
+                            p,
+                            "Approve the exact SHA-256 script content before creating this worktree and starting the session.",
+                        ))
+                        .children(hook_cards)
+                        .child(
+                            kit::row()
+                                .flex_wrap()
+                                .gap(px(kit::SPACE_S))
+                                .child(kit::button(
+                                    p,
+                                    "workspace-worktree-hook-approve",
+                                    "Approve SHA-256 & start",
+                                    true,
+                                    true,
+                                    cx.listener(move |s, _, w, cx| {
+                                        s.run_workspace_worktree_start(
+                                            approve_cont.clone(),
+                                            approve_op.clone(),
+                                            sha256s.clone(),
+                                            false,
+                                            w,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                                .child(kit::button(
+                                    p,
+                                    "workspace-worktree-hook-skip",
+                                    "Skip hooks",
+                                    false,
+                                    true,
+                                    cx.listener(move |s, _, w, cx| {
+                                        s.run_workspace_worktree_start(
+                                            skip_cont.clone(),
+                                            skip_op.clone(),
+                                            Vec::new(),
+                                            true,
+                                            w,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                                .child(kit::button(
+                                    p,
+                                    "workspace-worktree-hook-cancel",
+                                    "Cancel",
+                                    false,
+                                    true,
+                                    cx.listener(|s, _, _, cx| {
+                                        s.pending_worktree_start = None;
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
     pub(super) fn pick_for_workbench(
         &mut self,
@@ -886,33 +1148,21 @@ impl Workspace {
                     .and_then(|parent| parent.file_name())
                     .is_some_and(|name| name == ".worktrees");
                 if policy && !isolated {
-                    let host_name = choice.host_name.clone();
-                    let link = self
-                        .inventory
-                        .get(&host)
-                        .map(|entry| entry.read(cx).link.clone());
-                    let source = path.clone();
-                    let task = cx.background_spawn(async move {
-                        match link {
-                            Some(link) => link.new_worktree(&source, None),
-                            None => Err(std::io::Error::other(
-                                "The host pairing changed. Choose the host again.",
-                            )),
-                        }
-                    });
-                    cx.spawn_in(w, async move |this, cx| {
-                        let result = task.await;
-                        let _ = this.update_in(cx, |s, w, cx| {
-                            match result {
-                                Ok(path) => s.open_draft(host, remote, path, route, w, cx),
-                                Err(error) => {
-                                    s.error = Some(format!("{host_name}: {error}"));
-                                }
-                            }
-                            cx.notify();
-                        });
-                    })
-                    .detach();
+                    let op_id = uuid::Uuid::new_v4().to_string();
+                    self.run_workspace_worktree_start(
+                        WorkspaceWorktreeContinuation::OpenDraft {
+                            host,
+                            host_name: choice.host_name.clone(),
+                            remote,
+                            source: path,
+                            route,
+                        },
+                        op_id,
+                        Vec::new(),
+                        false,
+                        w,
+                        cx,
+                    );
                     return;
                 }
                 self.open_draft(host, remote, path, route, w, cx);

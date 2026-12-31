@@ -1,21 +1,22 @@
 //! Host-polled GitHub pull request watcher (`watch_ox_pr`) backed by local `gh`.
 //!
 //! Runs completely behind NAT without webhook ingress, stores active/paused watches
-//! in a rollback-safe sidecar (`pr-watches-v1.json`) that preserves unknown fields,
-//! deduplicates reported events, enforces a bounded wake cap, and never grants
-//! push or merge authority to the woken session.
+//! in a rollback-safe sidecar (`pr-watches-v1.json`) that preserves unknown versions,
+//! top-level fields, per-watch fields, and unrecognized entries, deduplicates reported
+//! events without FIFO churn, enforces a bounded wake cap, and never grants push or
+//! merge authority to the woken session.
 use crate::subproc::{self, SubprocCommand};
 use ox_desk_core::{
-    host_protocol::Scope,
+    host_protocol::{Scope, Server},
     pr_watch::{
         DEFAULT_INTERVAL_SECS, DEFAULT_MAX_WAKES, PrFailedCheck, PrWatchCall, PrWatchSpec,
-        PrWatchView,
+        PrWatchView, is_valid_github_repo, is_valid_pr_selector,
     },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::{OsStr, OsString},
     fs, io,
     path::{Path, PathBuf},
@@ -25,16 +26,23 @@ use std::{
 pub(crate) const SIDECAR_FILE: &str = "pr-watches-v1.json";
 const SIDECAR_VERSION: u32 = 1;
 const GH_TIMEOUT: Duration = Duration::from_secs(15);
+const GH_INLINE_BUDGET: Duration = Duration::from_secs(10);
 const GH_STDOUT_CAP: usize = 256 * 1024;
 const GH_STDERR_CAP: usize = 16 * 1024;
-const MAX_REPORTED_EVENTS: usize = 256;
+const MAX_INLINE_COMMENT_PAGES: usize = 5;
+const INLINE_COMMENTS_PER_PAGE: usize = 100;
+const BASE_MAX_REPORTED_EVENTS: usize = 4096;
+const HARD_MAX_REPORTED_EVENTS: usize = 16_384;
+const WAKE_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct SidecarOnDisk {
     #[serde(default = "default_version")]
     version: u32,
     #[serde(default)]
-    watches: Vec<StoredPrWatch>,
+    next_generation: u64,
+    #[serde(default)]
+    watches: Vec<Value>,
     #[serde(flatten)]
     extra: Map<String, Value>,
 }
@@ -43,10 +51,22 @@ fn default_version() -> u32 {
     SIDECAR_VERSION
 }
 
+/// Durable pending wake delivery recorded before waking the owning session so
+/// drain/update reservations, temporary missing project directories, or crashes
+/// never silently drop a detected PR event or prematurely increment `wake_count`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingPrWake {
+    pub delivery_id: String,
+    pub reasons: Vec<String>,
+    pub created_at: i64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct StoredPrWatch {
     pub scope: Scope,
     pub thread: String,
+    #[serde(default)]
+    pub generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selector: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,83 +83,209 @@ pub(crate) struct StoredPrWatch {
     pub was_in_merge_queue: bool,
     #[serde(default)]
     pub reported_events: VecDeque<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_wake: Option<PendingPrWake>,
     pub view: PrWatchView,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
 
 impl StoredPrWatch {
-    fn record_event(&mut self, key: String) -> bool {
-        if self.reported_events.iter().any(|existing| existing == &key) {
+    /// Record an event key with LRU refresh so active keys present in repeated
+    /// snapshots stay at the tail and never suffer FIFO eviction churn.
+    fn record_event_with_cap(&mut self, key: String, cap: usize) -> bool {
+        if let Some(pos) = self
+            .reported_events
+            .iter()
+            .position(|existing| existing == &key)
+        {
+            if let Some(existing) = self.reported_events.remove(pos) {
+                self.reported_events.push_back(existing);
+            }
             return false;
         }
-        if self.reported_events.len() >= MAX_REPORTED_EVENTS {
+        let effective_cap = cap.clamp(BASE_MAX_REPORTED_EVENTS, HARD_MAX_REPORTED_EVENTS);
+        while self.reported_events.len() >= effective_cap {
             self.reported_events.pop_front();
         }
         self.reported_events.push_back(key);
         true
     }
+
+    fn desired_event_cap(snapshot_events_len: usize) -> usize {
+        snapshot_events_len
+            .saturating_add(128)
+            .clamp(BASE_MAX_REPORTED_EVENTS, HARD_MAX_REPORTED_EVENTS)
+    }
+}
+
+/// Outcome of attempting to wake a cold or live session with an advisory message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WakeOutcome {
+    Accepted,
+    DeferredDrain,
+    ScopeUnavailable(String),
 }
 
 /// Runtime state held by `Engine` for active PR watches.
 pub(crate) struct PrWatchStore {
     state_dir: PathBuf,
+    version: u32,
+    next_generation: u64,
     entries: HashMap<(Scope, String), StoredPrWatch>,
+    /// Latest expected generation per `(scope, thread)` so stale probes or polls
+    /// after an `Unwatch` or newer `WatchPr` are discarded cleanly.
+    target_generation: HashMap<(Scope, String), u64>,
+    in_flight_registrations: usize,
     next_poll: HashMap<(Scope, String), Instant>,
+    wake_retry_not_before: HashMap<(Scope, String), Instant>,
     polling_in_flight: bool,
+    preserved_watches: Vec<Value>,
     extra: Map<String, Value>,
+    fenced_error: Option<String>,
 }
 
 impl PrWatchStore {
     pub(crate) fn open(state_dir: &Path) -> Self {
         let path = state_dir.join(SIDECAR_FILE);
-        let disk: SidecarOnDisk = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let (disk, fenced_error) = match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<SidecarOnDisk>(&bytes) {
+                Ok(parsed) => (parsed, None),
+                Err(err) => {
+                    let msg = format!("Refusing to overwrite unreadable {}: {err}", path.display());
+                    ox_host_service::errlog::record(&msg);
+                    (SidecarOnDisk::default(), Some(msg))
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (SidecarOnDisk::default(), None),
+            Err(e) => {
+                let msg = format!("Could not read {}: {e}", path.display());
+                ox_host_service::errlog::record(&msg);
+                (SidecarOnDisk::default(), Some(msg))
+            }
+        };
+
         let now = Instant::now();
         let mut entries = HashMap::new();
+        let mut target_generation = HashMap::new();
         let mut next_poll = HashMap::new();
-        for watch in disk.watches {
-            let key = (watch.scope.clone(), watch.thread.clone());
-            if watch.watching {
-                // Stagger initial post-restart check slightly so boot stays instant.
-                next_poll.insert(key.clone(), now + Duration::from_secs(5));
+        let mut preserved_watches = Vec::new();
+        let mut max_gen = disk.next_generation;
+
+        for raw in disk.watches {
+            match serde_json::from_value::<StoredPrWatch>(raw.clone()) {
+                Ok(mut watch) => {
+                    if watch.generation == 0 {
+                        max_gen = max_gen.saturating_add(1);
+                        watch.generation = max_gen;
+                    } else {
+                        max_gen = max_gen.max(watch.generation);
+                    }
+                    let key = (watch.scope.clone(), watch.thread.clone());
+                    target_generation.insert(key.clone(), watch.generation);
+                    if watch.watching {
+                        // Stagger initial post-restart check slightly so boot stays instant.
+                        next_poll.insert(key.clone(), now + Duration::from_secs(5));
+                    }
+                    entries.insert(key, watch);
+                }
+                Err(_) => preserved_watches.push(raw),
             }
-            entries.insert(key, watch);
         }
+
         Self {
             state_dir: state_dir.to_path_buf(),
+            version: disk.version.max(SIDECAR_VERSION),
+            next_generation: max_gen,
             entries,
+            target_generation,
+            in_flight_registrations: 0,
             next_poll,
+            wake_retry_not_before: HashMap::new(),
             polling_in_flight: false,
+            preserved_watches,
             extra: disk.extra,
+            fenced_error,
         }
     }
 
-    pub(crate) fn save(&self) -> io::Result<()> {
+    fn write_entries_to_disk(
+        &self,
+        entries: &HashMap<(Scope, String), StoredPrWatch>,
+        next_generation: u64,
+    ) -> io::Result<()> {
+        if let Some(reason) = &self.fenced_error {
+            return Err(io::Error::other(reason.clone()));
+        }
         let path = self.state_dir.join(SIDECAR_FILE);
-        if self.entries.is_empty() && self.extra.is_empty() {
+        if entries.is_empty()
+            && self.preserved_watches.is_empty()
+            && self.extra.is_empty()
+            && self.version <= SIDECAR_VERSION
+        {
             match fs::remove_file(&path) {
                 Ok(()) => return Ok(()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
                 Err(e) => return Err(e),
             }
         }
-        let mut watches: Vec<StoredPrWatch> = self.entries.values().cloned().collect();
-        watches.sort_by(|a, b| {
+        let mut sorted: Vec<&StoredPrWatch> = entries.values().collect();
+        sorted.sort_by(|a, b| {
             a.scope
                 .project
                 .cmp(&b.scope.project)
                 .then_with(|| a.scope.route.label().cmp(&b.scope.route.label()))
                 .then_with(|| a.thread.cmp(&b.thread))
         });
+        let mut watches: Vec<Value> =
+            Vec::with_capacity(sorted.len() + self.preserved_watches.len());
+        for w in sorted {
+            watches.push(serde_json::to_value(w).map_err(io::Error::other)?);
+        }
+        watches.extend(self.preserved_watches.iter().cloned());
         let disk = SidecarOnDisk {
-            version: SIDECAR_VERSION,
+            version: self.version.max(SIDECAR_VERSION),
+            next_generation,
             watches,
             extra: self.extra.clone(),
         };
         ox_desk_core::state_file::write_json(&path, &disk)
+    }
+
+    pub(crate) fn in_flight_registrations(&self) -> usize {
+        self.in_flight_registrations
+    }
+
+    pub(crate) fn begin_registration(&mut self, scope: &Scope, thread: &str) -> u64 {
+        self.next_generation = self.next_generation.saturating_add(1);
+        let generation = self.next_generation;
+        self.target_generation
+            .insert((scope.clone(), thread.to_owned()), generation);
+        self.in_flight_registrations = self.in_flight_registrations.saturating_add(1);
+        generation
+    }
+
+    pub(crate) fn cancel_registration(&mut self, scope: &Scope, thread: &str, generation: u64) {
+        self.in_flight_registrations = self.in_flight_registrations.saturating_sub(1);
+        let key = (scope.clone(), thread.to_owned());
+        if self.target_generation.get(&key).copied() == Some(generation) {
+            if let Some(existing) = self.entries.get(&key) {
+                self.target_generation.insert(key, existing.generation);
+            } else {
+                self.target_generation.remove(&key);
+            }
+        }
+    }
+
+    pub(crate) fn finish_registration(
+        &mut self,
+        scope: &Scope,
+        thread: &str,
+        generation: u64,
+    ) -> bool {
+        self.in_flight_registrations = self.in_flight_registrations.saturating_sub(1);
+        let key = (scope.clone(), thread.to_owned());
+        self.target_generation.get(&key).copied() == Some(generation)
     }
 
     pub(crate) fn get(&self, scope: &Scope, thread: &str) -> Option<&PrWatchView> {
@@ -160,15 +306,36 @@ impl PrWatchStore {
             .collect()
     }
 
-    pub(crate) fn next_deadline(&self) -> Option<Instant> {
-        if self.polling_in_flight {
-            return None;
-        }
-        self.entries
+    pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        let pending_wake_at = self
+            .entries
             .iter()
-            .filter(|(_, w)| w.watching)
-            .filter_map(|(k, _)| self.next_poll.get(k).copied())
-            .min()
+            .filter(|(_, w)| w.pending_wake.is_some())
+            .map(|(k, _)| {
+                self.wake_retry_not_before
+                    .get(k)
+                    .copied()
+                    .filter(|&at| at > now)
+                    .unwrap_or(now)
+            })
+            .min();
+
+        let poll_at = if self.polling_in_flight {
+            None
+        } else {
+            self.entries
+                .iter()
+                .filter(|(_, w)| w.watching)
+                .filter_map(|(k, _)| self.next_poll.get(k).copied())
+                .min()
+        };
+
+        match (pending_wake_at, poll_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     pub(crate) fn due_batch(&mut self, now: Instant) -> Vec<PollJob> {
@@ -185,6 +352,9 @@ impl PrWatchStore {
                 jobs.push(PollJob {
                     scope: key.0.clone(),
                     thread: key.1.clone(),
+                    generation: watch.generation,
+                    expected_repo: watch.view.repo.clone(),
+                    expected_number: watch.view.number,
                     cwd: key.0.project.clone(),
                     selector: watch
                         .selector
@@ -207,23 +377,27 @@ impl PrWatchStore {
         &mut self,
         scope: Scope,
         thread: String,
+        generation: u64,
         spec: &PrWatchSpec,
         probe: GhPrSnapshot,
         now_unix: i64,
     ) -> io::Result<PrWatchView> {
         let key = (scope.clone(), thread.clone());
+        let next_gen = self.next_generation.max(generation);
         let interval_secs = spec.normalized_interval();
         let max_wakes = spec.normalized_max_wakes();
-        let mut reported = VecDeque::new();
-        for event in &probe.events {
-            if reported.len() < MAX_REPORTED_EVENTS {
-                reported.push_back(event.key.clone());
-            }
-        }
+        let cap = StoredPrWatch::desired_event_cap(probe.events.len());
         let terminal = matches!(probe.view.state.as_str(), "MERGED" | "CLOSED");
         let paused_reason = terminal.then(|| format!("PR {}", probe.view.state.to_lowercase()));
-        let mut entry = match self.entries.remove(&key) {
-            Some(mut existing) if existing.view.number == probe.view.number => {
+
+        let mut entry = match self.entries.get(&key).cloned() {
+            Some(mut existing)
+                if existing.view.number == probe.view.number
+                    && (existing.view.repo.is_empty()
+                        || probe.view.repo.is_empty()
+                        || existing.view.repo.eq_ignore_ascii_case(&probe.view.repo)) =>
+            {
+                existing.generation = generation;
                 existing.interval_secs = interval_secs;
                 existing.max_wakes = max_wakes;
                 if spec.reset_wakes || !existing.watching {
@@ -239,29 +413,43 @@ impl PrWatchStore {
                 existing.repo_override = spec.repo.clone().or(existing.repo_override);
                 existing.was_in_merge_queue = probe.in_merge_queue;
                 for ev in probe.events {
-                    existing.record_event(ev.key);
+                    existing.record_event_with_cap(ev.key, cap);
                 }
                 existing.view = probe.view;
                 existing
             }
-            _ => StoredPrWatch {
-                scope: scope.clone(),
-                thread: thread.clone(),
-                selector: spec
-                    .pr
-                    .clone()
-                    .or_else(|| Some(probe.view.number.to_string())),
-                repo_override: spec.repo.clone(),
-                interval_secs,
-                max_wakes,
-                wake_count: 0,
-                watching: !terminal,
-                paused_reason,
-                was_in_merge_queue: probe.in_merge_queue,
-                reported_events: reported,
-                view: probe.view,
-                extra: Map::new(),
-            },
+            maybe_prev => {
+                let mut reported = VecDeque::with_capacity(probe.events.len().min(cap));
+                let mut seen = HashSet::with_capacity(probe.events.len());
+                for event in probe.events {
+                    if seen.insert(event.key.clone()) {
+                        if reported.len() >= cap {
+                            reported.pop_front();
+                        }
+                        reported.push_back(event.key);
+                    }
+                }
+                StoredPrWatch {
+                    scope: scope.clone(),
+                    thread: thread.clone(),
+                    generation,
+                    selector: spec
+                        .pr
+                        .clone()
+                        .or_else(|| Some(probe.view.number.to_string())),
+                    repo_override: spec.repo.clone(),
+                    interval_secs,
+                    max_wakes,
+                    wake_count: 0,
+                    watching: !terminal,
+                    paused_reason,
+                    was_in_merge_queue: probe.in_merge_queue,
+                    reported_events: reported,
+                    pending_wake: None,
+                    view: probe.view,
+                    extra: maybe_prev.map(|p| p.extra).unwrap_or_default(),
+                }
+            }
         };
         entry.view.watching = entry.watching;
         entry.view.paused_reason.clone_from(&entry.paused_reason);
@@ -272,16 +460,22 @@ impl PrWatchStore {
         entry.view.last_error = None;
 
         let view = entry.view.clone();
-        if entry.watching {
+        let mut candidate = self.entries.clone();
+        candidate.insert(key.clone(), entry);
+        self.write_entries_to_disk(&candidate, next_gen)?;
+
+        self.next_generation = next_gen;
+        self.target_generation.insert(key.clone(), generation);
+        self.wake_retry_not_before.remove(&key);
+        if view.watching {
             self.next_poll.insert(
                 key.clone(),
-                Instant::now() + Duration::from_secs(entry.interval_secs),
+                Instant::now() + Duration::from_secs(view.interval_secs),
             );
         } else {
             self.next_poll.remove(&key);
         }
-        self.entries.insert(key, entry);
-        self.save()?;
+        self.entries = candidate;
         Ok(view)
     }
 
@@ -292,57 +486,97 @@ impl PrWatchStore {
         pr: Option<u64>,
     ) -> io::Result<bool> {
         let key = (scope.clone(), thread.to_owned());
-        if let Some(target_pr) = pr
-            && self
+        if let Some(target_pr) = pr {
+            if target_pr == 0 {
+                return Ok(false);
+            }
+            if self
                 .entries
                 .get(&key)
                 .is_some_and(|existing| existing.view.number != target_pr)
-        {
+            {
+                return Ok(false);
+            }
+        }
+        if !self.entries.contains_key(&key) {
+            // Still invalidate any in-flight registration for `(scope, thread)` when `pr.is_none()`.
+            if pr.is_none() && self.target_generation.contains_key(&key) {
+                self.next_generation = self.next_generation.saturating_add(1);
+                self.target_generation.remove(&key);
+            }
             return Ok(false);
         }
-        let removed = self.entries.remove(&key).is_some();
+        let next_gen = self.next_generation.saturating_add(1);
+        let mut candidate = self.entries.clone();
+        candidate.remove(&key);
+        self.write_entries_to_disk(&candidate, next_gen)?;
+
+        self.entries = candidate;
+        self.next_generation = next_gen;
+        self.target_generation.remove(&key);
         self.next_poll.remove(&key);
-        if removed {
-            self.save()?;
-        }
-        Ok(removed)
+        self.wake_retry_not_before.remove(&key);
+        Ok(true)
     }
 
-    /// Apply background poll results, returning `(scope, thread, optional_wake_prompt)`.
+    /// Apply background poll results, persisting any newly detected wake reasons into
+    /// `pending_wake` BEFORE wake dispatch so drain/update or cold-scope errors never
+    /// lose a wake or prematurely increment `wake_count`.
     pub(crate) fn apply_poll_results(
         &mut self,
         results: Vec<PollOutcome>,
         now_unix: i64,
-    ) -> io::Result<Vec<(Scope, String, Option<String>)>> {
+    ) -> io::Result<Vec<(Scope, String)>> {
         self.polling_in_flight = false;
-        let mut updates = Vec::new();
+        let mut touched = Vec::new();
+        let mut candidate = self.entries.clone();
+        let mut next_polls: Vec<((Scope, String), Option<Instant>)> = Vec::new();
         let mut dirty = false;
 
         for outcome in results {
             let key = (outcome.scope.clone(), outcome.thread.clone());
-            let Some(entry) = self.entries.get_mut(&key) else {
+            let Some(entry) = candidate.get_mut(&key) else {
                 continue;
             };
-            if !entry.watching {
+            // Discard stale poll outcomes whose registration generation or PR identity no longer matches.
+            if !entry.watching
+                || entry.generation != outcome.generation
+                || entry.view.number != outcome.expected_number
+                || entry.view.repo != outcome.expected_repo
+            {
                 continue;
             }
-            let next_at = Instant::now() + Duration::from_secs(entry.interval_secs.max(60));
-            self.next_poll.insert(key.clone(), next_at);
+            if let Ok(snap) = &outcome.snapshot {
+                if snap.view.number != entry.view.number {
+                    continue;
+                }
+                if !entry.view.repo.is_empty()
+                    && !snap.view.repo.is_empty()
+                    && !snap.view.repo.eq_ignore_ascii_case(&entry.view.repo)
+                {
+                    continue;
+                }
+            }
+
+            let mut schedule_next =
+                Some(Instant::now() + Duration::from_secs(entry.interval_secs.max(60)));
 
             match outcome.snapshot {
                 Err(err) => {
                     entry.view.last_checked_at = Some(now_unix);
                     entry.view.last_error = Some(err);
                     dirty = true;
-                    updates.push((outcome.scope, outcome.thread, None));
+                    next_polls.push((key, schedule_next));
+                    touched.push((outcome.scope, outcome.thread));
                 }
                 Ok(mut snap) => {
                     dirty = true;
+                    let cap = StoredPrWatch::desired_event_cap(snap.events.len() + 1);
                     let mut new_reasons = Vec::new();
                     if entry.was_in_merge_queue && !snap.in_merge_queue && snap.view.state == "OPEN"
                     {
                         let mq_key = format!("mq_ejected:{}", snap.head_oid);
-                        if entry.record_event(mq_key) {
+                        if entry.record_event_with_cap(mq_key, cap) {
                             new_reasons.push(format!(
                                 "Ejected from the merge queue (merge state: {}).",
                                 snap.view
@@ -355,7 +589,7 @@ impl PrWatchStore {
                     entry.was_in_merge_queue = snap.in_merge_queue;
 
                     for ev in snap.events.drain(..) {
-                        if entry.record_event(ev.key) {
+                        if entry.record_event_with_cap(ev.key, cap) {
                             new_reasons.push(ev.summary);
                         }
                     }
@@ -364,30 +598,33 @@ impl PrWatchStore {
                         entry.watching = false;
                         entry.paused_reason =
                             Some(format!("PR {}", snap.view.state.to_lowercase()));
-                        self.next_poll.remove(&key);
+                        schedule_next = None;
                     }
 
-                    let wake_prompt =
-                        if !new_reasons.is_empty() && entry.wake_count < entry.max_wakes {
-                            entry.wake_count += 1;
-                            if entry.wake_count >= entry.max_wakes {
-                                entry.watching = false;
-                                entry.paused_reason = Some(format!(
-                                    "Paused at {}/{} wakes",
-                                    entry.wake_count, entry.max_wakes
-                                ));
-                                self.next_poll.remove(&key);
+                    if !new_reasons.is_empty() && entry.wake_count < entry.max_wakes {
+                        match &mut entry.pending_wake {
+                            Some(pending) => {
+                                for r in new_reasons {
+                                    if !pending.reasons.contains(&r) {
+                                        pending.reasons.push(r);
+                                    }
+                                }
                             }
-                            Some(format_wake_prompt(
-                                &snap.view,
-                                &new_reasons,
-                                entry.wake_count,
-                                entry.max_wakes,
-                                !entry.watching,
-                            ))
-                        } else {
-                            None
-                        };
+                            None => {
+                                entry.pending_wake = Some(PendingPrWake {
+                                    delivery_id: format!(
+                                        "pr-wake:{}:{}:{}:{}",
+                                        entry.generation,
+                                        entry.view.repo,
+                                        entry.view.number,
+                                        entry.wake_count + 1
+                                    ),
+                                    reasons: new_reasons,
+                                    created_at: now_unix,
+                                });
+                            }
+                        }
+                    }
 
                     snap.view.watching = entry.watching;
                     snap.view.paused_reason.clone_from(&entry.paused_reason);
@@ -398,50 +635,265 @@ impl PrWatchStore {
                     snap.view.last_error = None;
                     entry.view = snap.view;
 
-                    updates.push((outcome.scope, outcome.thread, wake_prompt));
+                    next_polls.push((key, schedule_next));
+                    touched.push((outcome.scope, outcome.thread));
                 }
             }
         }
+
         if dirty {
-            self.save()?;
+            self.write_entries_to_disk(&candidate, self.next_generation)?;
+            self.entries = candidate;
+            for (key, maybe_at) in next_polls {
+                match maybe_at {
+                    Some(at) => {
+                        self.next_poll.insert(key, at);
+                    }
+                    None => {
+                        self.next_poll.remove(&key);
+                    }
+                }
+            }
         }
-        Ok(updates)
+        Ok(touched)
     }
+
+    pub(crate) fn pending_wakes_due(
+        &self,
+        now: Instant,
+    ) -> Vec<(Scope, String, u64, String, String)> {
+        let mut due = Vec::new();
+        for (key, entry) in &self.entries {
+            let Some(pending) = &entry.pending_wake else {
+                continue;
+            };
+            if self
+                .wake_retry_not_before
+                .get(key)
+                .is_some_and(|&not_before| now < not_before)
+            {
+                continue;
+            }
+            let next_wake_count = entry.wake_count.saturating_add(1);
+            let will_pause_at_cap = next_wake_count >= entry.max_wakes;
+            let prompt = format_wake_prompt(
+                &entry.view,
+                &pending.reasons,
+                next_wake_count,
+                entry.max_wakes,
+                will_pause_at_cap,
+            );
+            due.push((
+                key.0.clone(),
+                key.1.clone(),
+                entry.generation,
+                pending.delivery_id.clone(),
+                prompt,
+            ));
+        }
+        due
+    }
+
+    pub(crate) fn complete_pending_wake(
+        &mut self,
+        scope: &Scope,
+        thread: &str,
+        generation: u64,
+        delivery_id: &str,
+    ) -> io::Result<bool> {
+        let key = (scope.clone(), thread.to_owned());
+        let Some(existing) = self.entries.get(&key) else {
+            return Ok(false);
+        };
+        if existing.generation != generation
+            || existing
+                .pending_wake
+                .as_ref()
+                .is_none_or(|p| p.delivery_id != delivery_id)
+        {
+            return Ok(false);
+        }
+        let mut candidate = self.entries.clone();
+        let entry = candidate.get_mut(&key).expect("checked");
+        entry.pending_wake = None;
+        if entry.wake_count < entry.max_wakes {
+            entry.wake_count += 1;
+        }
+        let paused_at_cap = entry.wake_count >= entry.max_wakes;
+        if paused_at_cap && entry.watching {
+            entry.watching = false;
+            entry.paused_reason = Some(format!(
+                "Paused at {}/{} wakes",
+                entry.wake_count, entry.max_wakes
+            ));
+        }
+        entry.view.watching = entry.watching;
+        entry.view.paused_reason.clone_from(&entry.paused_reason);
+        entry.view.wake_count = entry.wake_count;
+        entry.view.last_error = None;
+
+        self.write_entries_to_disk(&candidate, self.next_generation)?;
+        self.entries = candidate;
+        self.wake_retry_not_before.remove(&key);
+        if paused_at_cap {
+            self.next_poll.remove(&key);
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn record_wake_delivery_error(
+        &mut self,
+        scope: &Scope,
+        thread: &str,
+        generation: u64,
+        error: String,
+        now: Instant,
+    ) -> io::Result<bool> {
+        let key = (scope.clone(), thread.to_owned());
+        let Some(existing) = self.entries.get(&key) else {
+            return Ok(false);
+        };
+        if existing.generation != generation {
+            return Ok(false);
+        }
+        self.wake_retry_not_before
+            .insert(key.clone(), now + WAKE_RETRY_BACKOFF);
+        if existing.view.last_error.as_deref() == Some(error.as_str()) {
+            return Ok(false);
+        }
+        let mut candidate = self.entries.clone();
+        if let Some(entry) = candidate.get_mut(&key) {
+            entry.view.last_error = Some(error);
+        }
+        self.write_entries_to_disk(&candidate, self.next_generation)?;
+        self.entries = candidate;
+        Ok(true)
+    }
+}
+
+fn merge_duplicate_watch(ours: StoredPrWatch, theirs: StoredPrWatch) -> StoredPrWatch {
+    let rank = |w: &StoredPrWatch| {
+        (
+            w.generation,
+            w.view.last_checked_at.unwrap_or(i64::MIN),
+            w.wake_count,
+            u8::from(w.pending_wake.is_some()),
+        )
+    };
+    let (mut winner, older) = if rank(&theirs) >= rank(&ours) {
+        (theirs, ours)
+    } else {
+        (ours, theirs)
+    };
+    for (k, v) in older.extra {
+        winner.extra.entry(k).or_insert(v);
+    }
+    if winner.view.number == older.view.number
+        && (winner.view.repo.is_empty()
+            || older.view.repo.is_empty()
+            || winner.view.repo.eq_ignore_ascii_case(&older.view.repo))
+    {
+        let cap = StoredPrWatch::desired_event_cap(
+            winner.reported_events.len() + older.reported_events.len(),
+        );
+        for ev in older.reported_events {
+            winner.record_event_with_cap(ev, cap);
+        }
+        winner.wake_count = winner.wake_count.max(older.wake_count);
+        winner.view.wake_count = winner.wake_count;
+        if winner.wake_count >= winner.max_wakes {
+            winner.watching = false;
+            winner.view.watching = false;
+            if winner.paused_reason.is_none() {
+                let reason = format!("Paused at {}/{} wakes", winner.wake_count, winner.max_wakes);
+                winner.paused_reason = Some(reason.clone());
+                winner.view.paused_reason = Some(reason);
+            }
+            winner.pending_wake = None;
+        }
+    }
+    winner
 }
 
 /// Merge `other/pr-watches-v1.json` into `state/pr-watches-v1.json` during dual-engine takeover.
 pub(crate) fn absorb_sidecar(state: &Path, other: &Path) -> io::Result<()> {
     let other_path = other.join(SIDECAR_FILE);
     let theirs: SidecarOnDisk = match fs::File::open(&other_path) {
-        Ok(f) => serde_json::from_reader(io::BufReader::new(f))?,
+        Ok(f) => serde_json::from_reader(io::BufReader::new(f))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    if theirs.watches.is_empty() && theirs.extra.is_empty() {
+    if theirs.watches.is_empty()
+        && theirs.extra.is_empty()
+        && theirs.version <= SIDECAR_VERSION
+        && theirs.next_generation == 0
+    {
         return Ok(());
     }
     let state_path = state.join(SIDECAR_FILE);
     let mut ours: SidecarOnDisk = match fs::File::open(&state_path) {
-        Ok(f) => serde_json::from_reader(io::BufReader::new(f))?,
+        Ok(f) => serde_json::from_reader(io::BufReader::new(f))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => SidecarOnDisk {
             version: SIDECAR_VERSION,
+            next_generation: 0,
             watches: Vec::new(),
             extra: Map::new(),
         },
         Err(e) => return Err(e),
     };
+
+    ours.version = ours.version.max(theirs.version).max(SIDECAR_VERSION);
+    ours.next_generation = ours.next_generation.max(theirs.next_generation);
     for (k, v) in theirs.extra {
         ours.extra.entry(k).or_insert(v);
     }
-    for watch in theirs.watches {
-        if !ours
-            .watches
-            .iter()
-            .any(|w| w.scope == watch.scope && w.thread == watch.thread)
-        {
-            ours.watches.push(watch);
+
+    let mut by_key: HashMap<(Scope, String), StoredPrWatch> = HashMap::new();
+    let mut preserved: Vec<Value> = Vec::new();
+
+    for raw in ours.watches.drain(..) {
+        match serde_json::from_value::<StoredPrWatch>(raw.clone()) {
+            Ok(w) => {
+                ours.next_generation = ours.next_generation.max(w.generation);
+                by_key.insert((w.scope.clone(), w.thread.clone()), w);
+            }
+            Err(_) => preserved.push(raw),
         }
     }
+    for raw in theirs.watches {
+        match serde_json::from_value::<StoredPrWatch>(raw.clone()) {
+            Ok(w) => {
+                ours.next_generation = ours.next_generation.max(w.generation);
+                let key = (w.scope.clone(), w.thread.clone());
+                let merged = match by_key.remove(&key) {
+                    Some(existing) => merge_duplicate_watch(existing, w),
+                    None => w,
+                };
+                by_key.insert(key, merged);
+            }
+            Err(_) => {
+                if !preserved.contains(&raw) {
+                    preserved.push(raw);
+                }
+            }
+        }
+    }
+
+    let mut sorted: Vec<StoredPrWatch> = by_key.into_values().collect();
+    sorted.sort_by(|a, b| {
+        a.scope
+            .project
+            .cmp(&b.scope.project)
+            .then_with(|| a.scope.route.label().cmp(&b.scope.route.label()))
+            .then_with(|| a.thread.cmp(&b.thread))
+    });
+    for w in sorted {
+        ours.watches
+            .push(serde_json::to_value(w).map_err(io::Error::other)?);
+    }
+    ours.watches.extend(preserved);
     ox_desk_core::state_file::write_json(&state_path, &ours)
 }
 
@@ -449,6 +901,9 @@ pub(crate) fn absorb_sidecar(state: &Path, other: &Path) -> io::Result<()> {
 pub(crate) struct PollJob {
     pub scope: Scope,
     pub thread: String,
+    pub generation: u64,
+    pub expected_repo: String,
+    pub expected_number: u64,
     pub cwd: PathBuf,
     pub selector: Option<String>,
     pub repo_override: Option<String>,
@@ -458,6 +913,9 @@ pub(crate) struct PollJob {
 pub(crate) struct PollOutcome {
     pub scope: Scope,
     pub thread: String,
+    pub generation: u64,
+    pub expected_repo: String,
+    pub expected_number: u64,
     pub snapshot: Result<GhPrSnapshot, String>,
 }
 
@@ -547,8 +1005,24 @@ fn format_wake_prompt(
         },
         view.url
     )];
-    for reason in reasons {
-        lines.push(format!("- {reason}"));
+    const MAX_SHOWN_REASONS: usize = 24;
+    if reasons.len() <= MAX_SHOWN_REASONS {
+        for reason in reasons {
+            lines.push(format!("- {reason}"));
+        }
+    } else {
+        let head = MAX_SHOWN_REASONS / 2;
+        let tail = MAX_SHOWN_REASONS - head;
+        for reason in &reasons[..head] {
+            lines.push(format!("- {reason}"));
+        }
+        lines.push(format!(
+            "- … ({} additional events omitted) …",
+            reasons.len() - MAX_SHOWN_REASONS
+        ));
+        for reason in &reasons[reasons.len() - tail..] {
+            lines.push(format!("- {reason}"));
+        }
     }
     if paused_at_cap {
         lines.push(format!(
@@ -561,23 +1035,37 @@ fn format_wake_prompt(
     lines.join("\n")
 }
 
-/// Probe a pull request via local `gh pr view` (and `gh api` for inline review comments).
+/// Probe a pull request via local `gh pr view` (and bounded multi-page `gh api` for inline review comments).
 pub(crate) fn probe_gh_pr(
     path_var: &OsStr,
     cwd: &Path,
     selector: Option<&str>,
     repo_override: Option<&str>,
 ) -> Result<GhPrSnapshot, String> {
+    if let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty())
+        && !is_valid_pr_selector(sel)
+    {
+        return Err(
+            "Invalid pull request selector: provide a positive PR number, `owner/repo#number`, PR URL, or branch name without leading `-` or `..`."
+                .into(),
+        );
+    }
+    if let Some(repo) = repo_override.map(str::trim).filter(|s| !s.is_empty())
+        && !is_valid_github_repo(repo)
+    {
+        return Err(
+            "Invalid GitHub repository slug: expected `owner/repo` using `[A-Za-z0-9_.-]` without leading `-` or `..`."
+                .into(),
+        );
+    }
+
     let gh = subproc::find_executable(path_var, "gh").ok_or_else(|| {
         "GitHub CLI (`gh`) is not installed in the host PATH. Install `gh` and run `gh auth login`."
             .to_owned()
     })?;
 
-    let (normalized_selector, inferred_repo) = split_selector(selector, repo_override);
+    let (normalized_selector, inferred_repo) = split_selector(selector, repo_override)?;
     let mut args: Vec<OsString> = vec!["pr".into(), "view".into()];
-    if let Some(sel) = &normalized_selector {
-        args.push(sel.into());
-    }
     if let Some(repo) = &inferred_repo {
         args.push("--repo".into());
         args.push(repo.into());
@@ -587,6 +1075,10 @@ pub(crate) fn probe_gh_pr(
         "number,title,url,state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,reviews,comments,headRefOid"
             .into(),
     );
+    if let Some(sel) = &normalized_selector {
+        args.push("--".into());
+        args.push(sel.into());
+    }
 
     let envs: [(&str, &OsStr); 3] = [
         ("PATH", path_var),
@@ -627,24 +1119,10 @@ pub(crate) fn probe_gh_pr(
         .or_else(|| repo_from_github_url(&url))
         .unwrap_or_default();
 
-    // Best-effort fetch of inline diff review comments via `gh api` when `owner/repo` is known.
-    let inline_comments = if repo.contains('/') {
-        let endpoint = format!("repos/{repo}/pulls/{number}/comments?per_page=30");
-        subproc::run(
-            SubprocCommand::Argv {
-                program: gh,
-                args: vec!["api".into(), endpoint.into()],
-            },
-            exec_dir,
-            &envs,
-            Duration::from_secs(10),
-            GH_STDOUT_CAP,
-            GH_STDERR_CAP,
-            None,
-        )
-        .ok()
-        .filter(|res| res.exit_code == Some(0))
-        .and_then(|res| serde_json::from_slice::<Value>(&res.stdout).ok())
+    // Best-effort bounded multi-page fetch of inline diff review comments via `gh api`
+    // when `repo` is a verified `owner/repo` slug and `number > 0`.
+    let inline_comments = if is_valid_github_repo(&repo) {
+        fetch_paginated_inline_comments(&gh, exec_dir, &envs, &repo, number)
     } else {
         None
     };
@@ -652,40 +1130,117 @@ pub(crate) fn probe_gh_pr(
     Ok(parse_gh_pr_json(&doc, repo, inline_comments.as_ref()))
 }
 
+fn fetch_paginated_inline_comments(
+    gh: &Path,
+    exec_dir: &Path,
+    envs: &[(&str, &OsStr)],
+    repo: &str,
+    number: u64,
+) -> Option<Value> {
+    let started = Instant::now();
+    let mut all = Vec::new();
+    for page in 1..=MAX_INLINE_COMMENT_PAGES {
+        let elapsed = started.elapsed();
+        if elapsed >= GH_INLINE_BUDGET {
+            break;
+        }
+        let remaining = (GH_INLINE_BUDGET - elapsed).max(Duration::from_secs(1));
+        let endpoint = format!(
+            "repos/{repo}/pulls/{number}/comments?per_page={INLINE_COMMENTS_PER_PAGE}&page={page}"
+        );
+        let Some(page_val) = subproc::run(
+            SubprocCommand::Argv {
+                program: gh.to_path_buf(),
+                args: vec![
+                    "api".into(),
+                    "--method".into(),
+                    "GET".into(),
+                    "--".into(),
+                    endpoint.into(),
+                ],
+            },
+            exec_dir,
+            envs,
+            remaining,
+            GH_STDOUT_CAP,
+            GH_STDERR_CAP,
+            None,
+        )
+        .ok()
+        .filter(|res| res.exit_code == Some(0))
+        .and_then(|res| serde_json::from_slice::<Value>(&res.stdout).ok()) else {
+            break;
+        };
+        let Some(arr) = page_val.as_array() else {
+            break;
+        };
+        let count = arr.len();
+        all.extend(arr.iter().cloned());
+        if count < INLINE_COMMENTS_PER_PAGE {
+            break;
+        }
+    }
+    (!all.is_empty()).then_some(Value::Array(all))
+}
+
 fn split_selector(
     selector: Option<&str>,
     repo_override: Option<&str>,
-) -> (Option<String>, Option<String>) {
-    let repo_override = repo_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let Some(raw) = selector.map(str::trim).filter(|s| !s.is_empty()) else {
-        return (None, repo_override);
+) -> Result<(Option<String>, Option<String>), String> {
+    let repo_override = match repo_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => {
+            if !is_valid_github_repo(r) {
+                return Err("Invalid GitHub repository slug.".into());
+            }
+            Some(r.to_owned())
+        }
+        None => None,
     };
+    let Some(raw) = selector.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((None, repo_override));
+    };
+    if !is_valid_pr_selector(raw) {
+        return Err("Invalid pull request selector.".into());
+    }
     if let Some(num) = raw.strip_prefix('#') {
-        return (Some(num.trim().to_owned()), repo_override);
+        let parsed = num
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or("Pull request number must be greater than zero.")?;
+        return Ok((Some(parsed.to_string()), repo_override));
     }
     if !raw.contains("://")
         && let Some((owner_repo, num)) = raw.split_once('#')
-        && owner_repo.contains('/')
-        && !num.trim().is_empty()
     {
-        return (
-            Some(num.trim().to_owned()),
-            repo_override.or_else(|| Some(owner_repo.trim().to_owned())),
-        );
+        let owner_repo = owner_repo.trim();
+        let parsed = num
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or("Pull request number must be greater than zero.")?;
+        if !is_valid_github_repo(owner_repo) {
+            return Err("Invalid `owner/repo#number` pull request selector.".into());
+        }
+        return Ok((
+            Some(parsed.to_string()),
+            repo_override.or_else(|| Some(owner_repo.to_owned())),
+        ));
     }
-    (Some(raw.to_owned()), repo_override)
+    Ok((Some(raw.to_owned()), repo_override))
 }
 
 fn repo_from_github_url(url: &str) -> Option<String> {
     let after_scheme = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
-    let parts: Vec<&str> = after_scheme.split('/').collect();
+    let path_part = after_scheme.split(['?', '#']).next().unwrap_or_default();
+    let parts: Vec<&str> = path_part.split('/').collect();
     if parts.len() >= 5 && parts[3] == "pull" {
-        Some(format!("{}/{}", parts[1], parts[2]))
+        let candidate = format!("{}/{}", parts[1], parts[2]);
+        is_valid_github_repo(&candidate).then_some(candidate)
     } else {
         None
     }
@@ -947,19 +1502,32 @@ fn compact_one_line(raw: &str, max_chars: usize) -> String {
     }
 }
 
+pub(crate) enum WatchReply {
+    Gateway(super::Replier),
+    Client { client_id: u64, req_id: String },
+}
+
 /// Asynchronous message payloads sent back to `Engine`.
 pub(crate) enum PrWatchAsync {
     Watched {
         scope: Scope,
         thread: String,
+        generation: u64,
         spec: PrWatchSpec,
-        reply: Option<super::Replier>,
+        reply: WatchReply,
         result: Box<Result<GhPrSnapshot, String>>,
     },
     Polled(Vec<PollOutcome>),
 }
 
 impl super::Engine {
+    pub(super) fn pr_watch_deadline(&self) -> Option<Instant> {
+        if self.draining.is_some() || self.update_reserved() {
+            return None;
+        }
+        self.pr_watches.next_deadline(Instant::now())
+    }
+
     pub(super) fn handle_pr_watch_parent_call(
         &mut self,
         caller: &crate::workers::Caller,
@@ -985,6 +1553,12 @@ impl super::Engine {
                 self.answer(reply, Ok(json!({ "watches": views })))
             }
             PrWatchCall::Unwatch { pr } => {
+                if pr == Some(0) {
+                    return self.answer(
+                        reply,
+                        Err("pr must be a positive pull request number.".into()),
+                    );
+                }
                 let crate::workers::Resolved::Hosted { scope, session } =
                     (match self.resolve(caller) {
                         Ok(r) => r,
@@ -1015,10 +1589,13 @@ impl super::Engine {
                 }
             }
             PrWatchCall::Watch { spec } => {
+                if self.draining.is_some() || self.update_reserved() {
+                    return self.answer(reply, Err(crate::handover::REFUSAL.into()));
+                }
                 if !spec.is_valid() {
                     return self.answer(
                         reply,
-                        Err("Provide a valid PR identifier, interval (60-300s), and wake cap (1-100)."
+                        Err("Provide a valid PR identifier, repo (`owner/repo`), interval (60-300s), and wake cap (1-100)."
                             .into()),
                     );
                 }
@@ -1036,41 +1613,86 @@ impl super::Engine {
                         ),
                     );
                 };
-                self.spawn_pr_watch_probe(scope, session, spec, Some(reply));
+                self.spawn_pr_watch_probe(scope, session, spec, WatchReply::Gateway(reply))
+            }
+        }
+    }
+
+    fn answer_watch_reply(
+        &mut self,
+        reply: WatchReply,
+        result: Result<Value, String>,
+    ) -> io::Result<()> {
+        match reply {
+            WatchReply::Gateway(replier) => self.answer(replier, result),
+            WatchReply::Client { client_id, req_id } => match result {
+                Ok(_) => self.reply(client_id, Server::Ack { id: req_id }),
+                Err(message) => self.reply(
+                    client_id,
+                    Server::Error {
+                        id: Some(req_id),
+                        message,
+                    },
+                ),
+            },
+        }
+    }
+
+    pub(super) fn spawn_pr_watch_probe(
+        &mut self,
+        scope: Scope,
+        thread: String,
+        spec: PrWatchSpec,
+        reply: WatchReply,
+    ) -> io::Result<()> {
+        let generation = self.pr_watches.begin_registration(&scope, &thread);
+        let reply_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(reply)));
+        let worker_slot = reply_slot.clone();
+        let tx = self.tx.clone();
+        let path_var = self.config.path.clone();
+        let cwd = scope.project.clone();
+        let probe_scope = scope.clone();
+        let probe_thread = thread.clone();
+        match std::thread::Builder::new()
+            .name("ox-pr-watch-probe".into())
+            .spawn(move || {
+                let Some(reply) = worker_slot.lock().unwrap_or_else(|p| p.into_inner()).take()
+                else {
+                    return;
+                };
+                let result = probe_gh_pr(&path_var, &cwd, spec.pr.as_deref(), spec.repo.as_deref());
+                let _ = tx.send(super::Message::PrWatch(Box::new(PrWatchAsync::Watched {
+                    scope: probe_scope,
+                    thread: probe_thread,
+                    generation,
+                    spec,
+                    reply,
+                    result: Box::new(result),
+                })));
+            }) {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                self.pr_watches
+                    .cancel_registration(&scope, &thread, generation);
+                if let Some(reply) = reply_slot.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    self.answer_watch_reply(
+                        reply,
+                        Err(format!("Could not start pull request probe: {err}")),
+                    )?;
+                }
                 Ok(())
             }
         }
     }
 
-    pub(super) fn spawn_pr_watch_probe(
-        &self,
-        scope: Scope,
-        thread: String,
-        spec: PrWatchSpec,
-        reply: Option<super::Replier>,
-    ) {
-        let tx = self.tx.clone();
-        let path_var = self.config.path.clone();
-        let cwd = scope.project.clone();
-        std::thread::Builder::new()
-            .name("ox-pr-watch-probe".into())
-            .spawn(move || {
-                let result = probe_gh_pr(&path_var, &cwd, spec.pr.as_deref(), spec.repo.as_deref());
-                let _ = tx.send(super::Message::PrWatch(Box::new(PrWatchAsync::Watched {
-                    scope,
-                    thread,
-                    spec,
-                    reply,
-                    result: Box::new(result),
-                })));
-            })
-            .ok();
-    }
-
-    pub(super) fn tick_pr_watches(&mut self) {
+    pub(super) fn tick_pr_watches(&mut self) -> io::Result<()> {
+        if self.draining.is_some() || self.update_reserved() {
+            return Ok(());
+        }
+        self.deliver_pending_pr_wakes()?;
         let due = self.pr_watches.due_batch(Instant::now());
         if due.is_empty() {
-            return;
+            return Ok(());
         }
         let tx = self.tx.clone();
         let path_var = self.config.path.clone();
@@ -1088,6 +1710,9 @@ impl super::Engine {
                     results.push(PollOutcome {
                         scope: job.scope,
                         thread: job.thread,
+                        generation: job.generation,
+                        expected_repo: job.expected_repo,
+                        expected_number: job.expected_number,
                         snapshot,
                     });
                 }
@@ -1101,6 +1726,45 @@ impl super::Engine {
                 .pr_watches
                 .apply_poll_results(Vec::new(), super::now_unix());
         }
+        Ok(())
+    }
+
+    pub(super) fn deliver_pending_pr_wakes(&mut self) -> io::Result<()> {
+        if self.draining.is_some() || self.update_reserved() {
+            return Ok(());
+        }
+        let due = self.pr_watches.pending_wakes_due(Instant::now());
+        for (scope, thread, generation, delivery_id, prompt) in due {
+            match self.wake_session_advisory(&scope, &thread, prompt, Some(delivery_id.clone()))? {
+                WakeOutcome::Accepted => {
+                    if self.pr_watches.complete_pending_wake(
+                        &scope,
+                        &thread,
+                        generation,
+                        &delivery_id,
+                    )? {
+                        self.refresh_session_pr_watch(&scope, &thread)?;
+                    }
+                }
+                WakeOutcome::DeferredDrain => break,
+                WakeOutcome::ScopeUnavailable(err) => {
+                    ox_host_service::errlog::record(&format!(
+                        "PR watch wakeup deferred for {}: {err}",
+                        scope.project.display()
+                    ));
+                    if self.pr_watches.record_wake_delivery_error(
+                        &scope,
+                        &thread,
+                        generation,
+                        err,
+                        Instant::now(),
+                    )? {
+                        self.refresh_session_pr_watch(&scope, &thread)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn finish_pr_watch_async(&mut self, msg: PrWatchAsync) -> io::Result<()> {
@@ -1109,48 +1773,51 @@ impl super::Engine {
             PrWatchAsync::Watched {
                 scope,
                 thread,
+                generation,
                 spec,
                 reply,
                 result,
-            } => match *result {
-                Ok(snapshot) => {
-                    match self.pr_watches.upsert_from_probe(
-                        scope.clone(),
-                        thread.clone(),
-                        &spec,
-                        snapshot,
-                        now,
-                    ) {
-                        Ok(view) => {
-                            self.refresh_session_pr_watch(&scope, &thread)?;
-                            if let Some(reply) = reply {
-                                self.answer(reply, Ok(json!({ "watch": view })))?;
+            } => {
+                let is_current = self
+                    .pr_watches
+                    .finish_registration(&scope, &thread, generation);
+                if !is_current {
+                    let payload = match self.pr_watches.get(&scope, &thread).cloned() {
+                        Some(current) => Ok(json!({ "watch": current, "superseded": true })),
+                        None => Err("PR watch registration was superseded or cancelled.".into()),
+                    };
+                    return self.answer_watch_reply(reply, payload);
+                }
+                match *result {
+                    Ok(snapshot) => {
+                        match self.pr_watches.upsert_from_probe(
+                            scope.clone(),
+                            thread.clone(),
+                            generation,
+                            &spec,
+                            snapshot,
+                            now,
+                        ) {
+                            Ok(view) => {
+                                self.refresh_session_pr_watch(&scope, &thread)?;
+                                self.answer_watch_reply(reply, Ok(json!({ "watch": view })))?;
                             }
-                        }
-                        Err(e) => {
-                            if let Some(reply) = reply {
-                                self.answer(reply, Err(e.to_string()))?;
+                            Err(e) => {
+                                self.answer_watch_reply(reply, Err(e.to_string()))?;
                             }
                         }
                     }
-                }
-                Err(err) => {
-                    if let Some(reply) = reply {
-                        self.answer(reply, Err(err))?;
-                    } else if let Some(live) = self.running.get_mut(&scope) {
-                        live.store.post_notice(err);
-                        self.process_scope(&scope, vec![], true)?;
+                    Err(err) => {
+                        self.answer_watch_reply(reply, Err(err))?;
                     }
                 }
-            },
+            }
             PrWatchAsync::Polled(outcomes) => {
-                let updates = self.pr_watches.apply_poll_results(outcomes, now)?;
-                for (scope, thread, wake) in updates {
+                let touched = self.pr_watches.apply_poll_results(outcomes, now)?;
+                for (scope, thread) in touched {
                     self.refresh_session_pr_watch(&scope, &thread)?;
-                    if let Some(prompt) = wake {
-                        self.wake_session_advisory(&scope, &thread, prompt)?;
-                    }
                 }
+                self.deliver_pending_pr_wakes()?;
             }
         }
         Ok(())
@@ -1191,48 +1858,67 @@ impl super::Engine {
     }
 
     /// Wake an owning session with an advisory message (used by PR watch & Quota auto-resume).
-    /// Reopens a cold scope if needed and queues a draft-preserving peer notice.
+    /// Reopens a cold scope safely if needed (never panicking if `ensure` fails) and queues
+    /// an idempotent draft-preserving peer notice.
     pub(super) fn wake_session_advisory(
         &mut self,
         scope: &Scope,
         thread: &str,
         prompt: String,
-    ) -> io::Result<()> {
+        event_id: Option<String>,
+    ) -> io::Result<WakeOutcome> {
         if self.draining.is_some() || self.update_reserved() {
-            return Ok(());
+            return Ok(WakeOutcome::DeferredDrain);
         }
-        if !self.running.contains_key(scope) {
-            let _ = self.ensure(scope, self.config.prepare().ok());
-        }
-        if let Some(live) = self.running.get_mut(scope)
-            && live.store.transcript(thread).is_none()
+        if !self.running.contains_key(scope)
+            && let Err(err) = self.ensure(scope, self.config.prepare().ok())
         {
+            return Ok(WakeOutcome::ScopeUnavailable(err.to_string()));
+        }
+        let Some(live) = self.running.get_mut(scope) else {
+            return Ok(WakeOutcome::ScopeUnavailable(format!(
+                "The project directory is unavailable: {}",
+                scope.project.display()
+            )));
+        };
+        if live.store.transcript(thread).is_none() {
             let _ = live
                 .store
                 .dispatch(ox_desk_core::actions::Action::SelectThread(
                     thread.to_owned(),
                 ));
         }
-        let id = self.ledger.data.worker_notices.next + 1;
-        self.ledger.change(|data| {
-            let outbox = &mut data.worker_notices;
-            outbox.next = id;
-            outbox.pending.push(crate::worker_notices::Notice {
-                id,
-                scope: scope.clone(),
-                session: thread.to_owned(),
-                text: prompt,
-                job: 0,
-                status: String::new(),
-                peer: true,
-                submitted: false,
-                announced: true,
-                published_to_routines: false,
-                event_id: None,
-            });
-        })?;
+        let already_queued = event_id.as_deref().is_some_and(|eid| {
+            self.ledger
+                .data
+                .worker_notices
+                .pending
+                .iter()
+                .any(|n| n.event_id.as_deref() == Some(eid))
+        });
+        if !already_queued {
+            let id = self.ledger.data.worker_notices.next + 1;
+            self.ledger.change(|data| {
+                let outbox = &mut data.worker_notices;
+                outbox.next = id;
+                outbox.pending.push(crate::worker_notices::Notice {
+                    id,
+                    scope: scope.clone(),
+                    session: thread.to_owned(),
+                    text: prompt,
+                    job: 0,
+                    status: String::new(),
+                    peer: true,
+                    submitted: false,
+                    announced: true,
+                    published_to_routines: false,
+                    event_id,
+                });
+            })?;
+        }
         self.process_scope(scope, vec![], true)?;
-        self.deliver_worker_notices()
+        self.deliver_worker_notices()?;
+        Ok(WakeOutcome::Accepted)
     }
 }
 
@@ -1242,7 +1928,7 @@ mod tests {
     use ox_desk_core::runtime::Route;
 
     #[test]
-    fn pr_watch_deduplicates_events_enforces_wake_cap_and_preserves_unknown_sidecar_fields() {
+    fn pr_watch_persists_pending_wake_enforces_wake_cap_and_preserves_future_sidecar_fields() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let bin = root.join("bin");
@@ -1253,13 +1939,18 @@ mod tests {
         fs::create_dir_all(&proj).unwrap();
 
         let gh_fixture = root.join("gh.json");
-        let inline_fixture = root.join("inline.json");
-        fs::write(&inline_fixture, "[]").unwrap();
+        let inline_page1 = root.join("inline1.json");
+        let inline_page2 = root.join("inline2.json");
+        let gh_argv_log = root.join("gh_argv.log");
+        fs::write(&inline_page1, "[]").unwrap();
+        fs::write(&inline_page2, "[]").unwrap();
         crate::executable::write(
             &bin.join("gh"),
             &format!(
-                "#!/bin/sh\nif [ \"$1\" = 'api' ]; then exec /bin/cat '{}'; fi\nexec /bin/cat '{}'\n",
-                inline_fixture.display(),
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = 'api' ]; then\n  case \"$*\" in\n    *'&page=1') exec /bin/cat '{}' ;;\n    *) exec /bin/cat '{}' ;;\n  esac\nfi\nexec /bin/cat '{}'\n",
+                gh_argv_log.display(),
+                inline_page1.display(),
+                inline_page2.display(),
                 gh_fixture.display()
             ),
         );
@@ -1289,10 +1980,15 @@ mod tests {
             .unwrap();
         };
 
-        // 1. Initial attach with all checks passing baselines current state without waking.
+        // 1. Initial attach baselines current state without waking and passes `--` before selector.
         write_pr("SUCCESS", "MERGEABLE", "CLEAN", json!([]));
         let path_var = bin.clone().into_os_string();
         let initial = probe_gh_pr(&path_var, &proj, Some("#812"), None).unwrap();
+        let logged_args = fs::read_to_string(&gh_argv_log).unwrap();
+        assert!(
+            logged_args.contains("-- 812"),
+            "expected `--` separator before positional selector: {logged_args}"
+        );
         assert_eq!(initial.view.number, 812);
         assert_eq!(initial.view.repo, "oxstack/ox");
         assert_eq!(initial.view.checks_passed, 2);
@@ -1303,6 +1999,11 @@ mod tests {
             route: Route::CODEX_SUBSCRIPTION,
         };
         let mut store = PrWatchStore::open(&state);
+        let gen1 = store.begin_registration(&scope, "t1");
+        assert_eq!(store.in_flight_registrations(), 1);
+        assert!(store.finish_registration(&scope, "t1", gen1));
+        assert_eq!(store.in_flight_registrations(), 0);
+
         let spec = PrWatchSpec {
             pr: Some("#812".into()),
             repo: None,
@@ -1311,56 +2012,110 @@ mod tests {
             reset_wakes: false,
         };
         let view = store
-            .upsert_from_probe(scope.clone(), "t1".into(), &spec, initial, 1000)
+            .upsert_from_probe(scope.clone(), "t1".into(), gen1, &spec, initial, 1000)
             .unwrap();
         assert!(view.watching);
         assert_eq!(view.summary_line(), "#812 · 2/2 checks · Watching");
 
-        // 2. Inject unknown fields into pr-watches-v1.json and reload to verify rollback/forward safety.
+        // 2. Inject future version + unknown fields + unrecognized entry into pr-watches-v1.json.
         let mut raw: Value =
             serde_json::from_slice(&fs::read(state.join(SIDECAR_FILE)).unwrap()).unwrap();
+        raw["version"] = json!(4);
         raw["future_top"] = json!("keep-me");
         raw["watches"][0]["future_watch_field"] = json!(42);
+        raw["watches"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"future_only_entry": true}));
         fs::write(state.join(SIDECAR_FILE), serde_json::to_vec(&raw).unwrap()).unwrap();
 
         let mut store = PrWatchStore::open(&state);
 
-        // 3. CI check fails -> wakes once with failed check name & URL.
+        // 3. CI check fails -> persists `pending_wake` with wake_count still 0 until delivered!
         write_pr("FAILURE", "MERGEABLE", "QUEUED", json!([]));
         let snap1 = probe_gh_pr(&path_var, &proj, Some("812"), Some("oxstack/ox")).unwrap();
-        let updates = store
+        let touched = store
             .apply_poll_results(
                 vec![PollOutcome {
                     scope: scope.clone(),
                     thread: "t1".into(),
+                    generation: gen1,
+                    expected_repo: "oxstack/ox".into(),
+                    expected_number: 812,
                     snapshot: Ok(snap1),
                 }],
                 1060,
             )
             .unwrap();
-        let wake1 = updates[0].2.as_ref().expect("first CI failure must wake");
-        assert!(wake1.contains("mac-desktop"));
-        assert!(wake1.contains("https://example.invalid/2"));
-        assert!(wake1.contains("never grants git push or PR merge permission"));
+        assert_eq!(touched.len(), 1);
+        assert_eq!(
+            store.get(&scope, "t1").unwrap().wake_count,
+            0,
+            "wake_count must remain 0 while delivery is deferred (e.g. during drain)"
+        );
 
-        // 4. Duplicate poll with exact same failure -> zero duplicate wake!
+        // Simulate restart/takeover during drain: reopening from disk retains the pending wake!
+        let mut store = PrWatchStore::open(&state);
+        let due_wakes = store.pending_wakes_due(Instant::now());
+        assert_eq!(due_wakes.len(), 1);
+        let (_, _, wake_gen, delivery_id1, wake1_prompt) = &due_wakes[0];
+        assert!(wake1_prompt.contains("mac-desktop"));
+        assert!(wake1_prompt.contains("https://example.invalid/2"));
+        assert!(wake1_prompt.contains("never grants git push or PR merge permission"));
+        assert!(
+            store
+                .complete_pending_wake(&scope, "t1", *wake_gen, delivery_id1)
+                .unwrap()
+        );
+        assert_eq!(store.get(&scope, "t1").unwrap().wake_count, 1);
+
+        // 4. Duplicate poll with exact same failure -> zero duplicate pending wake!
         let snap_dup = probe_gh_pr(&path_var, &proj, Some("812"), Some("oxstack/ox")).unwrap();
-        let updates_dup = store
+        store
             .apply_poll_results(
                 vec![PollOutcome {
                     scope: scope.clone(),
                     thread: "t1".into(),
+                    generation: gen1,
+                    expected_repo: "oxstack/ox".into(),
+                    expected_number: 812,
                     snapshot: Ok(snap_dup),
                 }],
                 1120,
             )
             .unwrap();
         assert!(
-            updates_dup[0].2.is_none(),
+            store.pending_wakes_due(Instant::now()).is_empty(),
             "already-reported CI failure must not spam-wake"
         );
 
-        // 5. Merge-queue ejection + conflict + Codex review -> wakes #2 and hits max_wakes=2 cap!
+        // 5. Multi-page inline comments (>100 across page 1 + page 2) + merge-queue ejection + conflict + review -> wake #2 pauses at cap!
+        let mut p1_comments = Vec::new();
+        for idx in 1..=100 {
+            p1_comments.push(json!({
+                "id": idx,
+                "updated_at": "2026-12-31T01:00:00Z",
+                "path": "src/lib.rs",
+                "line": idx,
+                "user": {"login": "astra"},
+                "body": format!("Page 1 comment #{idx}")
+            }));
+        }
+        fs::write(&inline_page1, serde_json::to_string(&p1_comments).unwrap()).unwrap();
+        fs::write(
+            &inline_page2,
+            serde_json::to_string(&json!([{
+                "id": 101,
+                "updated_at": "2026-12-31T01:05:00Z",
+                "path": "src/page2.rs",
+                "line": 42,
+                "user": {"login": "astra"},
+                "body": "Page 2 inline finding #101"
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+
         write_pr(
             "FAILURE",
             "CONFLICTING",
@@ -1368,43 +2123,288 @@ mod tests {
             json!([{"id": "rev-1", "state": "CHANGES_REQUESTED", "author": {"login": "chatgpt-codex-connector"}, "body": "P1: handle null field"}]),
         );
         let snap2 = probe_gh_pr(&path_var, &proj, Some("812"), Some("oxstack/ox")).unwrap();
-        let updates2 = store
+        store
             .apply_poll_results(
                 vec![PollOutcome {
                     scope: scope.clone(),
                     thread: "t1".into(),
+                    generation: gen1,
+                    expected_repo: "oxstack/ox".into(),
+                    expected_number: 812,
                     snapshot: Ok(snap2),
                 }],
                 1180,
             )
             .unwrap();
-        let wake2 = updates2[0]
-            .2
-            .as_ref()
-            .expect("ejection + review + conflict must wake");
+        let due2 = store.pending_wakes_due(Instant::now());
+        assert_eq!(due2.len(), 1);
+        let (_, _, gen_due2, del_id2, wake2) = &due2[0];
         assert!(wake2.contains("Ejected from the merge queue"));
         assert!(wake2.contains("CONFLICTING"));
         assert!(wake2.contains("chatgpt-codex-connector"));
+        assert!(
+            wake2.contains("Page 2 inline finding #101"),
+            "must paginate inline review comments beyond page 1; wake2={wake2}\nlog={}",
+            fs::read_to_string(&gh_argv_log).unwrap_or_default()
+        );
+        assert!(
+            store
+                .complete_pending_wake(&scope, "t1", *gen_due2, del_id2)
+                .unwrap()
+        );
         let paused_view = store.get(&scope, "t1").unwrap();
         assert!(!paused_view.watching);
         assert_eq!(paused_view.wake_count, 2);
 
-        // Verify unknown fields survived rewrites!
+        // Verify future version, unknown fields, and unrecognized entries survived rewrites!
         let reloaded: Value =
             serde_json::from_slice(&fs::read(state.join(SIDECAR_FILE)).unwrap()).unwrap();
+        assert_eq!(reloaded["version"], json!(4));
         assert_eq!(reloaded["future_top"], json!("keep-me"));
         assert_eq!(reloaded["watches"][0]["future_watch_field"], json!(42));
+        assert!(
+            reloaded["watches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["future_only_entry"] == true)
+        );
 
         // 6. Re-arming with reset_wakes=true resets wake_count to 0 and resumes watching.
+        let gen2 = store.begin_registration(&scope, "t1");
+        assert!(store.finish_registration(&scope, "t1", gen2));
         let reset_spec = PrWatchSpec {
             reset_wakes: true,
             ..spec
         };
         let snap3 = probe_gh_pr(&path_var, &proj, Some("812"), Some("oxstack/ox")).unwrap();
         let resumed = store
-            .upsert_from_probe(scope, "t1".into(), &reset_spec, snap3, 1240)
+            .upsert_from_probe(scope.clone(), "t1".into(), gen2, &reset_spec, snap3, 1240)
             .unwrap();
         assert!(resumed.watching);
         assert_eq!(resumed.wake_count, 0);
+    }
+
+    #[test]
+    fn discards_stale_generations_mismatched_pr_identities_invalid_selectors_and_fifo_churn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let state = root.join("state");
+        let proj = root.join("repo");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+
+        // 1. Strict gh argument injection rejection
+        for bad_repo in [
+            "-flag/repo",
+            "owner/-repo",
+            "owner/../etc",
+            "owner/repo/extra",
+            "owner/repo with space",
+            "../escape",
+        ] {
+            assert!(
+                !is_valid_github_repo(bad_repo),
+                "must reject repo {bad_repo:?}"
+            );
+        }
+        for bad_sel in [
+            "--web",
+            "-R",
+            "0",
+            "#0",
+            "oxstack/ox#0",
+            "main..HEAD",
+            "https://github.com/oxstack/../../etc/pull/1",
+            "branch with spaces",
+        ] {
+            assert!(
+                !is_valid_pr_selector(bad_sel),
+                "must reject selector {bad_sel:?}"
+            );
+        }
+        assert!(is_valid_github_repo("oxstack/ox"));
+        assert!(is_valid_pr_selector("#812"));
+        assert!(is_valid_pr_selector("oxstack/ox#812"));
+        assert!(is_valid_pr_selector(
+            "https://github.com/oxstack/ox/pull/812"
+        ));
+        assert!(is_valid_pr_selector("feat/wave2-pr-watch"));
+
+        // 2. Corrupt sidecar is never overwritten with empty v1
+        fs::write(state.join(SIDECAR_FILE), b"corrupt-sidecar!").unwrap();
+        let mut corrupt = PrWatchStore::open(&state);
+        let scope = Scope {
+            project: proj.clone(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let dummy_snap = |number: u64, repo: &str, event_count: usize| GhPrSnapshot {
+            view: PrWatchView {
+                number,
+                repo: repo.into(),
+                title: format!("PR {number}"),
+                url: format!("https://github.com/{repo}/pull/{number}"),
+                state: "OPEN".into(),
+                watching: true,
+                max_wakes: 10,
+                interval_secs: 60,
+                ..Default::default()
+            },
+            head_oid: "sha1".into(),
+            in_merge_queue: false,
+            events: (0..event_count)
+                .map(|i| DetectedPrEvent {
+                    key: format!("ev:{i}"),
+                    summary: format!("Event {i}"),
+                })
+                .collect(),
+        };
+        assert!(
+            corrupt
+                .upsert_from_probe(
+                    scope.clone(),
+                    "t1".into(),
+                    1,
+                    &PrWatchSpec::default(),
+                    dummy_snap(10, "oxstack/ox", 0),
+                    100
+                )
+                .is_err()
+        );
+        assert_eq!(
+            fs::read(state.join(SIDECAR_FILE)).unwrap(),
+            b"corrupt-sidecar!"
+        );
+        fs::remove_file(state.join(SIDECAR_FILE)).unwrap();
+
+        // 3. Stale generation & mismatched `(repo, number)` polls are discarded, and >500 events never FIFO-churn!
+        let mut store = PrWatchStore::open(&state);
+        let g1 = store.begin_registration(&scope, "t1");
+        let g2 = store.begin_registration(&scope, "t1");
+        assert!(
+            !store.finish_registration(&scope, "t1", g1),
+            "older probe generation g1 must be superseded by g2"
+        );
+        assert!(store.finish_registration(&scope, "t1", g2));
+
+        // Seed 600 baseline events (> old 256 cap) on PR #900 in oxstack/ox.
+        store
+            .upsert_from_probe(
+                scope.clone(),
+                "t1".into(),
+                g2,
+                &PrWatchSpec::default(),
+                dummy_snap(900, "oxstack/ox", 600),
+                200,
+            )
+            .unwrap();
+
+        // Poll with stale generation g1 (carrying a brand-new event) -> discarded!
+        let mut stale_snap = dummy_snap(900, "oxstack/ox", 1);
+        stale_snap.events.push(DetectedPrEvent {
+            key: "stale:new".into(),
+            summary: "From stale poll".into(),
+        });
+        store
+            .apply_poll_results(
+                vec![PollOutcome {
+                    scope: scope.clone(),
+                    thread: "t1".into(),
+                    generation: g1,
+                    expected_repo: "oxstack/ox".into(),
+                    expected_number: 900,
+                    snapshot: Ok(stale_snap),
+                }],
+                260,
+            )
+            .unwrap();
+        assert!(store.pending_wakes_due(Instant::now()).is_empty());
+
+        // Poll with wrong PR number (#812) despite generation g2 -> discarded!
+        let mut wrong_pr = dummy_snap(812, "oxstack/ox", 0);
+        wrong_pr.events.push(DetectedPrEvent {
+            key: "wrong:pr".into(),
+            summary: "Wrong PR".into(),
+        });
+        store
+            .apply_poll_results(
+                vec![PollOutcome {
+                    scope: scope.clone(),
+                    thread: "t1".into(),
+                    generation: g2,
+                    expected_repo: "oxstack/ox".into(),
+                    expected_number: 900,
+                    snapshot: Ok(wrong_pr),
+                }],
+                270,
+            )
+            .unwrap();
+        assert_eq!(store.get(&scope, "t1").unwrap().number, 900);
+        assert!(store.pending_wakes_due(Instant::now()).is_empty());
+
+        // Repeated polls with the exact same 600 events -> zero FIFO eviction churn!
+        for tick in 0..3 {
+            store
+                .apply_poll_results(
+                    vec![PollOutcome {
+                        scope: scope.clone(),
+                        thread: "t1".into(),
+                        generation: g2,
+                        expected_repo: "oxstack/ox".into(),
+                        expected_number: 900,
+                        snapshot: Ok(dummy_snap(900, "oxstack/ox", 600)),
+                    }],
+                    300 + tick * 60,
+                )
+                .unwrap();
+            assert!(
+                store.pending_wakes_due(Instant::now()).is_empty(),
+                "600-event snapshot churned on poll {tick}"
+            );
+        }
+
+        // 4. Dual-engine absorb reconciles duplicate `(scope, thread)` by generation & wake progress.
+        let secondary = root.join("secondary");
+        fs::create_dir_all(&secondary).unwrap();
+        let mut sec_store = PrWatchStore::open(&secondary);
+        let sec_gen = 99;
+        sec_store
+            .upsert_from_probe(
+                scope.clone(),
+                "t1".into(),
+                sec_gen,
+                &PrWatchSpec::default(),
+                dummy_snap(900, "oxstack/ox", 601),
+                500,
+            )
+            .unwrap();
+        let mut sec_poll_snap = dummy_snap(900, "oxstack/ox", 601);
+        sec_poll_snap.events.push(DetectedPrEvent {
+            key: "ev:secondary-wake".into(),
+            summary: "Secondary detected failure".into(),
+        });
+        sec_store
+            .apply_poll_results(
+                vec![PollOutcome {
+                    scope: scope.clone(),
+                    thread: "t1".into(),
+                    generation: sec_gen,
+                    expected_repo: "oxstack/ox".into(),
+                    expected_number: 900,
+                    snapshot: Ok(sec_poll_snap),
+                }],
+                560,
+            )
+            .unwrap();
+        assert_eq!(sec_store.pending_wakes_due(Instant::now()).len(), 1);
+
+        absorb_sidecar(&state, &secondary).unwrap();
+        let merged = PrWatchStore::open(&state);
+        assert_eq!(merged.get(&scope, "t1").unwrap().last_checked_at, Some(560));
+        assert_eq!(
+            merged.pending_wakes_due(Instant::now()).len(),
+            1,
+            "absorb must preserve secondary's pending wake progress rather than dropping duplicate (scope, thread)"
+        );
     }
 }

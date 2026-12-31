@@ -8471,6 +8471,24 @@ impl Render for Mobile {
                         },
                     )
                     .child(body)
+                    .when_some(self.hook_approval_overlay(cx), |root, sheet| {
+                        root.child(
+                            div()
+                                .id("hook-approval-overlay")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .bg(rgb(palette.bg))
+                                .flex()
+                                .flex_col()
+                                .min_h_0()
+                                .pt(padding)
+                                .pr(side.right)
+                                .pb(body_bottom)
+                                .pl(side.left)
+                                .child(scroll("hook-approval-scroll").child(sheet)),
+                        )
+                    })
                     .when_some(self.cabinet.clone(), |root, cabinet| {
                         root.child(
                             div()
@@ -9044,8 +9062,7 @@ impl Mobile {
                     .store()
                     .is_some_and(|s| s.composer_layer_open(self.owner())),
             home_actions: self.screen == Screen::Projects && self.overview.more_open,
-            hook_approval: (self.screen == Screen::Project || self.screen == Screen::Projects)
-                && self.projects_ui.pending_hooks.is_some(),
+            hook_approval: self.projects_ui.pending_hooks.is_some(),
             project_settings: self.screen == Screen::Project && self.projects_ui.show_settings,
             review_note: self.screen == Screen::TurnReview
                 && self
@@ -9099,7 +9116,10 @@ impl Mobile {
                 self.refresh_conversation(window, cx);
             }
             Step::HomeActions => self.overview.more_open = false,
-            Step::HookApproval => self.projects_ui.pending_hooks = None,
+            Step::HookApproval => {
+                self.projects_ui.pending_hooks = None;
+                self.projects_ui.hook_details_expanded = false;
+            }
             // Back steps out of Project Settings first, the way its Done
             // button does, so one Back never skips the project.
             Step::ProjectSettings => self.projects_ui.show_settings = false,

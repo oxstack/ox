@@ -49,6 +49,7 @@ pub(crate) fn starts_work(action: &Action) -> bool {
             | Action::ExecuteCommand(_)
             | Action::NativeCommand(..)
             | Action::PaletteCommand(..)
+            | Action::WatchPr(..)
             | Action::InvestigatePr(_)
             | Action::CompactThread(_)
     )
@@ -127,6 +128,11 @@ mod tests {
     fn only_work_starting_actions_are_refused_while_draining() {
         assert!(starts_work(&Action::SendText(None, "hi".into())));
         assert!(starts_work(&Action::Submit(None)));
+        assert!(starts_work(&Action::WatchPr(
+            "t".into(),
+            ox_desk_core::pr_watch::PrWatchSpec::default()
+        )));
+        assert!(!starts_work(&Action::StopWatchingPr("t".into(), None)));
         assert!(!starts_work(&Action::Stop("t".into())));
         assert!(!starts_work(&Action::SelectThread("t".into())));
         assert!(!starts_work(&Action::AnswerAsk(

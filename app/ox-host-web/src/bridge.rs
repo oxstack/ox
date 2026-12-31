@@ -239,6 +239,38 @@ impl Access {
         }
         Ok(None)
     }
+    /// Whether `project` (or an enclosing host project) is known to this authenticated session.
+    fn project_authorized(&self, app: &App, project: &Path) -> bool {
+        self.projects
+            .iter()
+            .any(|p| p == project || ox_desk_core::projects::contains(p, project))
+            || app.discovered.lock().unwrap().iter().any(|s| {
+                s.project == project || ox_desk_core::projects::contains(&s.project, project)
+            })
+    }
+
+    fn filter_outgoing_frame(&self, app: &App, bytes: &[u8]) -> Option<Vec<u8>> {
+        if !bytes.starts_with(br#"{"type":"transcript_search","#) {
+            return None;
+        }
+        let Ok(Server::TranscriptSearch {
+            id,
+            query,
+            mut hits,
+        }) = serde_json::from_slice::<Server>(bytes)
+        else {
+            return None;
+        };
+        let before = hits.len();
+        hits.retain(|hit| {
+            self.reachable(app, &hit.scope) || self.project_authorized(app, &hit.scope.project)
+        });
+        if hits.len() == before {
+            return None;
+        }
+        serde_json::to_vec(&Server::TranscriptSearch { id, query, hits }).ok()
+    }
+
     /// Whether a scope may be subscribed: listed in the hello, or discovered on this host.
     pub(crate) fn reachable(&self, app: &App, scope: &Scope) -> bool {
         // The Hello can predate API model discovery. The host validates the provider and
@@ -296,6 +328,20 @@ impl Access {
                 return Some((
                     Some(id.clone()),
                     "Enter a valid transcript search query of up to 512 bytes.".into(),
+                ));
+            }
+            if query
+                .scope
+                .as_ref()
+                .is_some_and(|s| !self.reachable(app, s))
+                || query
+                    .project
+                    .as_ref()
+                    .is_some_and(|p| !self.project_authorized(app, p))
+            {
+                return Some((
+                    Some(id.clone()),
+                    "This project or billing route is not available on this host.".into(),
                 ));
             }
         }
@@ -520,73 +566,66 @@ impl Access {
                 project,
                 name,
                 approved_hooks,
+                operation_id,
                 ..
             } if self.ready
                 && !id.is_empty()
                 && id.len() <= 96
                 && name.as_ref().is_none_or(|n| n.len() <= 128)
                 && approved_hooks.len() <= 32
-                && approved_hooks.iter().all(|h| h.len() <= 128) =>
+                && approved_hooks.iter().all(|h| h.len() <= 128)
+                && operation_id
+                    .as_ref()
+                    .is_none_or(|op| !op.is_empty() && op.len() <= 128) =>
             {
-                self.projects.contains(project)
-                    || app
-                        .discovered
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .any(|s| &s.project == project)
+                self.project_authorized(app, project)
             }
             Client::Worktrees { id, project } if self.ready && !id.is_empty() && id.len() <= 96 => {
-                self.projects.contains(project)
-                    || app
-                        .discovered
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .any(|s| &s.project == project)
+                self.project_authorized(app, project)
             }
             Client::RemoveWorktree {
                 id,
                 project,
                 path,
                 approved_hooks,
+                operation_id,
                 ..
             } if self.ready
                 && !id.is_empty()
                 && id.len() <= 96
                 && !path.as_os_str().is_empty()
                 && approved_hooks.len() <= 32
-                && approved_hooks.iter().all(|h| h.len() <= 128) =>
+                && approved_hooks.iter().all(|h| h.len() <= 128)
+                && operation_id
+                    .as_ref()
+                    .is_none_or(|op| !op.is_empty() && op.len() <= 128) =>
             {
-                self.projects.contains(project)
-                    || app
-                        .discovered
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .any(|s| &s.project == project)
+                self.project_authorized(app, project)
             }
             Client::RunProjectAction {
                 id,
                 project,
+                checkout,
                 action,
                 approved_sha256,
                 ..
             } if self.ready
                 && self.project_actions
+                && matches!(
+                    self.class,
+                    crate::admin::DeviceClass::Desktop | crate::admin::DeviceClass::Phone
+                )
                 && !id.is_empty()
                 && id.len() <= 96
                 && !action.is_empty()
                 && action.len() <= 64
-                && approved_sha256.as_ref().is_none_or(|s| s.len() <= 128) =>
+                && approved_sha256.as_ref().is_none_or(|s| s.len() <= 128)
+                && checkout.as_ref().is_none_or(|co| {
+                    self.project_authorized(app, co)
+                        || ox_desk_core::projects::contains(project, co)
+                }) =>
             {
-                self.projects.contains(project)
-                    || app
-                        .discovered
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .any(|s| &s.project == project)
+                self.project_authorized(app, project)
             }
             Client::ApproveRepoHook {
                 id,
@@ -594,26 +633,33 @@ impl Access {
                 sha256,
             } if self.ready
                 && self.project_actions
+                && matches!(
+                    self.class,
+                    crate::admin::DeviceClass::Desktop | crate::admin::DeviceClass::Phone
+                )
                 && !id.is_empty()
                 && id.len() <= 96
                 && !sha256.is_empty()
                 && sha256.len() <= 32
                 && sha256.iter().all(|h| h.len() <= 128) =>
             {
-                self.projects.contains(project)
-                    || app
-                        .discovered
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .any(|s| &s.project == project)
+                self.project_authorized(app, project)
             }
             Client::SearchTranscripts { id, query }
                 if self.ready
                     && self.transcript_search
+                    && matches!(
+                        self.class,
+                        crate::admin::DeviceClass::Desktop | crate::admin::DeviceClass::Phone
+                    )
                     && !id.is_empty()
                     && id.len() <= 96
-                    && query.is_valid() =>
+                    && query.is_valid()
+                    && query.scope.as_ref().is_none_or(|s| self.reachable(app, s))
+                    && query
+                        .project
+                        .as_ref()
+                        .is_none_or(|p| self.project_authorized(app, p)) =>
             {
                 true
             }
@@ -861,7 +907,9 @@ pub(crate) async fn session(app: App, id: String, mut ws: WebSocket, compressed:
                         let Ok(declare)=access.host(&app,&buf) else{break};
                         if let Some(declare)=declare
                             && (!app.state.lock().unwrap().alive(&id) || !matches!(timeout(Duration::from_secs(5),write(&mut w,&declare)).await,Ok(Ok(())))){break}
-                        compressor.message_in_steps(&[&buf, b"\n"]).await
+                        let rewritten = access.filter_outgoing_frame(&app, &buf);
+                        let payload: &[u8] = rewritten.as_deref().unwrap_or(&buf);
+                        compressor.message_in_steps(&[payload, b"\n"]).await
                     }
                 };
                 buf.clear();
@@ -1259,6 +1307,7 @@ mod tests {
                 name: Some("fix".into()),
                 approved_hooks: Vec::new(),
                 skip_hooks: false,
+                operation_id: None,
             }
         ));
         assert!(a.permit(
@@ -1277,6 +1326,7 @@ mod tests {
                 force: false,
                 approved_hooks: Vec::new(),
                 skip_hooks: false,
+                operation_id: None,
             }
         ));
         assert!(!a.permit(
@@ -1287,6 +1337,7 @@ mod tests {
                 name: None,
                 approved_hooks: Vec::new(),
                 skip_hooks: false,
+                operation_id: None,
             }
         ));
         assert!(!a.permit(

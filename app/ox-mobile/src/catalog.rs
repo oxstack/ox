@@ -106,6 +106,7 @@ pub(crate) struct Catalog {
     transcript_task: Option<Task<()>>,
     transcript_query: String,
     transcript_hits: Vec<ox_desk_core::transcript_search::TranscriptSearchHit>,
+    transcript_error: Option<String>,
     _search: Subscription,
 }
 
@@ -199,6 +200,7 @@ impl Catalog {
             transcript_task: None,
             transcript_query: String::new(),
             transcript_hits: Vec::new(),
+            transcript_error: None,
             _search: subscription,
         }
     }
@@ -211,9 +213,13 @@ impl Catalog {
         self.transcript_task = None;
         let trimmed = self.query.trim().to_owned();
         if trimmed.is_empty() {
-            if !self.transcript_hits.is_empty() || !self.transcript_query.is_empty() {
+            if !self.transcript_hits.is_empty()
+                || !self.transcript_query.is_empty()
+                || self.transcript_error.is_some()
+            {
                 self.transcript_query.clear();
                 self.transcript_hits.clear();
+                self.transcript_error = None;
                 self.invalidate_rows();
             }
             return;
@@ -245,7 +251,16 @@ impl Catalog {
                     return;
                 }
                 app.catalog.transcript_query = expected.to_lowercase();
-                app.catalog.transcript_hits = result.unwrap_or_default();
+                match result {
+                    Ok(hits) => {
+                        app.catalog.transcript_error = None;
+                        app.catalog.transcript_hits = hits;
+                    }
+                    Err(error) => {
+                        app.catalog.transcript_hits.clear();
+                        app.catalog.transcript_error = Some(error.to_string());
+                    }
+                }
                 app.catalog.invalidate_rows();
                 cx.notify();
             });
@@ -723,6 +738,7 @@ impl Catalog {
         self.transcript_task = None;
         self.transcript_query.clear();
         self.transcript_hits.clear();
+        self.transcript_error = None;
         self.backoff = Backoff::default();
         self.retry_timer = None;
         self.resuming = false;
@@ -1060,6 +1076,7 @@ impl Catalog {
         self.transcript_task = None;
         self.transcript_query.clear();
         self.transcript_hits.clear();
+        self.transcript_error = None;
     }
 
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -1161,6 +1178,22 @@ impl Catalog {
                 .child(strip);
         }
         view = view.child(self.search_bar(entity, window, cx));
+        if !self.query.trim().is_empty()
+            && let Some(err) = &self.transcript_error
+        {
+            view = view.child(arcade::banner_dismiss(
+                palette,
+                Tone::Warning,
+                "TRANSCRIPT SEARCH",
+                format!("Full-text transcript search unavailable (showing title matches): {err}"),
+                "dismiss-catalog-transcript-error",
+                window.listener_for(entity, |app, _, _, cx| {
+                    app.catalog.transcript_error = None;
+                    cx.notify();
+                }),
+                cx,
+            ));
+        }
         let retry = || {
             button("catalog-retry", "Retry")
                 .disabled(self.pending.is_some())
@@ -1906,7 +1939,11 @@ impl Catalog {
                         status: "idle".into(),
                         updated_at: hit.updated_at,
                         capabilities: vec!["open".into()],
-                        detail: serde_json::Value::Null,
+                        detail: if hit.worker {
+                            serde_json::json!({ "worker": true })
+                        } else {
+                            serde_json::Value::Null
+                        },
                     };
                     inputs.push(make_row(&hit.scope, &synth, &synth, false));
                 }

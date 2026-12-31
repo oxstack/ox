@@ -26,6 +26,8 @@ pub struct TranscriptSearchHit {
     pub thread_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worker: bool,
     pub title: String,
     pub snippet: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

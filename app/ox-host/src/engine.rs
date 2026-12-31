@@ -625,6 +625,9 @@ pub(crate) struct Engine {
     routine_clock: routines::RoutineClock,
     pr_watches: pr_watch::PrWatchStore,
     quota_resumes: quota_resume::QuotaResumeStore,
+    subprocs: crate::subproc::SubprocRegistry,
+    worktree_ops: std::sync::Arc<crate::repo_config::WorktreeOpCoordinator>,
+    transcript_searches: std::sync::Arc<crate::transcript_index::TranscriptSearchCoordinator>,
     /// Alerts for parent-answerable worker requests, held until their grace ends.
     held_alerts: Vec<HeldAlert>,
     last_mode_policy: Option<HostPolicy>,
@@ -654,6 +657,7 @@ mod target_moves;
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.subprocs.cancel_all();
         self.routine_clock.cancel_all_preflights();
         self.schema_reader.shutdown();
     }
@@ -835,6 +839,11 @@ impl Engine {
             routine_clock: routines::RoutineClock::default(),
             pr_watches,
             quota_resumes,
+            subprocs: crate::subproc::SubprocRegistry::new(),
+            worktree_ops: std::sync::Arc::new(crate::repo_config::WorktreeOpCoordinator::default()),
+            transcript_searches: std::sync::Arc::new(
+                crate::transcript_index::TranscriptSearchCoordinator::default(),
+            ),
             held_alerts: Vec::new(),
             last_mode_policy: HostPolicy::read(host_dir).ok(),
             schema_reader: Default::default(),
@@ -915,8 +924,8 @@ impl Engine {
                 .chain(self.move_check_deadline())
                 .chain(self.move_send.activation_deadline())
                 .chain(self.shell_wait_deadline())
-                .chain(self.pr_watches.next_deadline())
-                .chain(self.quota_resumes.next_deadline(now_unix()))
+                .chain(self.pr_watch_deadline())
+                .chain(self.quota_resume_deadline(now_unix()))
                 .min();
             let msg = if deadline.is_some_and(|at| at <= Instant::now()) {
                 // An overdue timer must not starve the mailbox: a reply, ListProcesses or
@@ -996,7 +1005,7 @@ impl Engine {
                     }
                     self.advance_flows()?;
                     self.expire_shell_waits(now)?;
-                    self.tick_pr_watches();
+                    self.tick_pr_watches()?;
                     self.tick_quota_resumes()?;
                 }
                 Some(Message::PrWatch(async_msg)) => self.finish_pr_watch_async(*async_msg)?,
@@ -1024,6 +1033,7 @@ impl Engine {
                 }
                 Some(Message::Stop) => {
                     self.replacement = None;
+                    self.subprocs.cancel_all();
                     crate::handover::record(&self.state_dir, "stop", self.running_turns())?;
                     break;
                 }
@@ -1143,11 +1153,17 @@ impl Engine {
                     );
                 }
                 Some(Message::Disconnect(id)) => {
+                    let was_reserved = self.update_reserved();
                     self.clients.remove(&id);
+                    self.transcript_searches.forget_client(id);
                     self.drop_history_relay(id)?;
                     self.withdraw_activations(|request| matches!(
                         &request.activation, mode_requests::Activation::RemoteHandoff { client, .. } if *client == id
                     ), "The desktop disconnected before approving the handoff.")?;
+                    if was_reserved && !self.update_reserved() && self.draining.is_none() {
+                        self.tick_pr_watches()?;
+                        self.tick_quota_resumes()?;
+                    }
                 }
                 Some(Message::Request(id, request)) => {
                     if let Err(e) = self.request(id, *request) {
@@ -1835,6 +1851,9 @@ impl Engine {
                         };
                     }
                     Action::WatchPr(thread, spec) if approval.is_none() => {
+                        if self.draining.is_some() || self.update_reserved() {
+                            return self.reply(id, fail(crate::handover::REFUSAL.into()));
+                        }
                         if thread.is_empty() || thread.len() > 256 || !spec.is_valid() {
                             return self.reply(
                                 id,
@@ -1844,11 +1863,24 @@ impl Engine {
                                 ),
                             );
                         }
-                        self.spawn_pr_watch_probe(scope, thread, spec, None);
-                        return self.reply(id, Server::Ack { id: key });
+                        return self.spawn_pr_watch_probe(
+                            scope,
+                            thread,
+                            spec,
+                            pr_watch::WatchReply::Client {
+                                client_id: id,
+                                req_id: key,
+                            },
+                        );
                     }
                     Action::StopWatchingPr(thread, pr) if approval.is_none() => {
-                        self.pr_watches.remove(&scope, &thread, pr)?;
+                        if pr == Some(0) {
+                            return self
+                                .reply(id, fail("Provide a positive pull request number.".into()));
+                        }
+                        if let Err(err) = self.pr_watches.remove(&scope, &thread, pr) {
+                            return self.reply(id, fail(err.to_string()));
+                        }
                         self.refresh_session_pr_watch(&scope, &thread)?;
                         return self.reply(id, Server::Ack { id: key });
                     }
@@ -1865,8 +1897,17 @@ impl Engine {
                             );
                         };
                         let prompt = pr_watch::format_investigate_prompt(&view);
-                        self.wake_session_advisory(&scope, &thread, prompt)?;
-                        return self.reply(id, Server::Ack { id: key });
+                        match self.wake_session_advisory(&scope, &thread, prompt, None)? {
+                            pr_watch::WakeOutcome::Accepted => {
+                                return self.reply(id, Server::Ack { id: key });
+                            }
+                            pr_watch::WakeOutcome::DeferredDrain => {
+                                return self.reply(id, fail(crate::handover::REFUSAL.into()));
+                            }
+                            pr_watch::WakeOutcome::ScopeUnavailable(err) => {
+                                return self.reply(id, fail(err));
+                            }
+                        }
                     }
                     Action::ArmQuotaResume(thread, expected_resets_at) if approval.is_none() => {
                         let now = now_unix();
@@ -1888,7 +1929,9 @@ impl Engine {
                         }
                     }
                     Action::CancelQuotaResume(thread) if approval.is_none() => {
-                        self.quota_resumes.cancel(&scope, &thread, true)?;
+                        if let Err(err) = self.quota_resumes.cancel(&scope, &thread, true) {
+                            return self.reply(id, fail(err.to_string()));
+                        }
                         self.refresh_session_quota_mark(&scope, &thread)?;
                         return self.reply(id, Server::Ack { id: key });
                     }
@@ -1896,13 +1939,20 @@ impl Engine {
                         if self.draining.is_some() || self.update_reserved() {
                             return self.reply(id, fail(crate::handover::REFUSAL.into()));
                         }
-                        let _ = self.quota_resumes.cancel(&scope, &thread, false);
-                        if matches!(
-                            scope.route.runtime,
-                            Runtime::Codex | Runtime::Claude | Runtime::Antigravity
-                        ) {
+                        if let Err(err) = self.quota_resumes.cancel(&scope, &thread, false) {
+                            return self.reply(id, fail(err.to_string()));
+                        }
+                        let native_compact = self.running.get(&scope).map_or_else(
+                            || matches!(scope.route.runtime, Runtime::Codex | Runtime::Claude),
+                            |live| {
+                                live.store
+                                    .parse_command(Some(&thread), "/compact")
+                                    .is_some()
+                            },
+                        );
+                        if native_compact {
                             Action::PaletteCommand(Some(thread), "/compact".into())
-                        } else if scope.route.runtime == Runtime::OpenCode {
+                        } else {
                             let model = match &scope.route.billing {
                                 ox_desk_core::runtime::Billing::Api(alias) => Some(alias.clone()),
                                 ox_desk_core::runtime::Billing::Subscription => None,
@@ -1910,17 +1960,12 @@ impl Engine {
                             Action::StartHandoff(HandoffStart {
                                 host: None,
                                 source: thread,
-                                runtime: Runtime::OpenCode,
+                                runtime: scope.route.runtime,
                                 model,
                                 mode: Default::default(),
                                 request: "Summarize our progress, active file changes, verified checks, and remaining next steps so we can continue in a compact context window.".into(),
                                 yolo_confirmed: false,
                             })
-                        } else {
-                            Action::SendText(
-                                Some(thread),
-                                "Summarize our progress, active file changes, verified checks, and remaining next steps into a compact checkpoint.".into(),
-                            )
                         }
                     }
                     other => other,
@@ -1947,8 +1992,12 @@ impl Engine {
                         );
                     }
                     self.drop_grant(&scope, &thread)?;
-                    let _ = self.quota_resumes.cancel(&scope, &thread, false);
-                    let _ = self.pr_watches.remove(&scope, &thread, None);
+                    if let Err(err) = self.quota_resumes.cancel(&scope, &thread, false) {
+                        return self.reply(id, fail(err.to_string()));
+                    }
+                    if let Err(err) = self.pr_watches.remove(&scope, &thread, None) {
+                        return self.reply(id, fail(err.to_string()));
+                    }
                     self.end_children(&scope, &thread)?;
                     return self.reply(id, Server::Ack { id: key });
                 }
@@ -2221,15 +2270,30 @@ impl Engine {
                 name,
                 approved_hooks,
                 skip_hooks,
+                operation_id,
             } => {
-                if key.is_empty() || key.len() > 256 {
+                if key.is_empty()
+                    || key.len() > 256
+                    || operation_id
+                        .as_ref()
+                        .is_some_and(|op| op.is_empty() || op.len() > 128)
+                {
                     return Err(io::Error::other("Invalid worktree request ID"));
+                }
+                if !self
+                    .clients
+                    .get(&id)
+                    .is_some_and(|c| c.version.is_some() && !c.terminal)
+                {
+                    return Err(io::Error::other("Complete the host handshake first"));
                 }
                 // `git worktree add` checks out a whole tree and can take seconds on a
                 // large repository, so it never runs on the engine loop.
                 let config = self.config.clone();
                 let state_dir = self.state_dir.clone();
                 let scopes = self.scope_projects();
+                let subprocs = self.subprocs.clone();
+                let worktree_ops = self.worktree_ops.clone();
                 let tx = self.tx.clone();
                 let err_key = key.clone();
                 let now = now_unix();
@@ -2247,89 +2311,179 @@ impl Engine {
                                 },
                             )
                         } else {
-                            let parsed_cfg = crate::repo_config::parse_repo_config(&project).ok();
-                            if let Some(cfg) = &parsed_cfg
-                                && !approved_hooks.is_empty()
-                            {
-                                let _ = crate::repo_config::record_approvals(
-                                    &state_dir,
-                                    &cfg.canonical_repo,
-                                    &approved_hooks,
-                                    now,
-                                );
-                            }
-                            let unapproved = match (&parsed_cfg, skip_hooks) {
-                                (Some(cfg), false) => {
-                                    crate::repo_config::unapproved_worktree_prompts(
-                                        &cfg.setup_hooks,
-                                        &cfg.canonical_repo,
-                                        &cfg.canonical_repo,
-                                        &state_dir,
-                                        config.codex_home.as_deref(),
-                                        &approved_hooks,
-                                    )
-                                }
-                                _ => Vec::new(),
-                            };
-                            if !unapproved.is_empty() {
-                                (
-                                    None,
-                                    Server::WorktreeHookApprovalRequired {
-                                        id: key,
-                                        project,
-                                        operation:
-                                            ox_desk_core::host_protocol::WorktreeHookOp::Setup {
-                                                name,
-                                            },
-                                        hooks: unapproved,
-                                    },
-                                )
-                            } else {
-                                match crate::worktrees::create(&project, name.as_deref()) {
-                                    Ok((path, branch, base)) => {
-                                        let hook_err = if !skip_hooks
-                                            && let Some(cfg) = &parsed_cfg
-                                            && !cfg.setup_hooks.is_empty()
-                                        {
-                                            crate::repo_config::run_worktree_hooks(
-                                                &cfg.setup_hooks,
-                                                &cfg.canonical_repo,
-                                                &path,
-                                                &config.path,
-                                            )
-                                            .err()
-                                        } else {
-                                            None
-                                        };
-                                        match hook_err {
-                                            Some(err) => (
-                                                Some(path.clone()),
-                                                Server::Error {
-                                                    id: Some(key),
-                                                    message: format!(
-                                                        "Worktree {} created, but setup hook failed: {err}",
-                                                        path.display()
-                                                    ),
-                                                },
+                            match worktree_ops.acquire(&state_dir, &project, operation_id.as_deref()) {
+                                crate::repo_config::WorktreeOpTicket::Replay(done) => match done {
+                                    crate::repo_config::WorktreeOpOutcome::Created {
+                                        path,
+                                        branch,
+                                        base,
+                                        hook_error: None,
+                                    } => (
+                                        Some(path.clone()),
+                                        Server::Worktree {
+                                            id: key,
+                                            path,
+                                            branch,
+                                            base,
+                                        },
+                                    ),
+                                    crate::repo_config::WorktreeOpOutcome::Created {
+                                        path,
+                                        hook_error: Some(err),
+                                        ..
+                                    } => (
+                                        Some(path.clone()),
+                                        Server::Error {
+                                            id: Some(key),
+                                            message: format!(
+                                                "Worktree {} created, but setup hook failed: {err}",
+                                                path.display()
                                             ),
-                                            None => (
-                                                Some(path.clone()),
-                                                Server::Worktree {
-                                                    id: key,
-                                                    path,
-                                                    branch,
-                                                    base,
-                                                },
+                                        },
+                                    ),
+                                    crate::repo_config::WorktreeOpOutcome::Removed { path } => (
+                                        None,
+                                        Server::Error {
+                                            id: Some(key),
+                                            message: format!(
+                                                "Operation ID already completed removing {}",
+                                                path.display()
                                             ),
-                                        }
-                                    }
-                                    Err(message) => (
+                                        },
+                                    ),
+                                    crate::repo_config::WorktreeOpOutcome::Failed { message } => (
                                         None,
                                         Server::Error {
                                             id: Some(key),
                                             message,
                                         },
                                     ),
+                                },
+                                crate::repo_config::WorktreeOpTicket::Execute(flight) => {
+                                    let wt_cfg_res = crate::repo_config::parse_worktree_config(&project);
+                                    match wt_cfg_res {
+                                        Err(cfg_err) if !skip_hooks => (
+                                            None,
+                                            Server::Error {
+                                                id: Some(key),
+                                                message: format!(
+                                                    "Cannot run worktree setup hooks because codeox.toml is invalid: {cfg_err}"
+                                                ),
+                                            },
+                                        ),
+                                        other => {
+                                            let parsed_cfg = other.ok().flatten();
+                                            if let Some(cfg) = &parsed_cfg
+                                                && !approved_hooks.is_empty()
+                                            {
+                                                let _ = crate::repo_config::record_inline_worktree_approvals(
+                                                    &cfg.setup_hooks,
+                                                    &cfg.canonical_repo,
+                                                    &state_dir,
+                                                    &approved_hooks,
+                                                    now,
+                                                );
+                                            }
+                                            let unapproved = match (&parsed_cfg, skip_hooks) {
+                                                (Some(cfg), false) => {
+                                                    crate::repo_config::unapproved_worktree_prompts(
+                                                        &cfg.setup_hooks,
+                                                        &cfg.canonical_repo,
+                                                        &cfg.canonical_repo,
+                                                        &state_dir,
+                                                        config.codex_home.as_deref(),
+                                                        &approved_hooks,
+                                                    )
+                                                }
+                                                _ => Vec::new(),
+                                            };
+                                            if !unapproved.is_empty() {
+                                                (
+                                                    None,
+                                                    Server::WorktreeHookApprovalRequired {
+                                                        id: key,
+                                                        project,
+                                                        operation:
+                                                            ox_desk_core::host_protocol::WorktreeHookOp::Setup {
+                                                                name,
+                                                            },
+                                                        hooks: unapproved,
+                                                    },
+                                                )
+                                            } else {
+                                                match crate::worktrees::create(&project, name.as_deref()) {
+                                                    Ok((path, branch, base)) => {
+                                                        let hook_err = if !skip_hooks
+                                                            && let Some(cfg) = &parsed_cfg
+                                                            && !cfg.setup_hooks.is_empty()
+                                                        {
+                                                            let guard = subprocs.register();
+                                                            crate::repo_config::run_worktree_hooks(
+                                                                &cfg.setup_hooks,
+                                                                &cfg.canonical_repo,
+                                                                &path,
+                                                                &config.path,
+                                                                config.codex_home.as_deref(),
+                                                                Some(guard.control()),
+                                                            )
+                                                            .err()
+                                                        } else {
+                                                            None
+                                                        };
+                                                        flight.finish(
+                                                            &state_dir,
+                                                            crate::repo_config::WorktreeOpOutcome::Created {
+                                                                path: path.clone(),
+                                                                branch: branch.clone(),
+                                                                base: base.clone(),
+                                                                hook_error: hook_err.clone(),
+                                                            },
+                                                            true,
+                                                            now,
+                                                        );
+                                                        match hook_err {
+                                                            Some(err) => (
+                                                                Some(path.clone()),
+                                                                Server::Error {
+                                                                    id: Some(key),
+                                                                    message: format!(
+                                                                        "Worktree {} created, but setup hook failed: {err}",
+                                                                        path.display()
+                                                                    ),
+                                                                },
+                                                            ),
+                                                            None => (
+                                                                Some(path.clone()),
+                                                                Server::Worktree {
+                                                                    id: key,
+                                                                    path,
+                                                                    branch,
+                                                                    base,
+                                                                },
+                                                            ),
+                                                        }
+                                                    }
+                                                    Err(message) => {
+                                                        flight.finish(
+                                                            &state_dir,
+                                                            crate::repo_config::WorktreeOpOutcome::Failed {
+                                                                message: message.clone(),
+                                                            },
+                                                            false,
+                                                            now,
+                                                        );
+                                                        (
+                                                            None,
+                                                            Server::Error {
+                                                                id: Some(key),
+                                                                message,
+                                                            },
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         };
@@ -2404,13 +2558,28 @@ impl Engine {
                 force,
                 approved_hooks,
                 skip_hooks,
+                operation_id,
             } => {
-                if key.is_empty() || key.len() > 256 {
+                if key.is_empty()
+                    || key.len() > 256
+                    || operation_id
+                        .as_ref()
+                        .is_some_and(|op| op.is_empty() || op.len() > 128)
+                {
                     return Err(io::Error::other("Invalid worktree request ID"));
+                }
+                if !self
+                    .clients
+                    .get(&id)
+                    .is_some_and(|c| c.version.is_some() && !c.terminal)
+                {
+                    return Err(io::Error::other("Complete the host handshake first"));
                 }
                 let config = self.config.clone();
                 let state_dir = self.state_dir.clone();
                 let scopes = self.scope_projects();
+                let subprocs = self.subprocs.clone();
+                let worktree_ops = self.worktree_ops.clone();
                 let tx = self.tx.clone();
                 let err_key = key.clone();
                 let now = now_unix();
@@ -2428,81 +2597,146 @@ impl Engine {
                                 },
                             )
                         } else {
-                            let parsed_cfg = crate::repo_config::parse_repo_config(&project).ok();
-                            if let Some(cfg) = &parsed_cfg
-                                && !approved_hooks.is_empty()
-                            {
-                                let _ = crate::repo_config::record_approvals(
-                                    &state_dir,
-                                    &cfg.canonical_repo,
-                                    &approved_hooks,
-                                    now,
-                                );
-                            }
-                            let unapproved = match (&parsed_cfg, skip_hooks) {
-                                (Some(cfg), false) => {
-                                    crate::repo_config::unapproved_worktree_prompts(
-                                        &cfg.cleanup_hooks,
-                                        &cfg.canonical_repo,
-                                        &path,
-                                        &state_dir,
-                                        config.codex_home.as_deref(),
-                                        &approved_hooks,
-                                    )
-                                }
-                                _ => Vec::new(),
-                            };
-                            if !unapproved.is_empty() {
-                                (
-                                    None,
-                                    Server::WorktreeHookApprovalRequired {
-                                        id: key,
-                                        project,
-                                        operation:
-                                            ox_desk_core::host_protocol::WorktreeHookOp::Cleanup {
-                                                path,
-                                                force,
-                                            },
-                                        hooks: unapproved,
-                                    },
-                                )
-                            } else {
-                                let cleanup_res = if !skip_hooks
-                                    && let Some(cfg) = &parsed_cfg
-                                    && !cfg.cleanup_hooks.is_empty()
-                                {
-                                    crate::repo_config::run_worktree_hooks(
-                                        &cfg.cleanup_hooks,
-                                        &cfg.canonical_repo,
-                                        &path,
-                                        &config.path,
-                                    )
-                                } else {
-                                    Ok(())
-                                };
-                                match cleanup_res {
-                                    Err(err) if !force => (
+                            match worktree_ops.acquire(&state_dir, &project, operation_id.as_deref()) {
+                                crate::repo_config::WorktreeOpTicket::Replay(done) => match done {
+                                    crate::repo_config::WorktreeOpOutcome::Removed { path } => (
+                                        Some(path.clone()),
+                                        Server::WorktreeRemoved { id: key, path },
+                                    ),
+                                    crate::repo_config::WorktreeOpOutcome::Created { path, .. } => (
                                         None,
                                         Server::Error {
                                             id: Some(key),
                                             message: format!(
-                                                "Cleanup hook failed before removing worktree (use force or skip hooks): {err}"
+                                                "Operation ID already completed creating {}",
+                                                path.display()
                                             ),
                                         },
                                     ),
-                                    _ => match crate::worktrees::remove(&project, &path, force) {
-                                        Ok(()) => (
-                                            Some(path.clone()),
-                                            Server::WorktreeRemoved { id: key, path },
-                                        ),
-                                        Err(message) => (
+                                    crate::repo_config::WorktreeOpOutcome::Failed { message } => (
+                                        None,
+                                        Server::Error {
+                                            id: Some(key),
+                                            message,
+                                        },
+                                    ),
+                                },
+                                crate::repo_config::WorktreeOpTicket::Execute(flight) => {
+                                    let wt_cfg_res = crate::repo_config::parse_worktree_config(&project);
+                                    match wt_cfg_res {
+                                        Err(cfg_err) if !skip_hooks => (
                                             None,
                                             Server::Error {
                                                 id: Some(key),
-                                                message,
+                                                message: format!(
+                                                    "Cannot run worktree cleanup hooks because codeox.toml is invalid: {cfg_err}"
+                                                ),
                                             },
                                         ),
-                                    },
+                                        other => {
+                                            let parsed_cfg = other.ok().flatten();
+                                            if let Some(cfg) = &parsed_cfg
+                                                && !approved_hooks.is_empty()
+                                            {
+                                                let _ = crate::repo_config::record_inline_worktree_approvals(
+                                                    &cfg.cleanup_hooks,
+                                                    &cfg.canonical_repo,
+                                                    &state_dir,
+                                                    &approved_hooks,
+                                                    now,
+                                                );
+                                            }
+                                            let unapproved = match (&parsed_cfg, skip_hooks) {
+                                                (Some(cfg), false) => {
+                                                    crate::repo_config::unapproved_worktree_prompts(
+                                                        &cfg.cleanup_hooks,
+                                                        &cfg.canonical_repo,
+                                                        &path,
+                                                        &state_dir,
+                                                        config.codex_home.as_deref(),
+                                                        &approved_hooks,
+                                                    )
+                                                }
+                                                _ => Vec::new(),
+                                            };
+                                            if !unapproved.is_empty() {
+                                                (
+                                                    None,
+                                                    Server::WorktreeHookApprovalRequired {
+                                                        id: key,
+                                                        project,
+                                                        operation:
+                                                            ox_desk_core::host_protocol::WorktreeHookOp::Cleanup {
+                                                                path,
+                                                                force,
+                                                            },
+                                                        hooks: unapproved,
+                                                    },
+                                                )
+                                            } else {
+                                                let cleanup_res = if !skip_hooks
+                                                    && let Some(cfg) = &parsed_cfg
+                                                    && !cfg.cleanup_hooks.is_empty()
+                                                {
+                                                    let guard = subprocs.register();
+                                                    crate::repo_config::run_worktree_hooks(
+                                                        &cfg.cleanup_hooks,
+                                                        &cfg.canonical_repo,
+                                                        &path,
+                                                        &config.path,
+                                                        config.codex_home.as_deref(),
+                                                        Some(guard.control()),
+                                                    )
+                                                } else {
+                                                    Ok(())
+                                                };
+                                                match cleanup_res {
+                                                    Err(err) if !force => (
+                                                        None,
+                                                        Server::Error {
+                                                            id: Some(key),
+                                                            message: format!(
+                                                                "Cleanup hook failed before removing worktree (use force or skip hooks): {err}"
+                                                            ),
+                                                        },
+                                                    ),
+                                                    _ => match crate::worktrees::remove(&project, &path, force) {
+                                                        Ok(()) => {
+                                                            flight.finish(
+                                                                &state_dir,
+                                                                crate::repo_config::WorktreeOpOutcome::Removed {
+                                                                    path: path.clone(),
+                                                                },
+                                                                true,
+                                                                now,
+                                                            );
+                                                            (
+                                                                Some(path.clone()),
+                                                                Server::WorktreeRemoved { id: key, path },
+                                                            )
+                                                        }
+                                                        Err(message) => {
+                                                            flight.finish(
+                                                                &state_dir,
+                                                                crate::repo_config::WorktreeOpOutcome::Failed {
+                                                                    message: message.clone(),
+                                                                },
+                                                                false,
+                                                                now,
+                                                            );
+                                                            (
+                                                                None,
+                                                                Server::Error {
+                                                                    id: Some(key),
+                                                                    message,
+                                                                },
+                                                            )
+                                                        }
+                                                    },
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         };
@@ -2539,9 +2773,17 @@ impl Engine {
                 {
                     return Err(io::Error::other("Invalid project action request"));
                 }
+                if !self
+                    .clients
+                    .get(&id)
+                    .is_some_and(|c| c.version.is_some() && !c.terminal)
+                {
+                    return Err(io::Error::other("Complete the host handshake first"));
+                }
                 let config = self.config.clone();
                 let state_dir = self.state_dir.clone();
                 let scopes = self.scope_projects();
+                let subprocs = self.subprocs.clone();
                 let host_id = self.host_id.to_string();
                 let host_name = self.host_name.clone();
                 let host_labels = self.host_info().labels;
@@ -2565,6 +2807,7 @@ impl Engine {
                                 name: &host_name,
                                 labels: &host_labels,
                             };
+                            let guard = subprocs.register();
                             match crate::repo_config::execute_project_action(
                                 &canon_project,
                                 checkout.as_deref(),
@@ -2576,6 +2819,7 @@ impl Engine {
                                 &config.path,
                                 &local,
                                 now,
+                                Some(guard.control()),
                             ) {
                                 Ok(outcome) => Server::ProjectActionResult {
                                     id: key,
@@ -2610,6 +2854,13 @@ impl Engine {
                 if key.is_empty() || key.len() > 256 || sha256.is_empty() || sha256.len() > 32 {
                     return Err(io::Error::other("Invalid hook approval request"));
                 }
+                if !self
+                    .clients
+                    .get(&id)
+                    .is_some_and(|c| c.version.is_some() && !c.terminal)
+                {
+                    return Err(io::Error::other("Complete the host handshake first"));
+                }
                 let config = self.config.clone();
                 let state_dir = self.state_dir.clone();
                 let scopes = self.scope_projects();
@@ -2629,13 +2880,12 @@ impl Engine {
                                     message: "This project is not available on this host.".into(),
                                 }
                             } else {
-                                match crate::repo_config::resolve_repo_roots(&canon_project)
-                                    .and_then(|(repo, _)| {
-                                        crate::repo_config::record_approvals(
-                                            &state_dir, &repo, &sha256, now,
-                                        )
-                                        .map_err(|e| e.to_string())
-                                    }) {
+                                match crate::repo_config::approve_declared_repo_digests(
+                                    &canon_project,
+                                    &state_dir,
+                                    &sha256,
+                                    now,
+                                ) {
                                     Ok(approved) => Server::RepoHooksApproved {
                                         id: key,
                                         project: canon_project,
@@ -2674,6 +2924,17 @@ impl Engine {
                         },
                     );
                 }
+                let Some(ticket) = self.transcript_searches.begin(id) else {
+                    return self.reply(
+                        id,
+                        Server::Error {
+                            id: Some(key),
+                            message:
+                                "Too many transcript searches are already running on this host. Try again in a moment."
+                                    .into(),
+                        },
+                    );
+                };
                 let sources = crate::transcript_index::TranscriptSources {
                     cache_dir: self.config.cache_dir(&self.state_dir),
                     state_dir: self.state_dir.clone(),
@@ -2681,21 +2942,55 @@ impl Engine {
                     home: self.config.home.clone(),
                     codex_home: self.config.codex_home.clone(),
                 };
-                let mut overlays = Vec::new();
+                const MAX_LIVE_OVERLAY_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+                let mut live_rows = Vec::new();
                 for (scope, live) in &self.running {
                     for row in &live.state.sessions {
-                        let text = live
+                        let worker = row.detail["worker"] == true
+                            || self
+                                .workers
+                                .get(scope, &row.id)
+                                .is_some_and(|e| e.origin.is_worker());
+                        live_rows.push((scope, live, row, worker));
+                    }
+                }
+                live_rows.sort_by_key(|a| std::cmp::Reverse(a.2.updated_at));
+                let mut overlays = Vec::with_capacity(live_rows.len());
+                let mut overlay_bytes = 0usize;
+                for (scope, live, row, worker) in live_rows {
+                    let text = if overlay_bytes < MAX_LIVE_OVERLAY_TOTAL_BYTES {
+                        let t = live
                             .store
                             .transcript(&row.id)
                             .map(recent_transcript_overlay_text)
                             .unwrap_or_default();
-                        overlays.push(crate::transcript_index::LiveSessionOverlay {
-                            scope: scope.clone(),
-                            thread_id: row.id.clone(),
-                            parent_thread_id: row.parent.clone(),
-                            title: row.title.clone(),
-                            updated_at: row.updated_at,
-                            text,
+                        overlay_bytes = overlay_bytes.saturating_add(t.len());
+                        t
+                    } else {
+                        String::new()
+                    };
+                    overlays.push(crate::transcript_index::LiveSessionOverlay {
+                        scope: scope.clone(),
+                        thread_id: row.id.clone(),
+                        parent_thread_id: row.parent.clone(),
+                        worker,
+                        title: row.title.clone(),
+                        updated_at: row.updated_at,
+                        text,
+                    });
+                }
+                let mut durable_meta = Vec::new();
+                for saved_scope in &self.ledger.data.scopes {
+                    for s in &saved_scope.sessions {
+                        let (thread_id, title, parent_thread_id, worker, updated_at) =
+                            s.transcript_meta();
+                        durable_meta.push(crate::transcript_index::DurableSessionMeta {
+                            scope: saved_scope.scope.clone(),
+                            thread_id,
+                            parent_thread_id,
+                            worker,
+                            title,
+                            updated_at,
                         });
                     }
                 }
@@ -2707,38 +3002,52 @@ impl Engine {
                 let spawn = thread::Builder::new()
                     .name("ox-transcript-search".into())
                     .spawn(move || {
-                        let known_roots = crate::projects::known(&config, &state_dir, scope_projs);
-                        let defined = crate::projects::read(&state_dir).unwrap_or_default();
-                        let allowed_roots = query.project.as_ref().map(|proj| {
-                            let canon = proj.canonicalize().unwrap_or_else(|_| proj.clone());
-                            let mut roots = vec![canon.clone()];
-                            if let Some(owner) = ox_desk_core::projects::owner(&defined, &canon) {
-                                for folder in &owner.folders {
-                                    if let Ok(cf) = folder.canonicalize()
-                                        && !roots.contains(&cf)
+                        let hits = if ticket.is_superseded() {
+                            Vec::new()
+                        } else {
+                            let _guard = ticket.lock_refresh();
+                            if ticket.is_superseded() {
+                                Vec::new()
+                            } else {
+                                let known_roots =
+                                    crate::projects::known(&config, &state_dir, scope_projs);
+                                let defined = crate::projects::read(&state_dir).unwrap_or_default();
+                                let allowed_roots = query.project.as_ref().map(|proj| {
+                                    let canon =
+                                        proj.canonicalize().unwrap_or_else(|_| proj.clone());
+                                    let mut roots = vec![canon.clone()];
+                                    if let Some(owner) =
+                                        ox_desk_core::projects::owner(&defined, &canon)
                                     {
-                                        roots.push(cf);
+                                        for folder in &owner.folders {
+                                            if let Ok(cf) = folder.canonicalize()
+                                                && !roots.contains(&cf)
+                                            {
+                                                roots.push(cf);
+                                            }
+                                        }
                                     }
-                                }
-                            }
-                            if let Ok(wts) = ox_worktree::list(&canon) {
-                                for wt in wts {
-                                    if let Ok(cw) = wt.path.canonicalize()
-                                        && !roots.contains(&cw)
-                                    {
-                                        roots.push(cw);
+                                    if let Ok(wts) = ox_worktree::list(&canon) {
+                                        for wt in wts {
+                                            if let Ok(cw) = wt.path.canonicalize()
+                                                && !roots.contains(&cw)
+                                            {
+                                                roots.push(cw);
+                                            }
+                                        }
                                     }
-                                }
+                                    roots
+                                });
+                                crate::transcript_index::search_with_durable(
+                                    &sources,
+                                    &overlays,
+                                    &durable_meta,
+                                    &query,
+                                    allowed_roots.as_deref(),
+                                    &known_roots,
+                                )
                             }
-                            roots
-                        });
-                        let hits = crate::transcript_index::search(
-                            &sources,
-                            &overlays,
-                            &query,
-                            allowed_roots.as_deref(),
-                            &known_roots,
-                        );
+                        };
                         let frame = Server::TranscriptSearch {
                             id: key,
                             query: query.query,
@@ -3628,14 +3937,10 @@ impl Engine {
                 .and_then(|t| t.error())
                 .is_some_and(quota_resume::looks_like_quota_error);
             let usage = tr.and_then(|t| t.usage.as_ref());
-            let ptok = usage.map(|u| {
-                u.last
-                    .input_tokens
-                    .max(u.last.cached_input_tokens)
-                    .max(u.last.total_tokens)
-            });
+            let ptok = usage.map(|u| quota_resume::prompt_tokens_of(&u.last));
             let ctok = usage.map(|u| u.last.cached_input_tokens);
-            let meta = (busy, has_q_err, ptok, ctok, None);
+            let native_compact = store.parse_command(Some(&row.id), "/compact").is_some();
+            let meta = (busy, has_q_err, ptok, ctok, None, native_compact);
             Self::project_wave2_row(
                 scope,
                 row,
@@ -3889,14 +4194,14 @@ impl Engine {
             Action::SendText(Some(thread), _)
             | Action::SendImages(Some(thread), _, _)
             | Action::Submit(Some(thread)) => {
-                let _ = self.quota_resumes.cancel(scope, thread, false);
+                self.quota_resumes.cancel(scope, thread, false)?;
                 self.load_moved_history(scope, thread, false)?;
             }
             Action::EndSession(thread)
             | Action::ForceEndSession(thread)
             | Action::ArchiveThread(thread) => {
-                let _ = self.quota_resumes.cancel(scope, thread, false);
-                let _ = self.pr_watches.remove(scope, thread, None);
+                self.quota_resumes.cancel(scope, thread, false)?;
+                self.pr_watches.remove(scope, thread, None)?;
             }
             Action::OpenCatalogRow(row) => {
                 self.load_moved_history(scope, &row.id, false)?;
@@ -4833,15 +5138,17 @@ impl Engine {
                         .and_then(|tr| tr.error())
                         .is_some_and(quota_resume::looks_like_quota_error);
                     let usage = t.and_then(|tr| tr.usage.as_ref());
-                    let ptok = usage.map(|u| {
-                        u.last
-                            .input_tokens
-                            .max(u.last.cached_input_tokens)
-                            .max(u.last.total_tokens)
-                    });
+                    let ptok = usage.map(|u| quota_resume::prompt_tokens_of(&u.last));
                     let ctok = usage.map(|u| u.last.cached_input_tokens);
                     let last_u = live_ref.tracker.threads.get(tid).map(|s| s.last_unix);
-                    (tid.to_owned(), (busy, has_q_err, ptok, ctok, last_u))
+                    let native_compact = live_ref
+                        .store
+                        .parse_command(Some(tid), "/compact")
+                        .is_some();
+                    (
+                        tid.to_owned(),
+                        (busy, has_q_err, ptok, ctok, last_u, native_compact),
+                    )
                 })
                 .collect()
         };
@@ -5248,7 +5555,10 @@ impl Engine {
     /// parked until someone spoke to it by hand, which is the restart this
     /// replaces.
     fn settled_for_replacement(&self) -> bool {
-        self.running_turns() == 0 && self.pending_sends() == 0 && self.terminals.active_count() == 0
+        self.running_turns() == 0
+            && self.pending_sends() == 0
+            && self.pr_watches.in_flight_registrations() == 0
+            && self.terminals.active_count() == 0
     }
 
     /// Accepted sends, in-flight session opens/forks (`live.opening`), and
@@ -5328,6 +5638,14 @@ impl Engine {
         }
         if pending_sends > 0 {
             parts.push(count_label(pending_sends, "pending send", "pending sends"));
+        }
+        let pr_registrations = self.pr_watches.in_flight_registrations();
+        if pr_registrations > 0 {
+            parts.push(count_label(
+                pr_registrations,
+                "pending PR watch",
+                "pending PR watches",
+            ));
         }
         if approvals > 0 {
             parts.push(count_label(
@@ -7411,64 +7729,89 @@ fn restore_row(row: &mut wire::SessionView, saved: &wire::SessionView) {
 
 fn recent_transcript_overlay_text(t: &ox_desk_core::transcript::Transcript) -> String {
     use ox_desk_core::transcript::{Row, item::Item};
-    let mut parts = Vec::new();
+    const MAX_LIVE_OVERLAY_DOC_BYTES: usize = 16 * 1024;
+    const MAX_CMD_OUTPUT_BYTES: usize = 1024;
+
+    fn append_capped(out: &mut String, text: &str, item_cap: usize) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || out.len() >= MAX_LIVE_OVERLAY_DOC_BYTES {
+            return;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let remain = MAX_LIVE_OVERLAY_DOC_BYTES
+            .saturating_sub(out.len())
+            .min(item_cap);
+        if trimmed.len() <= remain {
+            out.push_str(trimmed);
+        } else {
+            let mut end = remain;
+            while end > 0 && !trimmed.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.push_str(&trimmed[..end]);
+        }
+    }
+
+    let mut out = String::with_capacity(2048);
     let count = t.len();
     let start = count.saturating_sub(25);
-    let push_item = |item: &Item, out: &mut Vec<String>| match item {
+    let push_item = |item: &Item, buf: &mut String| match item {
         Item::UserMessage { content } => {
             for c in content {
-                if let Some(txt) = &c.text
-                    && !txt.trim().is_empty()
-                {
-                    out.push(txt.clone());
+                if buf.len() >= MAX_LIVE_OVERLAY_DOC_BYTES {
+                    break;
+                }
+                if let Some(txt) = &c.text {
+                    append_capped(buf, txt, MAX_LIVE_OVERLAY_DOC_BYTES);
                 }
             }
         }
         Item::AgentMessage { text, .. } | Item::Plan { text } => {
-            if !text.trim().is_empty() {
-                out.push(text.clone());
-            }
+            append_capped(buf, text, MAX_LIVE_OVERLAY_DOC_BYTES);
         }
         Item::CommandExecution {
             command,
             aggregated_output,
             ..
         } => {
-            if !command.trim().is_empty() {
-                out.push(command.clone());
-            }
-            if let Some(agg) = aggregated_output
-                && !agg.trim().is_empty()
-            {
-                let capped: String = agg.chars().take(1024).collect();
-                out.push(capped);
+            append_capped(buf, command, MAX_LIVE_OVERLAY_DOC_BYTES);
+            if let Some(agg) = aggregated_output {
+                append_capped(buf, agg, MAX_CMD_OUTPUT_BYTES);
             }
         }
-        Item::WebSearch { query } if !query.trim().is_empty() => {
-            out.push(query.clone());
+        Item::WebSearch { query } => {
+            append_capped(buf, query, MAX_LIVE_OVERLAY_DOC_BYTES);
         }
         _ => {}
     };
     for ix in start..count {
+        if out.len() >= MAX_LIVE_OVERLAY_DOC_BYTES {
+            break;
+        }
         let Some(row) = t.row(ix) else {
             continue;
         };
         match row {
             Row::Message(key) => {
                 if let Some(entry) = t.entry(key) {
-                    push_item(&entry.item, &mut parts);
+                    push_item(&entry.item, &mut out);
                 }
             }
             Row::Tools(keys) => {
                 for key in keys.iter().take(6) {
+                    if out.len() >= MAX_LIVE_OVERLAY_DOC_BYTES {
+                        break;
+                    }
                     if let Some(entry) = t.entry(key) {
-                        push_item(&entry.item, &mut parts);
+                        push_item(&entry.item, &mut out);
                     }
                 }
             }
         }
     }
-    parts.join("\n")
+    out
 }
 
 #[cfg(test)]
@@ -18811,6 +19154,7 @@ for line in sys.stdin:
             name: Some("Fix Login".into()),
             approved_hooks: Vec::new(),
             skip_hooks: false,
+            operation_id: None,
         })
         else {
             panic!("worktree")
@@ -18853,6 +19197,7 @@ for line in sys.stdin:
             force: false,
             approved_hooks: Vec::new(),
             skip_hooks: false,
+            operation_id: None,
         }) {
             Server::Error {
                 id: Some(id),
@@ -18873,6 +19218,7 @@ for line in sys.stdin:
             force: false,
             approved_hooks: Vec::new(),
             skip_hooks: false,
+            operation_id: None,
         }) else {
             panic!("remove")
         };
@@ -18989,6 +19335,7 @@ for line in sys.stdin:
             name: Some("later".into()),
             approved_hooks: Vec::new(),
             skip_hooks: false,
+            operation_id: None,
         }) else {
             panic!("worktree")
         };
@@ -22633,5 +22980,657 @@ for line in sys.stdin:
             "2",
             "completed gate for run 2 must NEVER be re-executed after crash before ownership ledger write"
         );
+    }
+
+    #[test]
+    fn cold_wakeup_on_removed_project_dir_never_panics_and_retains_pending_deliveries() {
+        let root = tempfile::tempdir().unwrap();
+        let root_canon = root.path().canonicalize().unwrap();
+        let state_dir = root_canon.join("state");
+        let missing_proj = root_canon.join("vanished-project");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&missing_proj).unwrap();
+
+        let scope = Scope {
+            project: missing_proj.clone(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+
+        // Pre-seed a due quota resume AND a watched PR with a pending wake in `state_dir`.
+        {
+            let mut qr = quota_resume::QuotaResumeStore::open(&state_dir);
+            qr.arm(
+                scope.clone(),
+                "thread-cold".into(),
+                Some(1_000),
+                Some((1_000, Some("window".into()))),
+                900,
+            )
+            .unwrap();
+        }
+        let cold_watch = pr_watch::StoredPrWatch {
+            scope: scope.clone(),
+            thread: "thread-cold".into(),
+            generation: 1,
+            selector: Some("42".into()),
+            repo_override: Some("oxstack/ox".into()),
+            interval_secs: 90,
+            max_wakes: 5,
+            wake_count: 0,
+            watching: true,
+            paused_reason: None,
+            was_in_merge_queue: false,
+            reported_events: std::collections::VecDeque::from(["ci-fail:test:abcdef0".to_owned()]),
+            pending_wake: Some(pr_watch::PendingPrWake {
+                delivery_id: "pr-watch:oxstack/ox#42:1:ci-fail:test:abcdef0".into(),
+                reasons: vec!["CI check `test` failed".into()],
+                created_at: 1_000,
+            }),
+            view: ox_desk_core::pr_watch::PrWatchView {
+                repo: "oxstack/ox".into(),
+                number: 42,
+                url: "https://github.com/oxstack/ox/pull/42".into(),
+                title: "PR 42".into(),
+                state: "OPEN".into(),
+                mergeable: Some("MERGEABLE".into()),
+                merge_state_status: Some("BLOCKED".into()),
+                checks_total: 1,
+                checks_passed: 0,
+                checks_failed: 1,
+                checks_pending: 0,
+                failed_checks: vec![],
+                review_decision: None,
+                latest_review_summary: None,
+                watching: true,
+                paused_reason: None,
+                wake_count: 0,
+                max_wakes: 5,
+                interval_secs: 90,
+                last_checked_at: Some(1_000),
+                last_error: None,
+            },
+            extra: Default::default(),
+        };
+        std::fs::write(
+            state_dir.join("pr-watches-v1.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "next_generation": 1,
+                "watches": [cold_watch],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Remove the project directory before restarting the host!
+        std::fs::remove_dir_all(&missing_proj).unwrap();
+
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/nonexistent".into(),
+            desktop: root_canon.join("desktop"),
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let (tx, _rx) = std::sync::mpsc::sync_channel(16);
+        let mut engine = Engine::open(config, &state_dir, tx).unwrap();
+
+        // Neither tick may panic when `ensure()` fails on the vanished directory (`P1-01`),
+        // and both pending deliveries must remain durable on disk!
+        engine.tick_pr_watches().unwrap();
+        engine.tick_quota_resumes().unwrap();
+
+        let reloaded_qr = quota_resume::QuotaResumeStore::open(&state_dir);
+        assert!(
+            reloaded_qr.view_for(&scope, "thread-cold").is_some(),
+            "undelivered quota resume must remain persisted when scope dir is unavailable"
+        );
+        let raw_watches: Value =
+            serde_json::from_slice(&std::fs::read(state_dir.join("pr-watches-v1.json")).unwrap())
+                .unwrap();
+        assert!(
+            raw_watches["watches"][0]["pending_wake"].is_object()
+                && raw_watches["watches"][0]["wake_count"] == serde_json::json!(0),
+            "pending PR wake must remain persisted with wake_count == 0 until accepted: {raw_watches}"
+        );
+    }
+
+    #[test]
+    fn pr_watch_poll_during_drain_preserves_wake_and_registration_blocks_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let root_canon = root.path().canonicalize().unwrap();
+        let state_dir = root_canon.join("state");
+        let project = root_canon.join("proj");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+
+        let scope = Scope {
+            project: project.clone(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: root_canon.join("desktop"),
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(32);
+        let mut engine = Engine::open(config, &state_dir, tx).unwrap();
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let mut store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        store.use_preferences_in(engine.config.desktop.clone());
+        engine.running.insert(
+            scope.clone(),
+            Live {
+                state: store.host_snapshot(&scope),
+                store,
+                launching: None,
+                fork_origin: None,
+                confirming: None,
+                opening: None,
+                awaiting_input: Default::default(),
+                terminal: None,
+                schema_started: true,
+                recovered: vec![],
+                inbox: Inbox::new(|| {}),
+                generation: 1,
+                tokens: HashMap::new(),
+                tracker: Tracker::new(),
+                held_handoff: None,
+            },
+        );
+        // Seed session `t1` in the live store snapshot so advisory wakes have a live session record.
+        engine
+            .running
+            .get_mut(&scope)
+            .unwrap()
+            .state
+            .sessions
+            .push(wire::SessionView {
+                id: "t1".into(),
+                title: "Watched thread".into(),
+                parent: None,
+                status: "idle".into(),
+                updated_at: 1_000,
+                capabilities: vec![],
+                detail: serde_json::json!({}),
+            });
+
+        let (peer, frames) = crate::transport::test_peer();
+        engine.clients.insert(
+            1,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: Some(wire::VERSION),
+                prepared: None,
+                subscription: Some(Some(scope.clone())),
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+
+        let spec = ox_desk_core::pr_watch::PrWatchSpec {
+            pr: Some("42".into()),
+            repo: Some("oxstack/ox".into()),
+            interval_secs: Some(90),
+            max_wakes: Some(5),
+            reset_wakes: false,
+        };
+
+        // 1. `WatchPr` during drain is refused with `Server::Error` (`P1-03`).
+        engine.draining = Some(Instant::now());
+        engine
+            .request(
+                1,
+                Client::Act {
+                    id: "w-drain".into(),
+                    scope: scope.clone(),
+                    action: Action::WatchPr("t1".into(), spec.clone()),
+                    approval: None,
+                },
+            )
+            .unwrap();
+        let drain_reply: Server =
+            serde_json::from_slice(&frames.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap();
+        assert!(
+            matches!(drain_reply, Server::Error { id: Some(ref id), .. } if id == "w-drain"),
+            "WatchPr during drain must return Server::Error: {drain_reply:?}"
+        );
+        engine.draining = None;
+
+        // 2. Starting a `WatchPr` registration increments `in_flight_registrations`, blocking
+        //    `settled_for_replacement()`, and when `gh` is unavailable the probe failure replies
+        //    with `Server::Error` instead of silently acking (`P1-03`).
+        engine.config.path = "/nonexistent".into();
+        engine
+            .request(
+                1,
+                Client::Act {
+                    id: "w-fail".into(),
+                    scope: scope.clone(),
+                    action: Action::WatchPr("t1".into(), spec.clone()),
+                    approval: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            !engine.settled_for_replacement(),
+            "in-flight WatchPr probe must block replacement"
+        );
+        let msg = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("probe completion message");
+        let Message::PrWatch(boxed) = msg else {
+            panic!("expected Message::PrWatch");
+        };
+        engine.finish_pr_watch_async(*boxed).unwrap();
+        assert!(engine.settled_for_replacement());
+        let reply_frame: Server =
+            serde_json::from_slice(&frames.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap();
+        assert!(
+            matches!(reply_frame, Server::Error { id: Some(ref id), .. } if id == "w-fail"),
+            "probe failure must return Server::Error: {reply_frame:?}"
+        );
+
+        // 3. Successful probe + poll completing DURING `draining`: wake event is persisted in
+        //    `pending_wake` with `wake_count == 0`, and delivered once `draining` clears (`P1-02`).
+        let make_snap = |passed: bool| {
+            let events = if passed {
+                Vec::new()
+            } else {
+                vec![pr_watch::DetectedPrEvent {
+                    key: "ci-fail:unit-tests:sha-1".into(),
+                    summary: "CI check `unit-tests` failed".into(),
+                }]
+            };
+            pr_watch::GhPrSnapshot {
+                view: ox_desk_core::pr_watch::PrWatchView {
+                    repo: "oxstack/ox".into(),
+                    number: 42,
+                    url: "https://github.com/oxstack/ox/pull/42".into(),
+                    title: "PR 42".into(),
+                    state: "OPEN".into(),
+                    mergeable: Some("MERGEABLE".into()),
+                    merge_state_status: Some("CLEAN".into()),
+                    checks_total: 1,
+                    checks_passed: u32::from(passed),
+                    checks_failed: u32::from(!passed),
+                    checks_pending: 0,
+                    failed_checks: vec![],
+                    review_decision: None,
+                    latest_review_summary: None,
+                    watching: true,
+                    paused_reason: None,
+                    wake_count: 0,
+                    max_wakes: 5,
+                    interval_secs: 90,
+                    last_checked_at: None,
+                    last_error: None,
+                },
+                head_oid: "sha-1".into(),
+                in_merge_queue: false,
+                events,
+            }
+        };
+        let generation = engine.pr_watches.begin_registration(&scope, "t1");
+        engine
+            .finish_pr_watch_async(pr_watch::PrWatchAsync::Watched {
+                scope: scope.clone(),
+                thread: "t1".into(),
+                generation,
+                spec,
+                reply: pr_watch::WatchReply::Client {
+                    client_id: 1,
+                    req_id: "w-ok".into(),
+                },
+                result: Box::new(Ok(make_snap(true))),
+            })
+            .unwrap();
+        let mut saw_ack = false;
+        while let Ok(raw) = frames.recv_timeout(Duration::from_millis(50)) {
+            if let Ok(Server::Ack { id }) = serde_json::from_slice::<Server>(&raw)
+                && id == "w-ok"
+            {
+                saw_ack = true;
+            }
+        }
+        assert!(saw_ack, "expected Server::Ack for successful WatchPr probe");
+
+        // Enter drain mode BEFORE the poll displaying a new CI failure arrives:
+        engine.draining = Some(Instant::now());
+        engine
+            .finish_pr_watch_async(pr_watch::PrWatchAsync::Polled(vec![
+                pr_watch::PollOutcome {
+                    scope: scope.clone(),
+                    thread: "t1".into(),
+                    generation,
+                    expected_repo: "oxstack/ox".into(),
+                    expected_number: 42,
+                    snapshot: Ok(make_snap(false)),
+                },
+            ]))
+            .unwrap();
+
+        let view_during_drain = engine.pr_watches.get(&scope, "t1").unwrap();
+        assert_eq!(
+            view_during_drain.wake_count, 0,
+            "wake_count must NOT increment while wake delivery is deferred by drain"
+        );
+        let raw_on_disk = std::fs::read_to_string(state_dir.join("pr-watches-v1.json")).unwrap();
+        assert!(
+            raw_on_disk.contains("\"pending_wake\""),
+            "pending wake must be persisted durably during drain: {raw_on_disk}"
+        );
+
+        // Clear drain and tick -> pending wake delivers and increments `wake_count` to 1!
+        engine.draining = None;
+        engine.tick_pr_watches().unwrap();
+        let view_after_drain = engine.pr_watches.get(&scope, "t1").unwrap();
+        assert_eq!(view_after_drain.wake_count, 1);
+    }
+
+    #[test]
+    fn overdue_quota_resume_has_none_deadline_during_update_reservation_and_fires_when_released() {
+        let root = tempfile::tempdir().unwrap();
+        let root_canon = root.path().canonicalize().unwrap();
+        let state_dir = root_canon.join("state");
+        let project = root_canon.join("proj");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+
+        let scope = Scope {
+            project,
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: root_canon.join("desktop"),
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let (tx, _rx) = std::sync::mpsc::sync_channel(16);
+        let mut engine = Engine::open(config, &state_dir, tx).unwrap();
+        engine
+            .quota_resumes
+            .arm(
+                scope.clone(),
+                "t-quota".into(),
+                Some(1_000),
+                Some((1_000, Some("window".into()))),
+                900,
+            )
+            .unwrap();
+
+        // Normal idle state: deadline is `Some(...)` (overdue -> immediate).
+        assert!(engine.quota_resume_deadline(2_000).is_some());
+
+        // During `draining`, deadline MUST be `None` so `Engine::serve_when_ready` never busy-spins (`P1-07`)!
+        engine.draining = Some(Instant::now());
+        assert!(engine.quota_resume_deadline(2_000).is_none());
+        engine.draining = None;
+
+        // While a client holds an idle update lease (`update_reserved() == true`), deadline MUST also be `None`!
+        let (peer, frames) = crate::transport::test_peer();
+        engine.clients.insert(
+            99,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: Some(wire::VERSION),
+                prepared: None,
+                subscription: None,
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        engine.request(99, Client::ReserveIdleUpdate).unwrap();
+        let reply: Server =
+            serde_json::from_slice(&frames.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap();
+        assert!(matches!(reply, Server::IdleUpdate { ready: true, .. }));
+        assert!(engine.update_reserved());
+        assert!(engine.quota_resume_deadline(2_000).is_none());
+    }
+
+    #[test]
+    fn worktree_invalid_codeox_toml_fails_loudly_operation_id_replays_and_unauthenticated_actions_refused()
+     {
+        const WAIT: Duration = Duration::from_secs(30);
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-C", project.to_str().unwrap()])
+                .args(["-c", "user.email=ox@example.com", "-c", "user.name=OX"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q", "."]);
+        git(&["commit", "-q", "--allow-empty", "-m", "initial"]);
+
+        let state = root.join("state");
+        crate::projects::edit(
+            &state,
+            wire::ProjectEdit::Create {
+                name: "Project".into(),
+                repository: None,
+                folders: vec![project.clone()],
+            },
+        )
+        .unwrap();
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin:/usr/bin".into(),
+            desktop: root.join("desktop"),
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let (mailbox, rx) = std::sync::mpsc::sync_channel(64);
+        let mut engine = Engine::open(config, &state, mailbox.clone()).unwrap();
+        let (peer1, frames1) = crate::transport::test_peer();
+        engine.clients.insert(
+            1,
+            ClientState {
+                update_lease: None,
+                peer: peer1,
+                version: None,
+                prepared: None,
+                subscription: None,
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        // Client 2: never completed `Client::Hello` (`version: None`) -> must be refused on operator actions!
+        let (peer2, frames2) = crate::transport::test_peer();
+        engine.clients.insert(
+            2,
+            ClientState {
+                update_lease: None,
+                peer: peer2,
+                version: None,
+                prepared: None,
+                subscription: None,
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        let host = std::thread::spawn(move || engine.serve(rx));
+        let ask1 = |client: Client| {
+            mailbox.send(Message::Request(1, Box::new(client))).unwrap();
+            serde_json::from_slice::<Server>(&frames1.recv_timeout(WAIT).expect("reply1")).unwrap()
+        };
+        let ask2 = |client: Client| {
+            mailbox.send(Message::Request(2, Box::new(client))).unwrap();
+            serde_json::from_slice::<Server>(&frames2.recv_timeout(WAIT).expect("reply2")).unwrap()
+        };
+        assert!(matches!(
+            ask1(Client::Hello {
+                version: wire::VERSION
+            }),
+            Server::Hello { .. }
+        ));
+
+        // Security #2: Unauthenticated client 2 is refused on `RunProjectAction` and `ApproveRepoHook`.
+        assert!(matches!(
+            ask2(Client::RunProjectAction {
+                id: "unauth-act".into(),
+                project: project.clone(),
+                checkout: None,
+                action: "build".into(),
+                automatic: false,
+                approved_sha256: None,
+            }),
+            Server::Error { .. }
+        ));
+        assert!(matches!(
+            ask2(Client::ApproveRepoHook {
+                id: "unauth-hook".into(),
+                project: project.clone(),
+                sha256: vec!["00".repeat(32)],
+            }),
+            Server::Error { .. }
+        ));
+
+        // P1-11: Syntax error in `codeox.toml` MUST return `Server::Error` on `NewWorktree`
+        // instead of silently skipping `[worktrees]` setup hooks!
+        std::fs::write(
+            project.join("codeox.toml"),
+            "[worktrees\nsetup = [\"echo hi\"]\n",
+        )
+        .unwrap();
+        match ask1(Client::NewWorktree {
+            id: "bad-toml".into(),
+            project: project.clone(),
+            name: Some("should-not-create".into()),
+            approved_hooks: Vec::new(),
+            skip_hooks: false,
+            operation_id: Some("op-bad-toml".into()),
+        }) {
+            Server::Error {
+                id: Some(id),
+                message,
+            } => {
+                assert_eq!(id, "bad-toml");
+                assert!(
+                    message.contains("Invalid"),
+                    "expected parse error: {message}"
+                );
+            }
+            other => panic!("expected Server::Error on invalid codeox.toml, got {other:?}"),
+        }
+        assert!(!project.join(".worktrees/should-not-create").exists());
+
+        // P1-11 & Mixed releases: Malformed `[actions]` section alongside valid `[worktrees]` setup hook
+        // MUST still enforce `[worktrees]` hook approval:
+        // - Before client negotiates `PROJECT_ACTIONS_CAPABILITY`, host refuses unapproved hooks safely.
+        // - Once client negotiates `PROJECT_ACTIONS_CAPABILITY`, host returns `WorktreeHookApprovalRequired`.
+        std::fs::write(
+            project.join("codeox.toml"),
+            "[worktrees]\nsetup = [\"echo setup-ok\"]\n\n[actions.broken]\ncwd = \"../escape\"\ncommand = \"echo no\"\n",
+        )
+        .unwrap();
+        match ask1(Client::NewWorktree {
+            id: "old-client-hook".into(),
+            project: project.clone(),
+            name: Some("isolated".into()),
+            approved_hooks: Vec::new(),
+            skip_hooks: false,
+            operation_id: Some("op-old-client".into()),
+        }) {
+            Server::Error { message, .. } => {
+                assert!(
+                    message.contains("unapproved [worktrees] hooks"),
+                    "old client without capability must not run unapproved hooks: {message}"
+                );
+            }
+            other => panic!("expected old-client refusal, got {other:?}"),
+        }
+        mailbox
+            .send(Message::Request(
+                1,
+                Box::new(Client::Capabilities {
+                    capabilities: std::collections::BTreeSet::from([
+                        wire::PROJECT_ACTIONS_CAPABILITY.into(),
+                    ]),
+                }),
+            ))
+            .unwrap();
+        let prompts = match ask1(Client::NewWorktree {
+            id: "isolated-hook".into(),
+            project: project.clone(),
+            name: Some("isolated".into()),
+            approved_hooks: Vec::new(),
+            skip_hooks: false,
+            operation_id: Some("op-replay-1".into()),
+        }) {
+            Server::WorktreeHookApprovalRequired { hooks, .. } => hooks,
+            other => panic!("expected WorktreeHookApprovalRequired, got {other:?}"),
+        };
+        assert_eq!(prompts.len(), 1);
+        let approved_sha = prompts[0].sha256.clone();
+
+        // Approve and create with `operation_id = Some("op-replay-1")`, then replay the same `operation_id`:
+        let created_path = match ask1(Client::NewWorktree {
+            id: "create-1".into(),
+            project: project.clone(),
+            name: Some("isolated".into()),
+            approved_hooks: vec![approved_sha.clone()],
+            skip_hooks: false,
+            operation_id: Some("op-replay-1".into()),
+        }) {
+            Server::Worktree { path, .. } => path,
+            other => panic!("expected Server::Worktree, got {other:?}"),
+        };
+        assert!(created_path.is_dir());
+
+        // Replaying the exact `operation_id` returns the identical `Server::Worktree` receipt idempotently (`P1-09`)!
+        match ask1(Client::NewWorktree {
+            id: "create-1-replay".into(),
+            project: project.clone(),
+            name: Some("isolated".into()),
+            approved_hooks: vec![approved_sha],
+            skip_hooks: false,
+            operation_id: Some("op-replay-1".into()),
+        }) {
+            Server::Worktree { id, path, .. } => {
+                assert_eq!(id, "create-1-replay");
+                assert_eq!(path, created_path);
+            }
+            other => panic!("expected idempotent Server::Worktree replay, got {other:?}"),
+        }
+
+        mailbox.send(Message::Stop).unwrap();
+        host.join().unwrap().unwrap();
     }
 }
