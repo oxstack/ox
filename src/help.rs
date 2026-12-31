@@ -270,6 +270,11 @@ Checks and next steps
   ox doctor               Check files, providers and saved accounts. It prints
                           home: and a next: line with the command to run.
   ox doctor --fix         Repair what ox can repair; files are backed up first.
+  ox host ssh USER@HOST   Bootstrap OX on a remote machine over SSH (if needed) and
+                          redeem its one-time invitation locally so subsequent Desktop
+                          and worker traffic uses E2EE Iroh QUIC. Supports -p/--port,
+                          --name, --worker-host, --commands, --terminal, --dev/--stable,
+                          --install-url, --no-install and --dry-run.
   ox host pair            Pair a desktop or phone by this host's key; prints a QR code,
                           iroh:// address and 12-character code. The connection is
                           encrypted end to end, direct when possible, otherwise through

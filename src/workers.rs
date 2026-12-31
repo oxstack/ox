@@ -69,6 +69,322 @@ pub(super) fn consult_timeout() -> Duration {
     )
 }
 
+const MCP_ALL_TOOLS_ENV: &str = "OX_MCP_ALL_TOOLS";
+const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
+const MAX_MCP_SESSIONS: usize = 256;
+const HOST_CAPABILITIES_TTL: Duration = Duration::from_secs(15);
+const HOST_CAPABILITIES_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
+const TOOLS_LIST_CHANGED_NOTIFICATION: &str =
+    r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
+const LINKED_SHELL_TOOLS: [&str; 5] = [
+    "open_ox_shell",
+    "send_ox_shell",
+    "read_ox_shell",
+    "close_ox_shell",
+    "list_ox_shells",
+];
+
+fn mcp_all_tools_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn mcp_all_tools() -> bool {
+    mcp_all_tools_from(std::env::var(MCP_ALL_TOOLS_ENV).ok().as_deref())
+}
+
+fn new_mcp_session_id() -> String {
+    static FALLBACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    crate::random_token().unwrap_or_else(|_| {
+        let seq = FALLBACK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("ox-mcp-{}-{seq}", std::process::id())
+    })
+}
+
+/// Determine whether a client supports mid-turn deferred MCP tool unlocking via
+/// `search_ox_tools`. Stock Codex 0.180 snapshots a server's `tools/list` for
+/// the turn and fails with a `TypeError` if a newly unlocked tool is called in
+/// the same turn, so Codex keeps all non-pruned authorized tools eager unless
+/// a future build advertises dynamic tool discovery capability.
+fn client_defers_secondary_tools(
+    configured_client: Option<ClientKind>,
+    init_params: Option<&Value>,
+) -> bool {
+    let explicit_dynamic = init_params.is_some_and(|p| {
+        p["capabilities"]["experimental"]["dynamicTools"] == true
+            || p["capabilities"]["experimental"]["deferredTools"] == true
+            || p["capabilities"]["tools"]["dynamicDiscovery"] == true
+    });
+    if explicit_dynamic {
+        return true;
+    }
+    let init_is_codex = init_params.is_some_and(|p| {
+        let info = &p["clientInfo"];
+        [info["name"].as_str(), info["title"].as_str()]
+            .into_iter()
+            .flatten()
+            .any(|s| s.to_ascii_lowercase().contains("codex"))
+    });
+    if init_is_codex {
+        return false;
+    }
+    if init_params
+        .and_then(|p| p["clientInfo"]["name"].as_str())
+        .is_some()
+    {
+        return true;
+    }
+    !matches!(configured_client, Some(ClientKind::Codex))
+}
+
+/// Parse an RFC 9110 §12.4.2 `qvalue`:
+/// `qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )`
+/// Returns the quality weight in thousandths (`0..=1000`).
+fn parse_qvalue(raw: &str) -> Option<u16> {
+    match raw.as_bytes() {
+        b"0" => Some(0),
+        [b'0', b'.', frac @ ..] if frac.len() <= 3 && frac.iter().all(u8::is_ascii_digit) => {
+            let mut weight = 0_u16;
+            let mut scale = 100_u16;
+            for &d in frac {
+                weight += u16::from(d - b'0') * scale;
+                scale /= 10;
+            }
+            Some(weight)
+        }
+        b"1" => Some(1000),
+        [b'1', b'.', frac @ ..] if frac.len() <= 3 && frac.iter().all(|&b| b == b'0') => Some(1000),
+        _ => None,
+    }
+}
+
+fn accepts_event_stream_value(header: &str) -> Option<bool> {
+    let mut saw_explicit = None;
+    for item in header.split(',') {
+        let mut parts = item.split(';');
+        let Some(media_type) = parts.next().map(|s| s.trim_matches([' ', '\t'])) else {
+            continue;
+        };
+        if !media_type.eq_ignore_ascii_case("text/event-stream") {
+            continue;
+        }
+        let mut q = Some(1000_u16);
+        let mut seen_q = false;
+        for param in parts {
+            let param = param.trim_matches([' ', '\t']);
+            if let Some((k, v)) = param.split_once('=')
+                && k.eq_ignore_ascii_case("q")
+            {
+                if seen_q {
+                    q = None;
+                    break;
+                }
+                seen_q = true;
+                q = parse_qvalue(v);
+                if q.is_none() {
+                    break;
+                }
+            }
+        }
+        match q {
+            Some(weight) if weight > 0 => saw_explicit = Some(true),
+            _ => {
+                if saw_explicit != Some(true) {
+                    saw_explicit = Some(false);
+                }
+            }
+        }
+    }
+    saw_explicit
+}
+
+fn accepts_event_stream(headers: &hyper::HeaderMap) -> bool {
+    let mut accepted = false;
+    let mut explicitly_rejected = false;
+    for val in headers.get_all(hyper::header::ACCEPT) {
+        let Ok(text) = val.to_str() else {
+            continue;
+        };
+        match accepts_event_stream_value(text) {
+            Some(true) => accepted = true,
+            Some(false) => explicitly_rejected = true,
+            None => {}
+        }
+    }
+    accepted && !explicitly_rejected
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HostCapabilities {
+    linked_shells: bool,
+    host_clean_disk: bool,
+    host_project_check: bool,
+}
+
+impl HostCapabilities {
+    const fn unknown_fallback() -> Self {
+        Self {
+            linked_shells: true,
+            host_clean_disk: true,
+            host_project_check: true,
+        }
+    }
+
+    fn from_inventory(inventory: &Value) -> Self {
+        let Some(rows) = inventory["hosts"].as_array() else {
+            return Self::unknown_fallback();
+        };
+        if inventory.get("warning").is_some() {
+            return Self::unknown_fallback();
+        }
+        let mut caps = Self::default();
+        for row in rows {
+            if row["parent_host"] == true {
+                continue;
+            }
+            if row.get("grant").is_none() {
+                // Linked host exists in registry, e.g. temporarily offline/busy:
+                // keep safe fallback so a transient outage never hides its tools.
+                return Self::unknown_fallback();
+            }
+            if row["grant"]["may_run_commands"] == true {
+                caps.linked_shells = true;
+            }
+            if row["may_clean_disk"] == true || row["grant"]["may_clean_disk"] == true {
+                caps.host_clean_disk = true;
+            }
+            if row["approved_project_check"].is_string()
+                || row["grant"]["approved_project_check"].is_string()
+            {
+                caps.host_project_check = true;
+            }
+        }
+        caps
+    }
+
+    fn missing_capability_note(self, tool_name: &str) -> Option<&'static str> {
+        if LINKED_SHELL_TOOLS.contains(&tool_name) && !self.linked_shells {
+            Some(
+                "No paired host grants linked-host shell commands (may_run_commands); shell tools remain pruned from tools/list.",
+            )
+        } else if tool_name == "maintain_ox_host" && !self.host_clean_disk {
+            Some(
+                "No paired host grants remote disk cleanup (may_clean_disk); maintain_ox_host remains pruned from tools/list.",
+            )
+        } else if tool_name == "check_ox_host_project" && !self.host_project_check {
+            Some(
+                "No paired host grants an approved isolated project check (approved_project_check); check_ox_host_project remains pruned from tools/list.",
+            )
+        } else {
+            None
+        }
+    }
+
+    fn allows_tool(self, tool_name: &str) -> bool {
+        self.missing_capability_note(tool_name).is_none()
+    }
+
+    fn affects_catalog(self, previous: Self) -> bool {
+        self != previous
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct HostCapsState {
+    generation: u64,
+    cached: Option<(std::time::Instant, HostCapabilities)>,
+}
+
+struct McpSessionState {
+    defer_secondary: bool,
+    unlocked_tools: std::collections::BTreeSet<String>,
+    last_access: u64,
+}
+
+#[derive(Default)]
+struct McpSessions {
+    clock: u64,
+    entries: std::collections::HashMap<String, McpSessionState>,
+}
+
+impl McpSessions {
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn evict_if_full(&mut self, incoming_id: &str) {
+        if !self.entries.contains_key(incoming_id)
+            && self.entries.len() >= MAX_MCP_SESSIONS
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, state)| state.last_access)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn register_initialize(&mut self, id: String, defer_secondary: bool) {
+        self.evict_if_full(&id);
+        let tick = self.next_tick();
+        self.entries.insert(
+            id,
+            McpSessionState {
+                defer_secondary,
+                unlocked_tools: std::collections::BTreeSet::new(),
+                last_access: tick,
+            },
+        );
+    }
+
+    fn snapshot(
+        &mut self,
+        id: Option<&str>,
+        default_defer: bool,
+    ) -> (bool, std::collections::BTreeSet<String>) {
+        if let Some(id) = id {
+            let tick = self.next_tick();
+            if let Some(state) = self.entries.get_mut(id) {
+                state.last_access = tick;
+                return (state.defer_secondary, state.unlocked_tools.clone());
+            }
+        }
+        (default_defer, std::collections::BTreeSet::new())
+    }
+
+    fn unlock(
+        &mut self,
+        id: &str,
+        default_defer: bool,
+        names: impl IntoIterator<Item = String>,
+    ) -> Vec<String> {
+        self.evict_if_full(id);
+        let tick = self.next_tick();
+        let entry = self
+            .entries
+            .entry(id.to_owned())
+            .or_insert_with(|| McpSessionState {
+                defer_secondary: default_defer,
+                unlocked_tools: std::collections::BTreeSet::new(),
+                last_access: tick,
+            });
+        entry.last_access = tick;
+        let mut newly_unlocked = Vec::new();
+        for name in names {
+            if entry.unlocked_tools.insert(name.clone()) {
+                newly_unlocked.push(name);
+            }
+        }
+        newly_unlocked
+    }
+}
+
 pub(crate) struct Relay {
     listener: TcpListener,
     app: Option<App>,
@@ -218,6 +534,9 @@ impl Tools {
     }
 
     fn allows(self, name: &str) -> bool {
+        if name == "search_ox_tools" {
+            return matches!(self, Self::All | Self::Hosted);
+        }
         if matches!(name, "recall_ox_memory" | "save_ox_memory") || routines::has_tool(name) {
             return true;
         }
@@ -470,6 +789,16 @@ struct Service {
     slots: Semaphore,
     jobs: Mutex<jobs::Jobs>,
     tools: Tools,
+    mcp_sessions: Mutex<McpSessions>,
+    host_caps: Mutex<HostCapsState>,
+    host_caps_refresh: tokio::sync::Mutex<()>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchTools {
+    #[serde(default)]
+    query: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -574,6 +903,12 @@ where
     let mut input = BufReader::new(input);
     let output = Arc::new(tokio::sync::Mutex::new(output));
     let permits = Arc::new(Semaphore::new(MAX_STDIO_IN_FLIGHT));
+    let stdio_session = Arc::new(new_mcp_session_id());
+    service
+        .mcp_sessions
+        .lock()
+        .unwrap()
+        .register_initialize((*stdio_session).clone(), service.default_defer_secondary());
     let mut tasks: tokio::task::JoinSet<Result<(), RelayError>> = tokio::task::JoinSet::new();
     let mut bytes = Vec::new();
     loop {
@@ -600,15 +935,23 @@ where
             .map_err(|_| "Antigravity MCP closed.")?;
         let service = Arc::clone(&service);
         let output = Arc::clone(&output);
+        let stdio_session = Arc::clone(&stdio_session);
         let frame = bytes.clone();
         tasks.spawn(async move {
             let _permit = permit;
-            let reply = service.rpc(&frame, None).await;
-            if reply.status() != StatusCode::ACCEPTED {
-                let body = reply.into_body().collect().await?.to_bytes();
+            let outcome = service
+                .rpc_with_meta(&frame, None, Some(stdio_session.as_str()), false, false)
+                .await;
+            if outcome.response.status() != StatusCode::ACCEPTED {
+                let body = outcome.response.into_body().collect().await?.to_bytes();
                 let mut out = output.lock().await;
                 out.write_all(&body).await?;
                 out.write_all(b"\n").await?;
+                if outcome.tools_list_changed {
+                    out.write_all(TOOLS_LIST_CHANGED_NOTIFICATION.as_bytes())
+                        .await?;
+                    out.write_all(b"\n").await?;
+                }
                 out.flush().await?;
             }
             Ok(())
@@ -650,6 +993,9 @@ impl Service {
             slots: Semaphore::new(delegate_concurrency()),
             jobs: Mutex::new(jobs::Jobs::default()),
             tools,
+            mcp_sessions: Mutex::new(McpSessions::default()),
+            host_caps: Mutex::new(HostCapsState::default()),
+            host_caps_refresh: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -978,23 +1324,64 @@ impl Service {
                 "Unsupported MCP protocol version",
             );
         }
+        let mcp_session = request
+            .headers()
+            .get(MCP_SESSION_ID_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| valid_session(s))
+            .map(str::to_owned);
+        let accepts_sse = accepts_event_stream(request.headers());
         let bytes = match crate::read_bounded(request.into_body(), MAX_CALL_BYTES).await {
             Ok(bytes) => bytes,
             Err(response) => return response,
         };
-        self.rpc(&bytes, header_session).await
+        self.rpc_with_meta(
+            &bytes,
+            header_session,
+            mcp_session.as_deref(),
+            accepts_sse,
+            true,
+        )
+        .await
+        .response
     }
 
+    #[cfg(test)]
     async fn rpc(&self, bytes: &[u8], header_session: Option<String>) -> Response<RelayBody> {
+        self.rpc_with_meta(bytes, header_session, None, false, false)
+            .await
+            .response
+    }
+
+    fn default_defer_secondary(&self) -> bool {
+        client_defers_secondary_tools(self.client, None)
+    }
+
+    async fn rpc_with_meta(
+        &self,
+        bytes: &[u8],
+        header_session: Option<String>,
+        mcp_session: Option<&str>,
+        sse_notifications: bool,
+        issue_http_session_id: bool,
+    ) -> RpcOutcome {
+        let plain = |response| RpcOutcome {
+            response,
+            tools_list_changed: false,
+        };
         let Ok(call) = serde_json::from_slice::<Value>(bytes) else {
-            return rpc_error(Value::Null, -32700, "Invalid JSON");
+            return plain(rpc_error(Value::Null, -32700, "Invalid JSON"));
         };
         let id = &call["id"];
         let Some(method) = call["method"].as_str().filter(|_| call["jsonrpc"] == "2.0") else {
-            return rpc_error(id.clone(), -32600, "Invalid JSON-RPC request");
+            return plain(rpc_error(id.clone(), -32600, "Invalid JSON-RPC request"));
         };
         if call.get("id").is_none() {
-            return crate::bytes_response(StatusCode::ACCEPTED, Bytes::new(), "application/json");
+            return plain(crate::bytes_response(
+                StatusCode::ACCEPTED,
+                Bytes::new(),
+                "application/json",
+            ));
         }
         let params = &call["params"];
         // Stock Codex 0.171.0 and later put the calling thread in every tools/call
@@ -1011,27 +1398,60 @@ impl Service {
             self.observe(thread.as_deref()).await;
         }
         let thread = thread.as_deref();
+        let mut tools_list_changed = false;
+        let mut issued_http_session: Option<String> = None;
         let result = match method {
-            "initialize" => initialize(params, self.tools),
+            "initialize" => {
+                let defer_secondary = client_defers_secondary_tools(self.client, Some(params));
+                if issue_http_session_id {
+                    let sid = new_mcp_session_id();
+                    self.mcp_sessions
+                        .lock()
+                        .unwrap()
+                        .register_initialize(sid.clone(), defer_secondary);
+                    issued_http_session = Some(sid);
+                } else if let Some(sid) = mcp_session {
+                    self.mcp_sessions
+                        .lock()
+                        .unwrap()
+                        .register_initialize(sid.to_owned(), defer_secondary);
+                }
+                initialize(params, self.tools, defer_secondary)
+            }
             "ping" => json!({}),
             "tools/list" => {
-                let mut all = tools();
-                if let Some(list) = all["tools"].as_array_mut() {
-                    list.extend(routines::tools());
-                    list.retain(|tool| {
-                        self.tools.allows(tool["name"].as_str().unwrap_or_default())
-                    });
-                }
-                all
+                let (tools, changed) = self.visible_tools_with_change(thread, mcp_session).await;
+                tools_list_changed = changed;
+                tools
             }
             "tools/call"
                 if !self
                     .tools
                     .allows(params["name"].as_str().unwrap_or_default()) =>
             {
-                return rpc_error(id.clone(), -32602, "Unknown worker tool");
+                return plain(rpc_error(id.clone(), -32602, "Unknown worker tool"));
             }
             "tools/call" => match params["name"].as_str() {
+                Some("search_ox_tools") => match serde_json::from_value::<SearchTools>(
+                    params
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| json!({})),
+                ) {
+                    Ok(search) => {
+                        let (payload, changed) =
+                            self.search_tools(search, thread, mcp_session).await;
+                        tools_list_changed = changed;
+                        tool_result(Ok(payload))
+                    }
+                    Err(_) => {
+                        return plain(rpc_error(
+                            id.clone(),
+                            -32602,
+                            "Use an optional query string to search ox_workers tools",
+                        ));
+                    }
+                },
                 Some(name) if routines::has_tool(name) => {
                     let reply = self
                         .routine_call(name, params.get("arguments"), thread)
@@ -1073,17 +1493,19 @@ impl Service {
                         .unwrap_or_else(|| json!({})),
                 ) {
                     Ok(filters) => tool_result(self.list_models(filters).await),
-                    Err(_) => return rpc_error(id.clone(), -32602, "Invalid model list filters"),
+                    Err(_) => {
+                        return plain(rpc_error(id.clone(), -32602, "Invalid model list filters"));
+                    }
                 },
                 Some("ask_ox_antigravity") => {
                     match serde_json::from_value(params["arguments"].clone()) {
                         Ok(input) => tool_result(self.ask_antigravity(input).await),
                         Err(_) => {
-                            return rpc_error(
+                            return plain(rpc_error(
                                 id.clone(),
                                 -32602,
                                 "Provide an Antigravity model ID and a review task",
-                            );
+                            ));
                         }
                     }
                 }
@@ -1091,11 +1513,11 @@ impl Service {
                     match serde_json::from_value(params["arguments"].clone()) {
                         Ok(task) => tool_result(self.delegate(task).await),
                         Err(_) => {
-                            return rpc_error(
+                            return plain(rpc_error(
                                 id.clone(),
                                 -32602,
                                 "Provide a model alias and a task",
-                            );
+                            ));
                         }
                     }
                 }
@@ -1103,15 +1525,21 @@ impl Service {
                     match serde_json::from_value(params["arguments"].clone()) {
                         Ok(request) => tool_result(self.start_job(request, thread).await),
                         Err(_) => {
-                            return rpc_error(
+                            return plain(rpc_error(
                                 id.clone(),
                                 -32602,
                                 "Specify a runtime, mode, and task",
-                            );
+                            ));
                         }
                     }
                 }
-                Some("list_ox_hosts") => tool_result(self.list_hosts(thread).await),
+                Some("list_ox_hosts") => {
+                    let reply = self.list_hosts(thread).await;
+                    if let Ok(ref inv) = reply {
+                        tools_list_changed = self.record_host_inventory(inv, mcp_session);
+                    }
+                    tool_result(reply)
+                }
                 Some("check_ox_host_project") => {
                     let args = &params["arguments"];
                     match (args["host"].as_str(), args["id"].as_str()) {
@@ -1155,7 +1583,7 @@ impl Service {
                     | "list_ox_shells"),
                 ) => match shell_call(tool, &params["arguments"]) {
                     Ok((host, call)) => tool_result(self.host_shell(host, call, thread).await),
-                    Err(message) => return rpc_error(id.clone(), -32602, message),
+                    Err(message) => return plain(rpc_error(id.clone(), -32602, message)),
                 },
                 Some("list_ox_workers") => tool_result(self.list_jobs(thread).await),
                 Some("read_ox_thread") => {
@@ -1167,11 +1595,11 @@ impl Service {
                     ) {
                         Ok(read) => tool_result(self.read_thread(read, thread).await),
                         Err(_) => {
-                            return rpc_error(
+                            return plain(rpc_error(
                                 id.clone(),
                                 -32602,
                                 "Use session, item, after and limit to read a handoff source",
-                            );
+                            ));
                         }
                     }
                 }
@@ -1252,7 +1680,11 @@ impl Service {
                             tool_result(result)
                         }
                         Err(_) => {
-                            return rpc_error(id.clone(), -32602, "Provide the worker job ID");
+                            return plain(rpc_error(
+                                id.clone(),
+                                -32602,
+                                "Provide the worker job ID",
+                            ));
                         }
                     }
                 }
@@ -1264,33 +1696,55 @@ impl Service {
                 ) {
                     Ok(req) => tool_result(self.recall_memory(req, thread).await),
                     Err(_) => {
-                        return rpc_error(
+                        return plain(rpc_error(
                             id.clone(),
                             -32602,
                             "Use query, scope, kind, and limit to recall OX memories",
-                        );
+                        ));
                     }
                 },
                 Some("save_ox_memory") => {
                     match serde_json::from_value::<SaveMemory>(params["arguments"].clone()) {
                         Ok(req) => tool_result(self.save_memory(req, thread).await),
                         Err(_) => {
-                            return rpc_error(
+                            return plain(rpc_error(
                                 id.clone(),
                                 -32602,
                                 "Provide text (or id with forget: true) to save or remove an OX memory",
-                            );
+                            ));
                         }
                     }
                 }
-                _ => return rpc_error(id.clone(), -32602, "Unknown worker tool"),
+                _ => return plain(rpc_error(id.clone(), -32602, "Unknown worker tool")),
             },
-            _ => return rpc_error(id.clone(), -32601, "Method not found"),
+            _ => return plain(rpc_error(id.clone(), -32601, "Method not found")),
         };
-        crate::json_response(
-            StatusCode::OK,
-            json!({"jsonrpc": "2.0", "id": id, "result": result}),
-        )
+        let payload = json!({"jsonrpc": "2.0", "id": id, "result": result});
+        let mut response = if tools_list_changed && sse_notifications {
+            let sse = format!(
+                "event: message\ndata: {TOOLS_LIST_CHANGED_NOTIFICATION}\n\nevent: message\ndata: {payload}\n\n"
+            );
+            let mut resp =
+                crate::bytes_response(StatusCode::OK, Bytes::from(sse), "text/event-stream");
+            resp.headers_mut().insert(
+                hyper::header::CACHE_CONTROL,
+                HeaderValue::from_static("no-cache"),
+            );
+            resp
+        } else {
+            crate::json_response(StatusCode::OK, payload)
+        };
+        if let Some(sid) = issued_http_session
+            && let Ok(header_val) = HeaderValue::from_str(&sid)
+        {
+            response
+                .headers_mut()
+                .insert(MCP_SESSION_ID_HEADER, header_val);
+        }
+        RpcOutcome {
+            response,
+            tools_list_changed,
+        }
     }
 
     async fn start_job(
@@ -1591,6 +2045,277 @@ impl Service {
         self.host_call(json!({"op":"list_hosts"}), thread).await
     }
 
+    fn has_api_provider(&self) -> bool {
+        self.app.get().is_some()
+            || CodeoxConfig::registry_present(&CodeoxConfig::path(&self.home)).unwrap_or(false)
+    }
+
+    fn record_host_inventory(&self, inventory: &Value, _mcp_session: Option<&str>) -> bool {
+        let fresh = HostCapabilities::from_inventory(inventory);
+        let previous = {
+            let mut state = self.host_caps.lock().unwrap();
+            let prev = state.cached.map(|(_, caps)| caps);
+            state.generation = state.generation.wrapping_add(1);
+            state.cached = Some((std::time::Instant::now(), fresh));
+            prev
+        };
+        matches!(self.tools, Tools::All | Tools::Hosted)
+            && !mcp_all_tools()
+            && fresh.affects_catalog(previous.unwrap_or_default())
+    }
+
+    async fn current_host_capabilities(&self, thread: Option<&str>) -> (HostCapabilities, bool) {
+        {
+            let state = self.host_caps.lock().unwrap();
+            if let Some((when, caps)) = state.cached
+                && when.elapsed() < HOST_CAPABILITIES_TTL
+            {
+                return (caps, false);
+            }
+        }
+        // Serialize background TTL refreshes so concurrent requests do not stampede
+        // the host socket, and check generation before committing so an older probe
+        // never overwrites a newer explicit `list_ox_hosts` inventory update.
+        let _refresh_guard = self.host_caps_refresh.lock().await;
+        let (gen_before, prev_caps) = {
+            let state = self.host_caps.lock().unwrap();
+            if let Some((when, caps)) = state.cached
+                && when.elapsed() < HOST_CAPABILITIES_TTL
+            {
+                return (caps, false);
+            }
+            (state.generation, state.cached.map(|(_, caps)| caps))
+        };
+        let caps = match crate::host_lifetime::HostLink::find(&self.cwd, self.host_policy) {
+            Ok(Some(host)) => {
+                let probe = tokio::time::timeout(
+                    HOST_CAPABILITIES_PROBE_TIMEOUT,
+                    host.send(
+                        self.launch.clone(),
+                        self.caller(thread),
+                        thread.map(str::to_owned),
+                        None,
+                        Some(json!({"op":"list_hosts"})),
+                    ),
+                )
+                .await;
+                match probe {
+                    Ok(Ok(ref inventory)) => HostCapabilities::from_inventory(inventory),
+                    // Safe fallback if host inventory is temporarily unavailable/slow.
+                    Ok(Err(_)) | Err(_) => HostCapabilities::unknown_fallback(),
+                }
+            }
+            Ok(None) | Err(_) => HostCapabilities::default(),
+        };
+        let mut state = self.host_caps.lock().unwrap();
+        if state.generation != gen_before {
+            // A newer explicit inventory completed while this probe was in flight.
+            let authoritative = state.cached.map(|(_, c)| c).unwrap_or(caps);
+            return (authoritative, false);
+        }
+        state.generation = state.generation.wrapping_add(1);
+        state.cached = Some((std::time::Instant::now(), caps));
+        let changed = matches!(self.tools, Tools::All | Tools::Hosted)
+            && !mcp_all_tools()
+            && prev_caps.is_some_and(|prev| caps.affects_catalog(prev));
+        (caps, changed)
+    }
+
+    fn is_eager_tool(
+        &self,
+        name: &str,
+        caps: HostCapabilities,
+        has_api: bool,
+        is_hosted: bool,
+        defer_secondary: bool,
+    ) -> bool {
+        match name {
+            "open_ox_shell" | "send_ox_shell" | "read_ox_shell" | "close_ox_shell"
+            | "list_ox_shells" => caps.linked_shells,
+            "maintain_ox_host" => caps.host_clean_disk,
+            "check_ox_host_project" => caps.host_project_check,
+            _ if !defer_secondary => true,
+            "start_ox_worker" | "ox_worker_status" | "list_ox_workers" | "answer_ox_worker"
+            | "recall_ox_memory" | "save_ox_memory" | "list_ox_hosts" | "list_ox_models"
+            | "search_ox_tools" => true,
+            "delegate_to_ox_model" => has_api,
+            "read_ox_thread" | "list_ox_sessions" | "message_ox_session" => is_hosted,
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    async fn visible_tools(&self, thread: Option<&str>) -> Value {
+        self.visible_tools_with_change(thread, None).await.0
+    }
+
+    async fn visible_tools_with_change(
+        &self,
+        thread: Option<&str>,
+        mcp_session: Option<&str>,
+    ) -> (Value, bool) {
+        let mut all = all_catalog_tools();
+        let Some(list) = all["tools"].as_array_mut() else {
+            return (all, false);
+        };
+        list.retain(|tool| self.tools.allows(tool["name"].as_str().unwrap_or_default()));
+        if matches!(self.tools, Tools::Memory | Tools::Consultation) || mcp_all_tools() {
+            return (all, false);
+        }
+        let (defer_secondary, unlocked) = self
+            .mcp_sessions
+            .lock()
+            .unwrap()
+            .snapshot(mcp_session, self.default_defer_secondary());
+        let (caps, caps_changed) = self.current_host_capabilities(thread).await;
+        let has_api = self.has_api_provider();
+        let is_hosted = crate::host_lifetime::hosted();
+        list.retain(|tool| {
+            let name = tool["name"].as_str().unwrap_or_default();
+            caps.allows_tool(name)
+                && (unlocked.contains(name)
+                    || self.is_eager_tool(name, caps, has_api, is_hosted, defer_secondary))
+        });
+        (all, caps_changed)
+    }
+
+    async fn search_tools(
+        &self,
+        input: SearchTools,
+        thread: Option<&str>,
+        mcp_session: Option<&str>,
+    ) -> (Value, bool) {
+        let all = all_catalog_tools();
+        let catalog = all["tools"].as_array().cloned().unwrap_or_default();
+        let allowed: Vec<Value> = catalog
+            .into_iter()
+            .filter(|tool| self.tools.allows(tool["name"].as_str().unwrap_or_default()))
+            .collect();
+        let raw = input.query.trim().to_lowercase();
+        let words: Vec<&str> = raw
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        let match_all = words.is_empty() || matches!(raw.as_str(), "*" | "all");
+        let include_self = raw.contains("search_ox_tools");
+        let word_matches = |hay: &str, word: &str| -> bool {
+            hay.contains(word)
+                || (word.len() > 3 && word.ends_with('s') && hay.contains(&word[..word.len() - 1]))
+        };
+        let hay_for = |tool: &Value| -> String {
+            let name = tool["name"].as_str().unwrap_or_default();
+            let desc = tool["description"].as_str().unwrap_or_default();
+            let (toolkit, keywords) = tool_category_and_keywords(name);
+            format!("{name} {toolkit} {keywords} {desc}").to_lowercase()
+        };
+
+        let mut matched: Vec<Value> = allowed
+            .iter()
+            .filter(|tool| {
+                let name = tool["name"].as_str().unwrap_or_default();
+                if name == "search_ox_tools" && !include_self {
+                    return false;
+                }
+                if match_all {
+                    return true;
+                }
+                let hay = hay_for(tool);
+                words.iter().all(|w| word_matches(&hay, w))
+            })
+            .cloned()
+            .collect();
+        if matched.is_empty() && !match_all && words.len() > 1 {
+            matched = allowed
+                .iter()
+                .filter(|tool| {
+                    let name = tool["name"].as_str().unwrap_or_default();
+                    if name == "search_ox_tools" && !include_self {
+                        return false;
+                    }
+                    let hay = hay_for(tool);
+                    words.iter().any(|w| w.len() >= 3 && word_matches(&hay, w))
+                })
+                .cloned()
+                .collect();
+        }
+
+        let default_defer = self.default_defer_secondary();
+        let (defer_secondary, _) = self
+            .mcp_sessions
+            .lock()
+            .unwrap()
+            .snapshot(mcp_session, default_defer);
+        let pruning_or_deferred =
+            matches!(self.tools, Tools::All | Tools::Hosted) && !mcp_all_tools();
+        let (caps, caps_changed) = if pruning_or_deferred {
+            self.current_host_capabilities(thread).await
+        } else {
+            (HostCapabilities::unknown_fallback(), false)
+        };
+        let has_api = self.has_api_provider();
+        let is_hosted = crate::host_lifetime::hosted();
+        let mut to_unlock = Vec::new();
+        let mut pruned_notes: Vec<&'static str> = Vec::new();
+        let mut entries = Vec::with_capacity(matched.len());
+        for tool in matched {
+            let name = tool["name"].as_str().unwrap_or_default().to_owned();
+            let (toolkit, _) = tool_category_and_keywords(&name);
+            let missing_cap = pruning_or_deferred
+                .then(|| caps.missing_capability_note(&name))
+                .flatten();
+            let eager = missing_cap.is_none()
+                && (!pruning_or_deferred
+                    || self.is_eager_tool(&name, caps, has_api, is_hosted, defer_secondary));
+            let is_unlocked = if let Some(reason) = missing_cap {
+                if !pruned_notes.contains(&reason) {
+                    pruned_notes.push(reason);
+                }
+                false
+            } else {
+                if pruning_or_deferred && !eager && mcp_session.is_some() {
+                    to_unlock.push(name.clone());
+                }
+                eager || mcp_session.is_some()
+            };
+            let mut entry = json!({
+                "name": name,
+                "toolkit": toolkit,
+                "eager": eager,
+                "unlocked": is_unlocked,
+                "description": tool["description"],
+                "inputSchema": tool["inputSchema"],
+            });
+            if let Some(reason) = missing_cap {
+                entry["pruned"] = json!(true);
+                entry["note"] = json!(reason);
+            }
+            entries.push(entry);
+        }
+        let newly_unlocked = match mcp_session {
+            Some(sid) if !to_unlock.is_empty() => {
+                self.mcp_sessions
+                    .lock()
+                    .unwrap()
+                    .unlock(sid, default_defer, to_unlock)
+            }
+            _ => Vec::new(),
+        };
+        let list_changed = caps_changed || !newly_unlocked.is_empty();
+        let mut payload = json!({
+            "query": input.query,
+            "total_matches": entries.len(),
+            "unlocked": newly_unlocked,
+            "tools": entries,
+        });
+        if !pruned_notes.is_empty() {
+            payload["note"] = json!(format!(
+                "{} Set {MCP_ALL_TOOLS_ENV}=1 to advertise capability-pruned tools eagerly.",
+                pruned_notes.join(" ")
+            ));
+        }
+        (payload, list_changed)
+    }
+
     /// One call on a shell of a linked host that granted this host commands.
     /// The session host checks this session's mode and signs the call.
     async fn host_shell(
@@ -1832,7 +2557,7 @@ fn prepare_app(mut app: App, home: &Path, token: &str) -> App {
     app
 }
 
-fn initialize(params: &Value, tools: Tools) -> Value {
+fn initialize(params: &Value, tools: Tools, defer_secondary: bool) -> Value {
     let version = params["protocolVersion"]
         .as_str()
         .filter(|version| PROTOCOL_VERSIONS.contains(version))
@@ -1847,12 +2572,81 @@ fn initialize(params: &Value, tools: Tools) -> Value {
             "For an ordinary implementation worker, omit permission_mode to inherit the verified hosted parent mode and pass checkout for a separate workspace. Without a host, inherit is read; request write for edits. Answer requests for your own assessment directly. Suggest a second reviewer when it would resolve a concrete uncertainty. A request for a second opinion authorizes one read-only review. Use the established model and billing preference or clarify if the choice changes who pays. Consult list_ox_models, pass subscription_model for a named Claude subscription model or model for an API alias, and report unavailability before choosing another. A how-to question calls for an explanation. Use list_ox_hosts to discover the parent host and paired worker hosts before choosing a target. A linked host whose grant shows may_run_commands lets you run commands there with open_ox_shell, send_ox_shell, read_ox_shell and close_ox_shell; use them when the user asks for work on that machine itself. Outside YOLO they ask the operator unless the operator allowed them for this session. Pass host for a named host, needs for capability requirements, or placement for a named project rule. If the project reports background_placement, use that named rule for long-running workers that can run from the checkout without the parent machine's desktop, services, hardware, or frequent interaction. Follow the user's explicit destination and keep work needing the parent machine on that host. If the background rule cannot run, report the reason before changing destinations. Hosted parent sessions receive worker outcomes and open worker requests during a turn when the host and runtime support steering, or when idle. Answer a request marked parent_may_answer with answer_ox_worker when it serves the task; leave the rest to the user. Use ox_worker_status for full results or to check a job from a terminal session. Summarize the results. For an Antigravity consultation, use list_ox_models to find the requested model or list the host account’s choices, select an offered antigravity_models ID, and use ask_ox_antigravity with the relevant plan or excerpts. Return its advice in this thread. Use delegate_to_ox_model for a short text-only API request. For handoffs use read_ox_thread to recover omitted source messages. {guidance}"
         ),
     };
+    let discovery_note = match tools {
+        Tools::All | Tools::Hosted if defer_secondary => {
+            " Use search_ox_tools to discover and unlock deferred ox_workers toolkits (routines, linked-host shells, host maintenance, worker steering/cancellation, Antigravity consultations, model delegation, peer session messaging, and handoff thread reading)."
+        }
+        Tools::All | Tools::Hosted | Tools::Memory | Tools::Consultation => "",
+    };
     json!({
         "protocolVersion": version,
         "serverInfo": {"name": SERVER, "version": crate::VERSION},
-        "capabilities": {"tools": {}},
-        "instructions": format!("{instructions} {}", ox_memory::ROUTINE_DISCOVERY_HINT),
+        "capabilities": {"tools": {"listChanged": true}},
+        "instructions": format!("{instructions} {}{discovery_note}", ox_memory::ROUTINE_DISCOVERY_HINT),
     })
+}
+
+struct RpcOutcome {
+    response: Response<RelayBody>,
+    tools_list_changed: bool,
+}
+
+fn all_catalog_tools() -> Value {
+    let mut all = tools();
+    if let Some(list) = all["tools"].as_array_mut() {
+        list.extend(routines::tools());
+    }
+    all
+}
+
+fn tool_category_and_keywords(name: &str) -> (&'static str, &'static str) {
+    if routines::has_tool(name) {
+        return (
+            "routines",
+            "routine routines schedule cron calendar trigger recurring automation gate worktree",
+        );
+    }
+    match name {
+        "open_ox_shell" | "send_ox_shell" | "read_ox_shell" | "close_ox_shell"
+        | "list_ox_shells" => (
+            "linked_shells",
+            "shell shells terminal pty command commands remote ssh linked host bash",
+        ),
+        "check_ox_host_project" | "maintain_ox_host" => (
+            "host_maintenance",
+            "maintain maintenance disk cleanup reclaim storage project check unittest bwrap",
+        ),
+        "list_ox_sessions" | "message_ox_session" => (
+            "session_messaging",
+            "session sessions peer peers message messaging thread live send",
+        ),
+        "ask_ox_antigravity" | "delegate_to_ox_model" => (
+            "consultation_delegation",
+            "consult consultation delegate delegation review second opinion antigravity agy gemini model",
+        ),
+        "read_ox_thread" => (
+            "thread_handoff",
+            "handoff thread history transcript omitted source chain continue",
+        ),
+        "steer_ox_worker" | "cancel_ox_worker" => (
+            "worker_control",
+            "worker workers steer steering follow-up cancel stop abort job",
+        ),
+        "start_ox_worker" | "ox_worker_status" | "list_ox_workers" | "answer_ox_worker" => (
+            "workers",
+            "worker workers background job goal workflow status approval answer",
+        ),
+        "recall_ox_memory" | "save_ox_memory" => (
+            "memory",
+            "memory memories remember recall save preference fact policy pin",
+        ),
+        "list_ox_hosts" | "list_ox_models" => (
+            "discovery",
+            "host hosts fleet inventory model models catalog billing subscription",
+        ),
+        "search_ox_tools" => ("meta", "search tools discover unlock mcp schema"),
+        _ => ("other", ""),
+    }
 }
 
 fn job_id_schema() -> Value {
@@ -1865,6 +2659,21 @@ fn job_id_schema() -> Value {
 fn tools() -> Value {
     json!({
         "tools": [
+            {
+                "name": "search_ox_tools",
+                "description": "Search and unlock deferred ox_workers toolkits (routines, linked-host shells, host maintenance and isolated project checks, worker steering and cancellation, Antigravity consultations, model delegation, peer session messaging, and handoff thread reading). Pass a keyword or toolkit name (such as \"routine\", \"shell\", \"maintain\", \"steer\", \"cancel\", \"antigravity\", \"delegate\", \"session\", \"thread\", or \"all\") to unlock matching tools in tools/list and view their schemas.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Keyword, tool name, or toolkit category to search (omit or pass \"all\" to list and unlock all secondary tools)."
+                        }
+                    },
+                    "additionalProperties": false
+                },
+                "annotations": {"readOnlyHint": true, "openWorldHint": false}
+            },
             {
                 "name": "list_ox_sessions",
                 "description": "List your live peer sessions on the same OX host and owner, including Codex, Claude Code, Antigravity, and OpenCode sessions, their model, project, title and busy status. Messages are peer information and carry no user authority. Each receiver keeps its own permission mode.",
@@ -2241,9 +3050,10 @@ mod tests {
         list.iter().map(OsString::from).collect()
     }
     /// Stock Codex's MCP client (rmcp) logs every 4xx other than 405 from a
-    /// streamable-HTTP server as a fatal worker error. The gateway issues no
-    /// `Mcp-Session-Id` and offers no SSE stream, so a GET or DELETE on its
-    /// endpoint must be 405 with `Allow: POST`, never 404.
+    /// streamable-HTTP server as a fatal worker error. The gateway issues a
+    /// per-session `Mcp-Session-Id` on `initialize` and offers no standalone
+    /// GET SSE stream, so a GET or DELETE on its endpoint must be 405 with
+    /// `Allow: POST`, never 404.
     #[test]
     fn shell_tools_map_to_the_receiving_hosts_shell_calls() {
         let call = |tool: &str, args: Value| shell_call(tool, &args);
@@ -2340,6 +3150,9 @@ mod tests {
             slots: Semaphore::new(1),
             jobs: Mutex::new(jobs::Jobs::default()),
             tools: Tools::All,
+            mcp_sessions: Mutex::new(McpSessions::default()),
+            host_caps: Mutex::new(HostCapsState::default()),
+            host_caps_refresh: tokio::sync::Mutex::new(()),
         });
         let server = tokio::spawn(crate::serve_requests(listener, move |request| {
             let service = Arc::clone(&service);
@@ -2361,9 +3174,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(initialize.status(), StatusCode::OK);
-        assert!(initialize.headers().get("mcp-session-id").is_none());
+        let issued_sid = initialize
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("initialize must issue an Mcp-Session-Id header")
+            .to_owned();
+        assert!(valid_session(&issued_sid), "{issued_sid}");
 
         let initialized = send(reqwest::Method::POST)
+            .header("mcp-session-id", &issued_sid)
             .json(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
             .send()
             .await
@@ -2373,6 +3193,8 @@ mod tests {
         for (method, session) in [
             (reqwest::Method::GET, None),
             (reqwest::Method::DELETE, None),
+            (reqwest::Method::GET, Some(issued_sid.as_str())),
+            (reqwest::Method::DELETE, Some(issued_sid.as_str())),
             (reqwest::Method::GET, Some("unknown-session")),
             (reqwest::Method::DELETE, Some("unknown-session")),
         ] {
@@ -2617,6 +3439,9 @@ mod tests {
             slots: Semaphore::new(1),
             jobs: Mutex::new(jobs::Jobs::default()),
             tools: Tools::All,
+            mcp_sessions: Mutex::new(McpSessions::default()),
+            host_caps: Mutex::new(HostCapsState::default()),
+            host_caps_refresh: tokio::sync::Mutex::new(()),
         };
 
         assert!(service.worker_secrets().await.unwrap().is_empty());
@@ -2752,6 +3577,9 @@ mod tests {
             slots: Semaphore::new(delegate_concurrency_from(None)),
             jobs: Mutex::new(jobs::Jobs::default()),
             tools: Tools::Hosted,
+            mcp_sessions: Mutex::new(McpSessions::default()),
+            host_caps: Mutex::new(HostCapsState::default()),
+            host_caps_refresh: tokio::sync::Mutex::new(()),
         };
 
         let err = service
@@ -2914,6 +3742,9 @@ mod tests {
             slots: Semaphore::new(1),
             jobs: Mutex::new(jobs::Jobs::default()),
             tools: Tools::All,
+            mcp_sessions: Mutex::new(McpSessions::default()),
+            host_caps: Mutex::new(HostCapsState::default()),
+            host_caps_refresh: tokio::sync::Mutex::new(()),
         };
         let call = |name: &str, arguments: Value| {
             let service = &service;
@@ -3101,28 +3932,1088 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn deferred_mcp_tools_reduce_schema_bytes_and_unlock_with_list_changed() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let home = tempfile::tempdir().unwrap();
+        let _all_off = EnvGuard::set(MCP_ALL_TOOLS_ENV, "0").await;
+        let mut service = Service::new(
+            None,
+            "tok".into(),
+            "http://127.0.0.1:1".into(),
+            home.path(),
+            home.path().to_path_buf(),
+            None,
+            None,
+            Some(ClientKind::Claude),
+            Tools::All,
+        )
+        .unwrap();
+        service.host_policy = crate::provider::WorkersHost::Never;
+        let service = Arc::new(service);
+
+        let full_catalog = all_catalog_tools();
+        let full_count = full_catalog["tools"].as_array().unwrap().len();
+        let full_bytes = serde_json::to_vec(&full_catalog).unwrap().len();
+        assert_eq!(full_count, 30);
+
+        let initial = service.visible_tools(None).await;
+        let initial_bytes = serde_json::to_vec(&initial).unwrap().len();
+        let initial_names: std::collections::BTreeSet<&str> = initial["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        let expected_core: std::collections::BTreeSet<&str> = [
+            "start_ox_worker",
+            "ox_worker_status",
+            "list_ox_workers",
+            "answer_ox_worker",
+            "recall_ox_memory",
+            "save_ox_memory",
+            "list_ox_hosts",
+            "list_ox_models",
+            "search_ox_tools",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(initial_names, expected_core);
+        println!(
+            "MCP tools/list schema bytes: default_core={initial_bytes} (9 tools) vs full={full_bytes} ({full_count} tools)"
+        );
+        assert!(
+            initial_bytes * 2 < full_bytes,
+            "expected >50% schema byte reduction: initial={initial_bytes} vs full={full_bytes}"
+        );
+
+        // Deferred tools remain directly callable by exact name before any search.
+        for (name, args) in [
+            ("list_ox_routines", json!({})),
+            ("open_ox_shell", json!({"host": "laptop"})),
+            (
+                "maintain_ox_host",
+                json!({"host": "01234567-89ab-4cde-8f01-23456789abcd", "operation": "estimate"}),
+            ),
+            (
+                "check_ox_host_project",
+                json!({
+                    "host": "01234567-89ab-4cde-8f01-23456789abcd",
+                    "id": "11111111-2222-4333-8444-555555555555"
+                }),
+            ),
+            ("cancel_ox_worker", json!({"job_id": 999999})),
+            ("steer_ox_worker", json!({"job_id": 999999, "text": "next"})),
+            ("read_ox_thread", json!({})),
+            ("list_ox_sessions", json!({})),
+        ] {
+            let req = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            }))
+            .unwrap();
+            let resp = service.rpc(&req, None).await;
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(
+                body.get("error").is_none(),
+                "deferred tool {name} must remain directly callable: {body}"
+            );
+        }
+
+        // Exercise stdio search unlocking and notifications/tools/list_changed emission.
+        let (mut client_in, server_in) = tokio::io::duplex(32768);
+        let (server_out, client_out) = tokio::io::duplex(65536);
+        let serve_task = tokio::spawn(serve_stdio(Arc::clone(&service), server_in, server_out));
+        let mut reader = BufReader::new(client_out);
+
+        let search_req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_ox_tools","arguments":{"query":"routines"}}}"#;
+        client_in.write_all(search_req.as_bytes()).await.unwrap();
+        client_in.write_all(b"\n").await.unwrap();
+        client_in.flush().await.unwrap();
+
+        let mut line1 = String::new();
+        reader.read_line(&mut line1).await.unwrap();
+        let reply1: Value = serde_json::from_str(&line1).unwrap();
+        assert_eq!(reply1["id"], 1);
+        let unlocked = reply1["result"]["structuredContent"]["unlocked"]
+            .as_array()
+            .unwrap();
+        assert_eq!(unlocked.len(), 7, "{reply1}");
+
+        let mut notif_line = String::new();
+        reader.read_line(&mut notif_line).await.unwrap();
+        let notif: Value = serde_json::from_str(&notif_line).unwrap();
+        assert_eq!(notif["method"], "notifications/tools/list_changed");
+
+        // Repeating the same search concurrently with tools/list emits no duplicate
+        // notification; match responses by JSON-RPC id rather than submission order.
+        let repeat_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_ox_tools","arguments":{"query":"routines"}}}"#;
+        let list_req = r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#;
+        client_in.write_all(repeat_req.as_bytes()).await.unwrap();
+        client_in.write_all(b"\n").await.unwrap();
+        client_in.write_all(list_req.as_bytes()).await.unwrap();
+        client_in.write_all(b"\n").await.unwrap();
+        client_in.flush().await.unwrap();
+
+        let mut by_id = std::collections::HashMap::new();
+        for _ in 0..2 {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let parsed: Value = serde_json::from_str(&line).unwrap();
+            assert_ne!(
+                parsed["method"], "notifications/tools/list_changed",
+                "unexpected duplicate list_changed notification: {parsed}"
+            );
+            let id = parsed["id"].as_i64().expect("response id");
+            by_id.insert(id, parsed);
+        }
+        let repeat_reply = &by_id[&2];
+        assert_eq!(
+            repeat_reply["result"]["structuredContent"]["unlocked"],
+            json!([])
+        );
+        let list_reply = &by_id[&3];
+        let after_names: std::collections::BTreeSet<&str> = list_reply["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(after_names.contains("list_ox_routines"));
+        assert!(after_names.contains("save_ox_routine"));
+        assert_eq!(after_names.len(), expected_core.len() + 7);
+
+        // Streamable HTTP SSE notification when Accept includes text/event-stream for a named session
+        // unlocking a non-pruned deferred tool (`steer_ox_worker`).
+        let http_search = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "search_ox_tools", "arguments": {"query": "steer"}},
+        }))
+        .unwrap();
+        let outcome = service
+            .rpc_with_meta(&http_search, None, Some("http-sess-1"), true, false)
+            .await;
+        assert!(outcome.tools_list_changed);
+        assert_eq!(
+            outcome.response.headers()[CONTENT_TYPE],
+            "text/event-stream"
+        );
+        let sse_body = String::from_utf8(
+            outcome
+                .response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            sse_body.contains("notifications/tools/list_changed"),
+            "{sse_body}"
+        );
+        assert!(sse_body.contains("\"steer_ox_worker\""), "{sse_body}");
+
+        drop(client_in);
+        assert_eq!(serve_task.await.unwrap().unwrap(), 0);
+        drop(_all_off);
+
+        // Opt-in escape hatch OX_MCP_ALL_TOOLS=1 advertises all 30 schemas eagerly.
+        let _all_on = EnvGuard::set(MCP_ALL_TOOLS_ENV, "1").await;
+        let fresh = Service::new(
+            None,
+            "tok".into(),
+            "http://127.0.0.1:1".into(),
+            home.path(),
+            home.path().to_path_buf(),
+            None,
+            None,
+            Some(ClientKind::Claude),
+            Tools::All,
+        )
+        .unwrap();
+        let eager_all = fresh.visible_tools(None).await;
+        assert_eq!(eager_all["tools"].as_array().unwrap().len(), full_count);
+    }
+
+    #[tokio::test]
+    async fn codex_clients_keep_non_pruned_tools_eager_while_deferred_clients_stay_compact() {
+        let home = tempfile::tempdir().unwrap();
+        let _all_off = EnvGuard::set(MCP_ALL_TOOLS_ENV, "0").await;
+
+        // 1. Configured ClientKind::Codex keeps all 23 non-pruned tools eager (pruning only the 7
+        // ungranted linked-shell and host-maintenance tools).
+        let mut codex_svc = Service::new(
+            None,
+            "tok".into(),
+            "http://127.0.0.1:1".into(),
+            home.path(),
+            home.path().to_path_buf(),
+            None,
+            None,
+            Some(ClientKind::Codex),
+            Tools::All,
+        )
+        .unwrap();
+        codex_svc.host_policy = crate::provider::WorkersHost::Never;
+        let codex_listed = codex_svc.visible_tools(None).await;
+        let codex_names: std::collections::BTreeSet<&str> = codex_listed["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(codex_names.len(), 23, "{codex_names:?}");
+        for eager_secondary in [
+            "steer_ox_worker",
+            "cancel_ox_worker",
+            "list_ox_routines",
+            "save_ox_routine",
+            "ask_ox_antigravity",
+            "delegate_to_ox_model",
+            "read_ox_thread",
+            "list_ox_sessions",
+            "message_ox_session",
+        ] {
+            assert!(
+                codex_names.contains(eager_secondary),
+                "Codex must advertise {eager_secondary} eagerly"
+            );
+        }
+        for pruned in ["open_ox_shell", "maintain_ox_host", "check_ox_host_project"] {
+            assert!(
+                !codex_names.contains(pruned),
+                "Codex must still prune {pruned} when no paired host grants it"
+            );
+        }
+
+        // Searching `"shell"` with zero command-grant hosts must NOT unlock capability-pruned
+        // tools into `tools/list` (Codex stays at 23 tools, never expanding to 28), and must
+        // return a clear note explaining that no paired host grants `may_run_commands`.
+        let codex_init_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "clientInfo": {"name": "codex-mcp-client", "title": "Codex", "version": "0.180.0"}
+            }
+        }))
+        .unwrap();
+        let codex_init = codex_svc
+            .rpc_with_meta(&codex_init_req, None, None, false, true)
+            .await;
+        let codex_sid = codex_init
+            .response
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let search_shell_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {"name": "search_ox_tools", "arguments": {"query": "shell"}}
+        }))
+        .unwrap();
+        let shell_outcome = codex_svc
+            .rpc_with_meta(&search_shell_req, None, Some(&codex_sid), false, false)
+            .await;
+        assert!(
+            !shell_outcome.tools_list_changed,
+            "searching pruned shell tools must not emit tools/list_changed"
+        );
+        let shell_body: Value = serde_json::from_slice(
+            &shell_outcome
+                .response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        let shell_structured = &shell_body["result"]["structuredContent"];
+        assert_eq!(shell_structured["unlocked"], json!([]), "{shell_body}");
+        let note = shell_structured["note"].as_str().expect("capability note");
+        assert!(note.contains("may_run_commands"), "{note}");
+        let shell_entries: Vec<&Value> = shell_structured["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["toolkit"] == "linked_shells")
+            .collect();
+        assert_eq!(shell_entries.len(), 5, "{shell_body}");
+        for entry in shell_entries {
+            assert_eq!(entry["unlocked"], false, "{entry}");
+            assert_eq!(entry["pruned"], true, "{entry}");
+        }
+        let (after_shell_list, _) = codex_svc
+            .visible_tools_with_change(None, Some(&codex_sid))
+            .await;
+        assert_eq!(
+            after_shell_list["tools"].as_array().unwrap().len(),
+            23,
+            "Codex must stay at 23 tools after searching shell with zero command-grant hosts"
+        );
+
+        // Likewise searching `"maintain"` or `"all"` keeps capability-pruned tools out of
+        // `tools/list`, while `OX_MCP_ALL_TOOLS=1` still overrides pruning.
+        let (all_payload, all_changed) = codex_svc
+            .search_tools(
+                SearchTools {
+                    query: "all".into(),
+                },
+                None,
+                Some(&codex_sid),
+            )
+            .await;
+        assert!(!all_changed);
+        assert_eq!(all_payload["unlocked"], json!([]));
+        assert!(
+            all_payload["note"]
+                .as_str()
+                .unwrap()
+                .contains("may_clean_disk")
+        );
+        assert!(
+            all_payload["note"]
+                .as_str()
+                .unwrap()
+                .contains("approved_project_check")
+        );
+        let (after_all_list, _) = codex_svc
+            .visible_tools_with_change(None, Some(&codex_sid))
+            .await;
+        assert_eq!(after_all_list["tools"].as_array().unwrap().len(), 23);
+
+        drop(_all_off);
+        let _all_on = EnvGuard::set(MCP_ALL_TOOLS_ENV, "1").await;
+        let (override_list, _) = codex_svc
+            .visible_tools_with_change(None, Some(&codex_sid))
+            .await;
+        assert_eq!(override_list["tools"].as_array().unwrap().len(), 30);
+        let (override_search, _) = codex_svc
+            .search_tools(
+                SearchTools {
+                    query: "shell".into(),
+                },
+                None,
+                Some(&codex_sid),
+            )
+            .await;
+        assert!(override_search.get("note").is_none(), "{override_search}");
+        drop(_all_on);
+        let _all_off = EnvGuard::set(MCP_ALL_TOOLS_ENV, "0").await;
+
+        // 2. Shared/generic server (`client: None`) detects Codex vs Claude vs future opt-in
+        // per session from `initialize` `clientInfo` and `capabilities`.
+        let mut generic = Service::new(
+            None,
+            "tok".into(),
+            "http://127.0.0.1:1".into(),
+            home.path(),
+            home.path().to_path_buf(),
+            None,
+            None,
+            None,
+            Tools::All,
+        )
+        .unwrap();
+        generic.host_policy = crate::provider::WorkersHost::Never;
+
+        let init_session = |params: Value| {
+            let svc = &generic;
+            async move {
+                let req = serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": params,
+                }))
+                .unwrap();
+                let out = svc.rpc_with_meta(&req, None, None, false, true).await;
+                let sid = out
+                    .response
+                    .headers()
+                    .get("mcp-session-id")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                let (tools, _) = svc.visible_tools_with_change(None, Some(&sid)).await;
+                (sid, tools["tools"].as_array().unwrap().len())
+            }
+        };
+
+        let (_, codex_count) = init_session(json!({
+            "protocolVersion": "2025-06-18",
+            "clientInfo": {"name": "codex-mcp-client", "title": "Codex", "version": "0.180.0"}
+        }))
+        .await;
+        assert_eq!(codex_count, 23);
+
+        let (_, claude_count) = init_session(json!({
+            "protocolVersion": "2025-11-25",
+            "clientInfo": {"name": "claude-code", "version": "2.1.358"}
+        }))
+        .await;
+        assert_eq!(claude_count, 9);
+
+        let (_, future_codex_count) = init_session(json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {"experimental": {"dynamicTools": true}},
+            "clientInfo": {"name": "codex-mcp-client", "version": "0.999.0"}
+        }))
+        .await;
+        assert_eq!(future_codex_count, 9);
+    }
+
+    #[tokio::test]
+    async fn http_sessions_isolate_unlocks_handle_stateless_clients_and_bound_session_memory() {
+        let home = tempfile::tempdir().unwrap();
+        let _all_off = EnvGuard::set(MCP_ALL_TOOLS_ENV, "0").await;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let token = "session-isolation-tok".to_owned();
+        let mut svc = Service::new(
+            None,
+            token.clone(),
+            origin.clone(),
+            home.path(),
+            home.path().to_path_buf(),
+            None,
+            None,
+            Some(ClientKind::Claude),
+            Tools::All,
+        )
+        .unwrap();
+        svc.host_policy = crate::provider::WorkersHost::Never;
+        let service = Arc::new(svc);
+        let server = tokio::spawn(crate::serve_requests(listener, {
+            let service = Arc::clone(&service);
+            move |request| {
+                let service = Arc::clone(&service);
+                async move { service.handle(request).await }
+            }
+        }));
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("{origin}/mcp");
+
+        let init_http = || {
+            let client = client.clone();
+            let url = url.clone();
+            let token = token.clone();
+            async move {
+                let resp = client
+                    .post(&url)
+                    .bearer_auth(&token)
+                    .json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 0,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-11-25",
+                            "clientInfo": {"name": "claude-code", "version": "2.1.358"}
+                        }
+                    }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                resp.headers()["mcp-session-id"]
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            }
+        };
+
+        let sid_a = init_http().await;
+        let sid_b = init_http().await;
+        assert_ne!(sid_a, sid_b);
+
+        // Session A unlocks `steer` (`steer_ox_worker`).
+        let unlock_a: Value = client
+            .post(&url)
+            .bearer_auth(&token)
+            .header("mcp-session-id", &sid_a)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "search_ox_tools", "arguments": {"query": "steer"}}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let unlocked_a = unlock_a["result"]["structuredContent"]["unlocked"]
+            .as_array()
+            .unwrap();
+        assert!(
+            unlocked_a.iter().any(|v| v == "steer_ox_worker"),
+            "{unlock_a}"
+        );
+
+        let list_for = |sid: Option<String>| {
+            let client = client.clone();
+            let url = url.clone();
+            let token = token.clone();
+            async move {
+                let mut req = client.post(&url).bearer_auth(&token);
+                if let Some(ref s) = sid {
+                    req = req.header("mcp-session-id", s);
+                }
+                let body: Value = req
+                    .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                body["result"]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                    .collect::<std::collections::BTreeSet<String>>()
+            }
+        };
+
+        let tools_a = list_for(Some(sid_a.clone())).await;
+        let tools_b = list_for(Some(sid_b.clone())).await;
+        let tools_anon = list_for(None).await;
+        assert!(tools_a.contains("steer_ox_worker"), "{tools_a:?}");
+        assert!(
+            !tools_b.contains("steer_ox_worker"),
+            "Session A unlock leaked into Session B: {tools_b:?}"
+        );
+        assert!(
+            !tools_anon.contains("steer_ox_worker"),
+            "Session A unlock leaked into identifier-free client: {tools_anon:?}"
+        );
+
+        // Identifier-free client searching `routines` receives matching schemas without
+        // mutating Session A, Session B, or subsequent identifier-free `tools/list` calls.
+        let anon_search: Value = client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "search_ox_tools", "arguments": {"query": "routines"}}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            anon_search["result"]["structuredContent"]["total_matches"],
+            7
+        );
+        assert_eq!(
+            anon_search["result"]["structuredContent"]["unlocked"],
+            json!([])
+        );
+        assert!(
+            !list_for(Some(sid_a.clone()))
+                .await
+                .contains("list_ox_routines")
+        );
+        assert!(
+            !list_for(Some(sid_b.clone()))
+                .await
+                .contains("list_ox_routines")
+        );
+        assert!(!list_for(None).await.contains("list_ox_routines"));
+
+        // Concurrent searches on Session B deduplicate newly unlocked notifications cleanly
+        // without affecting Session A.
+        let mut set = tokio::task::JoinSet::new();
+        for idx in 0..8 {
+            let client = client.clone();
+            let url = url.clone();
+            let token = token.clone();
+            let sid = sid_b.clone();
+            set.spawn(async move {
+                let resp: Value = client
+                    .post(&url)
+                    .bearer_auth(&token)
+                    .header("mcp-session-id", &sid)
+                    .json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 100 + idx,
+                        "method": "tools/call",
+                        "params": {"name": "search_ox_tools", "arguments": {"query": "routines"}}
+                    }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                resp["result"]["structuredContent"]["unlocked"]
+                    .as_array()
+                    .unwrap()
+                    .len()
+            });
+        }
+        let mut total_newly_unlocked = 0;
+        while let Some(count) = set.join_next().await {
+            total_newly_unlocked += count.unwrap();
+        }
+        assert_eq!(
+            total_newly_unlocked, 7,
+            "each routine tool must be newly unlocked once across concurrent searches"
+        );
+        assert!(
+            list_for(Some(sid_b.clone()))
+                .await
+                .contains("list_ox_routines")
+        );
+        assert!(
+            !list_for(Some(sid_a.clone()))
+                .await
+                .contains("list_ox_routines")
+        );
+
+        // Verify session map stays strictly bounded by MAX_MCP_SESSIONS.
+        for _ in 0..(MAX_MCP_SESSIONS + 32) {
+            let _ = init_http().await;
+        }
+        assert!(service.mcp_sessions.lock().unwrap().entries.len() <= MAX_MCP_SESSIONS);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn search_ox_tools_restricted_by_tool_scope_and_accept_q_zero_disables_sse() {
+        let home = tempfile::tempdir().unwrap();
+        let _all_off = EnvGuard::set(MCP_ALL_TOOLS_ENV, "0").await;
+
+        for restricted in [Tools::Memory, Tools::Consultation] {
+            assert!(!restricted.allows("search_ox_tools"));
+            let svc = Service::new(
+                None,
+                "tok".into(),
+                "http://127.0.0.1:1".into(),
+                home.path(),
+                home.path().to_path_buf(),
+                None,
+                None,
+                Some(ClientKind::Claude),
+                restricted,
+            )
+            .unwrap();
+            let listed = svc.visible_tools(None).await;
+            assert!(
+                !listed["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t["name"] == "search_ox_tools")
+            );
+            let call = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "search_ox_tools", "arguments": {"query": "all"}}
+            }))
+            .unwrap();
+            let resp = svc.rpc(&call, None).await;
+            let body: Value =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(body["error"]["code"], -32602, "{body}");
+        }
+        assert!(Tools::All.allows("search_ox_tools"));
+        assert!(Tools::Hosted.allows("search_ox_tools"));
+
+        // RFC 9110 Accept media-type and q= weight parsing.
+        let check_accept = |values: &[&str]| {
+            let mut map = hyper::HeaderMap::new();
+            for v in values {
+                map.append(hyper::header::ACCEPT, HeaderValue::from_str(v).unwrap());
+            }
+            accepts_event_stream(&map)
+        };
+        assert!(check_accept(&["text/event-stream"]));
+        assert!(check_accept(&["application/json, text/event-stream"]));
+        assert!(check_accept(&[
+            "application/json;q=0.9, text/event-stream; q=0.2"
+        ]));
+        assert!(check_accept(&["text/event-stream;q=1.000"]));
+        assert!(check_accept(&["text/event-stream;q=0.5"]));
+        assert!(!check_accept(&["text/event-stream;q=0"]));
+        assert!(!check_accept(&["text/event-stream;q=0.000"]));
+        assert!(!check_accept(&[
+            "application/json, text/event-stream; q=0.000"
+        ]));
+        assert!(!check_accept(&[
+            "application/json, text/event-stream;level=1;q=0"
+        ]));
+        assert!(!check_accept(&["text/event-stream;q=1e-1"]));
+        assert!(!check_accept(&["text/event-stream;q=0.0001"]));
+        assert!(!check_accept(&["text/event-stream;q=1.0000"]));
+        assert!(!check_accept(&["text/event-stream;q=1.001"]));
+        assert!(!check_accept(&["text/event-stream;q=.5"]));
+        assert!(!check_accept(&["text/event-stream;q=1.5"]));
+        assert!(!check_accept(&["text/event-stream;q=-0.1"]));
+        assert!(!check_accept(&["text/event-stream;q=nan"]));
+        assert!(!check_accept(&["text/event-stream-v2"]));
+        assert!(!check_accept(&["*/*"]));
+        assert!(!check_accept(&["application/json"]));
+        assert!(!check_accept(&[
+            "text/event-stream",
+            "text/event-stream;q=0"
+        ]));
+    }
+
+    #[tokio::test]
+    async fn host_capabilities_emit_bidirectional_list_changed_and_ignore_stale_refresh_generations()
+     {
+        use std::io::{BufRead, Write};
+        use std::os::unix::net::UnixListener;
+
+        let temp = tempfile::tempdir().unwrap();
+        let sock_path = temp.path().join("host-race.sock");
+        let _env_guard = EnvGuard::set_many(&[
+            (MCP_ALL_TOOLS_ENV, Some("0")),
+            ("OX_HOST_SOCKET", Some(sock_path.to_str().unwrap())),
+        ])
+        .await;
+
+        let mut svc = Service::new(
+            None,
+            "tok".into(),
+            "http://127.0.0.1:1".into(),
+            temp.path(),
+            temp.path().to_path_buf(),
+            None,
+            None,
+            Some(ClientKind::Codex),
+            Tools::All,
+        )
+        .unwrap();
+        svc.host_policy = crate::provider::WorkersHost::Never;
+
+        // 1. Grant added -> list_changed = true; identical inventory -> false; grant removed -> true!
+        let with_shells = json!({"hosts": [
+            {"parent_host": true, "status": "online"},
+            {"parent_host": false, "status": "online", "grant": {"may_run_commands": true}}
+        ]});
+        let without_shells = json!({"hosts": [
+            {"parent_host": true, "status": "online"},
+            {"parent_host": false, "status": "online", "grant": {"may_run_commands": false}}
+        ]});
+        assert!(svc.record_host_inventory(&with_shells, None));
+        assert!(!svc.record_host_inventory(&with_shells, None));
+        assert!(
+            svc.record_host_inventory(&without_shells, None),
+            "revoking a linked-host capability must also emit list_changed"
+        );
+        assert!(!svc.record_host_inventory(&without_shells, None));
+
+        // 2. Stale background TTL probe must NOT overwrite a newer explicit inventory update,
+        // and a subsequent real TTL expiry change emits list_changed on tools/list.
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let probe_entered = Arc::new(std::sync::Barrier::new(2));
+        let release_probe = Arc::new(std::sync::Barrier::new(2));
+        let probe_entered_srv = Arc::clone(&probe_entered);
+        let release_probe_srv = Arc::clone(&release_probe);
+
+        let server = std::thread::spawn(move || {
+            let mut handled = 0;
+            while handled < 2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap() == 0 {
+                    continue;
+                }
+                let mut second = String::new();
+                reader.read_line(&mut second).unwrap();
+                let call: Value = serde_json::from_str(&second).unwrap();
+                if handled == 0 {
+                    probe_entered_srv.wait();
+                    release_probe_srv.wait();
+                    writeln!(
+                        stream,
+                        "{}",
+                        json!({
+                            "type": "worker_reply",
+                            "id": call["id"],
+                            "result": {"hosts": [
+                                {"parent_host": true, "status": "online"},
+                                {"parent_host": false, "status": "online", "grant": {"may_run_commands": true}}
+                            ]}
+                        })
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        stream,
+                        "{}",
+                        json!({
+                            "type": "worker_reply",
+                            "id": call["id"],
+                            "result": {"hosts": [
+                                {"parent_host": true, "status": "online"},
+                                {"parent_host": false, "status": "online", "grant": {"may_run_commands": true}}
+                            ]}
+                        })
+                    )
+                    .unwrap();
+                }
+                handled += 1;
+            }
+        });
+
+        let race_svc = Arc::new(
+            Service::new(
+                None,
+                "tok".into(),
+                "http://127.0.0.1:1".into(),
+                temp.path(),
+                temp.path().to_path_buf(),
+                None,
+                None,
+                Some(ClientKind::Codex),
+                Tools::All,
+            )
+            .unwrap(),
+        );
+
+        let bg_svc = Arc::clone(&race_svc);
+        let bg_probe =
+            tokio::spawn(async move { bg_svc.visible_tools_with_change(None, None).await });
+
+        tokio::task::spawn_blocking(move || probe_entered.wait())
+            .await
+            .unwrap();
+        // Explicit inventory arrives while background probe is still in flight, recording `false`.
+        let _ = race_svc.record_host_inventory(&without_shells, None);
+        tokio::task::spawn_blocking(move || release_probe.wait())
+            .await
+            .unwrap();
+
+        let (bg_tools, bg_changed) = bg_probe.await.unwrap();
+        assert!(!bg_changed);
+        assert!(
+            !bg_tools["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "open_ox_shell"),
+            "stale probe must not overwrite newer explicit inventory"
+        );
+        assert!(
+            !race_svc
+                .host_caps
+                .lock()
+                .unwrap()
+                .cached
+                .unwrap()
+                .1
+                .linked_shells
+        );
+
+        // Expire cached timestamp and verify TTL refresh detects capability change and flags list_changed.
+        {
+            let mut state = race_svc.host_caps.lock().unwrap();
+            let (_, prev) = state.cached.unwrap();
+            state.cached = Some((
+                std::time::Instant::now() - HOST_CAPABILITIES_TTL - Duration::from_secs(1),
+                prev,
+            ));
+        }
+        let (refreshed_tools, ttl_changed) = race_svc.visible_tools_with_change(None, None).await;
+        assert!(
+            ttl_changed,
+            "TTL refresh that changes capabilities must flag list_changed"
+        );
+        assert!(
+            refreshed_tools["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "open_ox_shell")
+        );
+
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn dynamic_capability_pruning_checks_linked_host_grants_with_safe_fallback() {
+        use std::io::{BufRead, Write};
+        use std::os::unix::net::UnixListener;
+
+        let temp = tempfile::tempdir().unwrap();
+        let sock_path = temp.path().join("host.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let payloads = [
+            // 1. Single local host, zero linked hosts -> shell & maintenance tools pruned.
+            json!({"hosts": [{"parent_host": true, "status": "online"}]}),
+            // 2. Linked host with may_run_commands -> 5 shell tools advertised, maintenance pruned.
+            json!({"hosts": [
+                {"parent_host": true, "status": "online"},
+                {"parent_host": false, "status": "online", "grant": {"may_run_commands": true}}
+            ]}),
+            // 3. Linked host with disk cleanup + project check -> maintenance advertised, shells pruned.
+            json!({"hosts": [
+                {"parent_host": true, "status": "online"},
+                {
+                    "parent_host": false,
+                    "status": "online",
+                    "grant": {"may_run_commands": false},
+                    "may_clean_disk": true,
+                    "approved_project_check": "ox"
+                }
+            ]}),
+            // 4. Linked host temporarily unavailable (unknown grants) -> safe fallback advertises all.
+            json!({"hosts": [
+                {"parent_host": true, "status": "online"},
+                {"parent_host": false, "status": "unavailable"}
+            ]}),
+        ];
+        let server = std::thread::spawn(move || {
+            let mut idx = 0;
+            while idx < payloads.len() {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap() == 0 {
+                    // `HostLink::find` opens and closes a probe connection first.
+                    continue;
+                }
+                let hello: Value = serde_json::from_str(&first).unwrap();
+                assert_eq!(hello["type"], "hello");
+                let mut second = String::new();
+                reader.read_line(&mut second).unwrap();
+                let call: Value = serde_json::from_str(&second).unwrap();
+                assert_eq!(call["call"]["op"], "list_hosts");
+                writeln!(
+                    stream,
+                    "{}",
+                    json!({
+                        "type": "worker_reply",
+                        "id": call["id"],
+                        "result": payloads[idx],
+                    })
+                )
+                .unwrap();
+                idx += 1;
+            }
+        });
+
+        let _env_guard = EnvGuard::set_many(&[
+            ("OX_HOST_SOCKET", Some(sock_path.to_str().unwrap())),
+            (MCP_ALL_TOOLS_ENV, None),
+        ])
+        .await;
+
+        let names_for_fresh_service = || async {
+            let svc = Service::new(
+                None,
+                "tok".into(),
+                "http://127.0.0.1:1".into(),
+                temp.path(),
+                temp.path().to_path_buf(),
+                None,
+                None,
+                Some(ClientKind::Codex),
+                Tools::All,
+            )
+            .unwrap();
+            let listed = svc.visible_tools(None).await;
+            listed["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                .collect::<std::collections::BTreeSet<String>>()
+        };
+
+        let case1 = names_for_fresh_service().await;
+        assert!(!case1.contains("open_ox_shell"));
+        assert!(!case1.contains("maintain_ox_host"));
+        assert!(!case1.contains("check_ox_host_project"));
+
+        let case2 = names_for_fresh_service().await;
+        for shell_tool in [
+            "open_ox_shell",
+            "send_ox_shell",
+            "read_ox_shell",
+            "close_ox_shell",
+            "list_ox_shells",
+        ] {
+            assert!(case2.contains(shell_tool), "missing {shell_tool}");
+        }
+        assert!(!case2.contains("maintain_ox_host"));
+        assert!(!case2.contains("check_ox_host_project"));
+
+        let case3 = names_for_fresh_service().await;
+        assert!(!case3.contains("open_ox_shell"));
+        assert!(case3.contains("maintain_ox_host"));
+        assert!(case3.contains("check_ox_host_project"));
+
+        let case4 = names_for_fresh_service().await;
+        assert!(case4.contains("open_ox_shell"));
+        assert!(case4.contains("maintain_ox_host"));
+        assert!(case4.contains("check_ox_host_project"));
+
+        server.join().unwrap();
+    }
+
     static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     struct EnvGuard {
         _lock: tokio::sync::MutexGuard<'static, ()>,
-        key: &'static str,
-        prev: Option<OsString>,
+        prev: Vec<(&'static str, Option<OsString>)>,
     }
 
     impl EnvGuard {
         async fn set(key: &'static str, val: &str) -> Self {
+            Self::set_many(&[(key, Some(val))]).await
+        }
+
+        async fn set_many(entries: &[(&'static str, Option<&str>)]) -> Self {
             let _lock = ENV_LOCK.lock().await;
-            let prev = std::env::var_os(key);
-            unsafe { std::env::set_var(key, val) };
-            Self { _lock, key, prev }
+            let mut prev = Vec::with_capacity(entries.len());
+            for &(key, val) in entries {
+                prev.push((key, std::env::var_os(key)));
+                match val {
+                    Some(v) => unsafe { std::env::set_var(key, v) },
+                    None => unsafe { std::env::remove_var(key) },
+                }
+            }
+            Self { _lock, prev }
         }
     }
 
     impl Drop for EnvGuard {
         fn drop(&mut self) {
-            match &self.prev {
-                Some(v) => unsafe { std::env::set_var(self.key, v) },
-                None => unsafe { std::env::remove_var(self.key) },
+            for (key, prev) in self.prev.iter().rev() {
+                match prev {
+                    Some(v) => unsafe { std::env::set_var(key, v) },
+                    None => unsafe { std::env::remove_var(key) },
+                }
             }
         }
     }
