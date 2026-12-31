@@ -375,7 +375,7 @@ fn load_and_refresh_docs(
         let doc_opt = if let Some(mut existing) = cached_by_key.remove(&key)
             && existing.mtime_sec == candidate.mtime_sec
             && existing.mtime_nsec == candidate.mtime_nsec
-            && existing.file_size == candidate.file_size
+            && existing.file_size == candidate.fingerprint_size
         {
             if is_api_candidate {
                 let effective_parent = existing.parent_thread_id.as_deref().or_else(|| {
@@ -646,7 +646,10 @@ struct CandidateFile {
     key_override: Option<String>,
     mtime_sec: i64,
     mtime_nsec: i64,
+    /// Actual on-disk byte length (`metadata.len()`) of `path` itself.
     file_size: u64,
+    /// Composite cache-invalidation size (`file_size` plus any folded parent/sidecar sizes).
+    fingerprint_size: u64,
 }
 
 impl CandidateFile {
@@ -727,6 +730,7 @@ fn discover_transcript_files(
                         mtime_sec,
                         mtime_nsec,
                         file_size,
+                        fingerprint_size: file_size,
                     },
                 );
             }
@@ -779,6 +783,7 @@ fn discover_transcript_files(
                         mtime_sec,
                         mtime_nsec,
                         file_size,
+                        fingerprint_size: file_size,
                     });
                 }
             }
@@ -1225,6 +1230,7 @@ fn collect_claude_projects(projects_dir: &Path, api_profile: bool, out: &mut Vec
                     mtime_sec: ms,
                     mtime_nsec: mn,
                     file_size: sz,
+                    fingerprint_size: sz,
                 });
             } else if meta.file_type().is_dir() && is_real_dir_within(&path, &canon_root) {
                 let parent_session = item.file_name().to_string_lossy().into_owned();
@@ -1258,10 +1264,11 @@ fn collect_claude_projects(projects_dir: &Path, api_profile: bool, out: &mut Vec
                         let Some((sub_meta, enc_path)) = resolved_map.get(agent_id) else {
                             continue;
                         };
-                        let Some(mut stat) = stat_regular_within(&spath, &canon_root) else {
+                        let Some(child_stat) = stat_regular_within(&spath, &canon_root) else {
                             continue;
                         };
-                        stat = fold_aux_stat(stat, &parent_journal, &canon_root);
+                        let child_file_size = child_stat.2;
+                        let mut stat = fold_aux_stat(child_stat, &parent_journal, &canon_root);
                         stat = fold_aux_stat(
                             stat,
                             &subagents.join(format!("agent-{agent_id}.meta.json")),
@@ -1279,7 +1286,8 @@ fn collect_claude_projects(projects_dir: &Path, api_profile: bool, out: &mut Vec
                             key_override: None,
                             mtime_sec: stat.0,
                             mtime_nsec: stat.1,
-                            file_size: stat.2,
+                            file_size: child_file_size,
+                            fingerprint_size: stat.2,
                         });
                     }
                 }
@@ -1333,9 +1341,11 @@ fn collect_oxa_files(oxa_root: &Path, out: &mut Vec<CandidateFile>) {
                     if jpath.extension().and_then(|e| e.to_str()) != Some("jsonl") {
                         continue;
                     }
-                    let Some(mut stat) = stat_regular_within(&jpath, &canon_root) else {
+                    let Some(own_stat) = stat_regular_within(&jpath, &canon_root) else {
                         continue;
                     };
+                    let own_file_size = own_stat.2;
+                    let mut stat = own_stat;
                     if let Some(id) = oxa_id_from_jsonl_filename(&jpath) {
                         stat =
                             fold_aux_stat(stat, &route_dir.join(format!("{id}.json")), &canon_root);
@@ -1354,7 +1364,8 @@ fn collect_oxa_files(oxa_root: &Path, out: &mut Vec<CandidateFile>) {
                         key_override: None,
                         mtime_sec: stat.0,
                         mtime_nsec: stat.1,
-                        file_size: stat.2,
+                        file_size: own_file_size,
+                        fingerprint_size: stat.2,
                     });
                 }
             }
@@ -1378,11 +1389,12 @@ fn collect_oxa_files(oxa_root: &Path, out: &mut Vec<CandidateFile>) {
             if stem.is_empty() || stem.starts_with("route-") || seen_jsonl_ids.contains(stem) {
                 continue;
             }
-            let Some(mut stat) = stat_regular_within(&path, &canon_root) else {
+            let Some(own_stat) = stat_regular_within(&path, &canon_root) else {
                 continue;
             };
-            stat = fold_aux_stat(
-                stat,
+            let own_file_size = own_stat.2;
+            let stat = fold_aux_stat(
+                own_stat,
                 &route_dir.join(format!("route-{stem}.json")),
                 &canon_root,
             );
@@ -1395,7 +1407,8 @@ fn collect_oxa_files(oxa_root: &Path, out: &mut Vec<CandidateFile>) {
                 key_override: None,
                 mtime_sec: stat.0,
                 mtime_nsec: stat.1,
-                file_size: stat.2,
+                file_size: own_file_size,
+                fingerprint_size: stat.2,
             });
         }
     }
@@ -1453,6 +1466,7 @@ fn collect_opencode_files(
                     mtime_sec: ms,
                     mtime_nsec: mn,
                     file_size: sz,
+                    fingerprint_size: sz,
                 });
             }
         }
@@ -1502,6 +1516,7 @@ fn collect_opencode_files(
                 mtime_sec: lms,
                 mtime_nsec: lmn,
                 file_size: lsz,
+                fingerprint_size: lsz,
             });
         }
     }
@@ -1596,6 +1611,7 @@ fn open_nonblocking_regular(path: &Path) -> io::Result<File> {
 /// Read bounded head + tail lines of a large `.jsonl` without loading multi-MB files into memory.
 fn read_bounded_jsonl_lines(path: &Path, total_size: u64) -> io::Result<Vec<String>> {
     let mut file = open_nonblocking_regular(path)?;
+    let total_size = total_size.min(file.metadata()?.len());
     let mut lines = Vec::new();
     if total_size <= MAX_HEAD_READ_BYTES + MAX_TAIL_READ_BYTES {
         let mut buf = String::new();
@@ -2268,7 +2284,7 @@ fn parse_codex_jsonl(
             source_path: Some(candidate.path.clone()),
             mtime_sec: candidate.mtime_sec,
             mtime_nsec: candidate.mtime_nsec,
-            file_size: candidate.file_size,
+            file_size: candidate.fingerprint_size,
             project,
             route,
             thread_id: id,
@@ -2417,7 +2433,7 @@ fn parse_claude_jsonl(
             source_path: Some(candidate.path.clone()),
             mtime_sec: candidate.mtime_sec,
             mtime_nsec: candidate.mtime_nsec,
-            file_size: candidate.file_size,
+            file_size: candidate.fingerprint_size,
             project,
             route,
             thread_id,
@@ -2490,7 +2506,7 @@ fn parse_antigravity_jsonl(
         source_path: Some(candidate.path.clone()),
         mtime_sec: candidate.mtime_sec,
         mtime_nsec: candidate.mtime_nsec,
-        file_size: candidate.file_size,
+        file_size: candidate.fingerprint_size,
         project,
         route: Runtime::Antigravity.route(None),
         thread_id: session_id.to_owned(),
@@ -2666,7 +2682,7 @@ fn parse_oxa_jsonl(
         source_path: Some(candidate.path.clone()),
         mtime_sec: candidate.mtime_sec,
         mtime_nsec: candidate.mtime_nsec,
-        file_size: candidate.file_size,
+        file_size: candidate.fingerprint_size,
         project,
         route,
         thread_id: id,
@@ -2776,7 +2792,7 @@ fn parse_oxa_saved_json(
         source_path: Some(candidate.path.clone()),
         mtime_sec: candidate.mtime_sec,
         mtime_nsec: candidate.mtime_nsec,
-        file_size: candidate.file_size,
+        file_size: candidate.fingerprint_size,
         project,
         route,
         thread_id: id,
@@ -2858,7 +2874,7 @@ fn parse_opencode_snapshot(
         source_path: Some(candidate.path.clone()),
         mtime_sec: candidate.mtime_sec,
         mtime_nsec: candidate.mtime_nsec,
-        file_size: candidate.file_size,
+        file_size: candidate.fingerprint_size,
         project,
         route,
         thread_id: id,
@@ -2937,7 +2953,7 @@ fn parse_opencode_ledger_entry(
         source_path: Some(candidate.path.clone()),
         mtime_sec: candidate.mtime_sec,
         mtime_nsec: candidate.mtime_nsec,
-        file_size: candidate.file_size,
+        file_size: candidate.fingerprint_size,
         project,
         route,
         thread_id: session_id.to_owned(),
@@ -4998,5 +5014,208 @@ mod tests {
             highlighted_idx.contains(&"src/transcript_index.rs"),
             "expected full src/transcript_index.rs highlight in {highlighted_idx:?}"
         );
+    }
+
+    #[test]
+    fn large_claude_parent_journal_does_not_lose_small_subagent_child_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let cache_dir = root.join("cache");
+        let state_dir = root.join("state");
+        let desktop_dir = root.join("desktop");
+        let home = root.join("home");
+        let proj = root.join("proj");
+        let parent_uuid = "11111111-2222-3333-4444-555555555555";
+        let claude_proj = home.join(".claude/projects/proj-large-parent");
+        let subagents = claude_proj.join(parent_uuid).join("subagents");
+        for dir in [&cache_dir, &state_dir, &desktop_dir, &subagents, &proj] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        // Write a large parent Claude journal (> 1.1 MiB, far exceeding `MAX_HEAD_READ_BYTES + MAX_TAIL_READ_BYTES` = 96 KiB).
+        let mut parent_buf = String::with_capacity(1200 * 1024);
+        parent_buf.push_str(&format!(
+            "{}\n{}\n",
+            json!({
+                "type": "user",
+                "sessionId": parent_uuid,
+                "cwd": proj,
+                "message": {"role": "user", "content": "Investigate large repository logs"}
+            }),
+            json!({
+                "type": "assistant",
+                "sessionId": parent_uuid,
+                "cwd": proj,
+                "message": {
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [
+                        {"type": "tool_use", "name": "Agent", "id": "toolu_tiny_child", "input": {"description": "Tiny subagent"}},
+                        {"type": "tool_use", "name": "Agent", "id": "toolu_mid_child", "input": {"description": "Mid subagent"}},
+                        {"type": "tool_use", "name": "Agent", "id": "toolu_tail_child", "input": {"description": "Tail subagent"}}
+                    ]
+                }
+            }),
+        ));
+        let filler_line = format!(
+            "{}\n",
+            json!({
+                "type": "assistant",
+                "sessionId": parent_uuid,
+                "cwd": proj,
+                "message": {"role": "assistant", "content": "x".repeat(4096)}
+            })
+        );
+        while parent_buf.len() < 1150 * 1024 {
+            parent_buf.push_str(&filler_line);
+        }
+        parent_buf.push_str(&format!(
+            "{}\n{}\n{}\n",
+            json!({
+                "type": "user",
+                "sessionId": parent_uuid,
+                "cwd": proj,
+                "toolUseResult": {"agentId": "tiny1", "description": "Tiny subagent", "status": "completed"},
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_tiny_child", "content": "ok"}]}
+            }),
+            json!({
+                "type": "user",
+                "sessionId": parent_uuid,
+                "cwd": proj,
+                "toolUseResult": {"agentId": "mid2", "description": "Mid subagent", "status": "completed"},
+                "message": {"type": "user", "role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_mid_child", "content": "ok"}]}
+            }),
+            json!({
+                "type": "user",
+                "sessionId": parent_uuid,
+                "cwd": proj,
+                "toolUseResult": {"agentId": "tail3", "description": "Tail subagent", "status": "completed"},
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_tail_child", "content": "ok"}]}
+            }),
+        ));
+        let parent_path = claude_proj.join(format!("{parent_uuid}.jsonl"));
+        fs::write(&parent_path, &parent_buf).unwrap();
+        assert!(
+            fs::metadata(&parent_path).unwrap().len()
+                > (MAX_HEAD_READ_BYTES + MAX_TAIL_READ_BYTES) * 10
+        );
+
+        // Child 1: Very small child JSONL (~250 bytes, intentionally without trailing newline so
+        // forcing the >96 KiB head+tail path with `parent_len + child_len` would drop this line!).
+        fs::write(
+            subagents.join("agent-tiny1.jsonl"),
+            json!({
+                "type": "assistant",
+                "isSidechain": true,
+                "agentId": "tiny1",
+                "sessionId": parent_uuid,
+                "cwd": proj,
+                "message": {"role": "assistant", "content": "unique_tiny_subagent_token_alpha"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Child 2: ~40 KiB child JSONL (> `MAX_HEAD_READ_BYTES` = 32 KiB, < 96 KiB threshold) where
+        // unique content sits near 38 KiB — seeking to `(parent + child) - 64 KiB` previously jumped
+        // past the 40 KiB child file's EOF and lost everything past 32 KiB!
+        let mut mid_buf = String::with_capacity(42 * 1024);
+        while mid_buf.len() < (MAX_HEAD_READ_BYTES as usize) + 4096 {
+            mid_buf.push_str(&format!(
+                "{}\n",
+                json!({
+                    "type": "assistant",
+                    "isSidechain": true,
+                    "agentId": "mid2",
+                    "sessionId": parent_uuid,
+                    "cwd": proj,
+                    "message": {"role": "assistant", "content": "padding ".repeat(64)}
+                })
+            ));
+        }
+        mid_buf.push_str(&format!(
+            "{}\n",
+            json!({
+                "type": "assistant",
+                "isSidechain": true,
+                "agentId": "mid2",
+                "sessionId": parent_uuid,
+                "cwd": proj,
+                "message": {"role": "assistant", "content": "unique_mid_subagent_token_bravo"}
+            })
+        ));
+        fs::write(subagents.join("agent-mid2.jsonl"), &mid_buf).unwrap();
+        assert!(
+            (mid_buf.len() as u64) > MAX_HEAD_READ_BYTES
+                && (mid_buf.len() as u64) < MAX_HEAD_READ_BYTES + MAX_TAIL_READ_BYTES
+        );
+
+        // Child 3: ~110 KiB child JSONL (> 96 KiB threshold, so tail-seek genuinely activates on the
+        // child file itself) — must seek relative to `child.len()` (110 KiB), NOT `parent + child`!
+        let mut tail_buf = String::with_capacity(115 * 1024);
+        while tail_buf.len() < ((MAX_HEAD_READ_BYTES + MAX_TAIL_READ_BYTES) as usize) + 8192 {
+            tail_buf.push_str(&format!(
+                "{}\n",
+                json!({
+                    "type": "progress",
+                    "isSidechain": true,
+                    "agentId": "tail3",
+                    "sessionId": parent_uuid,
+                    "cwd": proj,
+                    "data": "childpad ".repeat(64)
+                })
+            ));
+        }
+        tail_buf.push_str(&format!(
+            "{}\n",
+            json!({
+                "type": "assistant",
+                "isSidechain": true,
+                "agentId": "tail3",
+                "sessionId": parent_uuid,
+                "cwd": proj,
+                "message": {"role": "assistant", "content": "unique_tail_subagent_token_charlie"}
+            })
+        ));
+        fs::write(subagents.join("agent-tail3.jsonl"), &tail_buf).unwrap();
+
+        let sources = TranscriptSources {
+            cache_dir,
+            state_dir,
+            desktop_dir,
+            home: Some(home),
+            codex_home: None,
+        };
+        let parent_key = format!("claude:subscription:{parent_uuid}");
+
+        for (needle, expected_tool) in [
+            ("unique_tiny_subagent_token_alpha", "toolu_tiny_child"),
+            ("unique_mid_subagent_token_bravo", "toolu_mid_child"),
+            ("unique_tail_subagent_token_charlie", "toolu_tail_child"),
+        ] {
+            let hits = search(
+                &sources,
+                &[],
+                &TranscriptSearchQuery {
+                    query: needle.into(),
+                    project: Some(proj.clone()),
+                    limit: Some(10),
+                    ..Default::default()
+                },
+                Some(std::slice::from_ref(&proj)),
+                std::slice::from_ref(&proj),
+            );
+            assert_eq!(
+                hits.len(),
+                1,
+                "expected child token {needle} to be indexed despite large parent journal"
+            );
+            assert_eq!(hits[0].thread_id, format!("{parent_key}/{expected_tool}"));
+            assert_eq!(
+                hits[0].parent_thread_id.as_deref(),
+                Some(parent_key.as_str())
+            );
+            assert!(hits[0].worker);
+        }
     }
 }

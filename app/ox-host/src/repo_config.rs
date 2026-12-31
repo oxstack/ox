@@ -944,11 +944,8 @@ pub(crate) struct RepoRoots {
 }
 
 fn main_git_repo_root(checkout_root: &Path) -> Option<PathBuf> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(checkout_root)
+    let out = ox_worktree::sanitized_git(checkout_root)
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
@@ -1388,11 +1385,8 @@ fn normalize_lexical_rel_path(raw: &Path) -> NormalizedRelPath {
 
 fn git_head_tree_entry(checkout_root: &Path, rel_path: &Path) -> Option<(String, String)> {
     let rel_str = rel_path.to_str()?;
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(checkout_root)
+    let out = ox_worktree::sanitized_git(checkout_root)
         .args(["ls-tree", "-z", "HEAD", "--", rel_str])
-        .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
@@ -1420,11 +1414,8 @@ fn git_head_tree_entry(checkout_root: &Path, rel_path: &Path) -> Option<(String,
 }
 
 fn git_blob_size_and_bytes(checkout_root: &Path, oid: &str) -> Option<(u64, Option<Vec<u8>>)> {
-    let size_out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(checkout_root)
+    let size_out = ox_worktree::sanitized_git(checkout_root)
         .args(["cat-file", "-s", oid])
-        .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
@@ -1439,11 +1430,8 @@ fn git_blob_size_and_bytes(checkout_root: &Path, oid: &str) -> Option<(u64, Opti
     if size > MAX_HASHED_SCRIPT_BYTES {
         return Some((size, None));
     }
-    let blob_out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(checkout_root)
+    let blob_out = ox_worktree::sanitized_git(checkout_root)
         .args(["cat-file", "blob", oid])
-        .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
@@ -1822,11 +1810,8 @@ pub(crate) fn parse_worktree_config_at_head(
 ) -> Result<Option<ParsedWorktreeConfig>, String> {
     let roots = resolve_repo_roots(project)?;
     let wt_doc = crate::worker_placement::document(&roots.canonical_workspace)?;
-    let has_head = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&roots.checkout_root)
+    let has_head = ox_worktree::sanitized_git(&roots.checkout_root)
         .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
-        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -2139,18 +2124,36 @@ pub(crate) fn rollback_created_worktree(
     path: &Path,
     branch: &str,
 ) -> Result<(), String> {
-    crate::worktrees::remove(project, path, true)?;
-    if branch.starts_with(ox_worktree::BRANCH_PREFIX) {
-        let _ = std::process::Command::new("git")
-            .arg("-C")
-            .arg(project)
-            .args(["branch", "-D", branch])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+    let remove_err = crate::worktrees::remove(project, path, true).err();
+    let branch_err = if !branch.is_empty() && branch.starts_with(ox_worktree::BRANCH_PREFIX) {
+        delete_worktree_branch(project, branch).err()
+    } else {
+        None
+    };
+    match (remove_err, branch_err) {
+        (None, None) => Ok(()),
+        (Some(re), None) => Err(re),
+        (None, Some(be)) => Err(be),
+        (Some(re), Some(be)) => Err(format!("{re}; branch cleanup also failed: {be}")),
     }
-    Ok(())
+}
+
+fn delete_worktree_branch(project: &Path, branch: &str) -> Result<(), String> {
+    let repo = ox_worktree::repo_root(project)?;
+    let output = ox_worktree::sanitized_git(&repo)
+        .args(["branch", "-D", branch])
+        .output()
+        .map_err(|e| format!("OX could not start git to delete branch {branch}: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("exit status non-zero");
+    Err(format!("Git could not delete branch {branch}: {detail}"))
 }
 
 fn to_subproc_command(
@@ -2832,6 +2835,194 @@ cleanup = ["./scripts/cleanup.sh"]
             )
             .len(),
             1
+        );
+    }
+
+    #[test]
+    fn rollback_created_worktree_ignores_inherited_git_env_and_propagates_errors() {
+        // Child subprocess mode: executes with inherited `GIT_*` env vars pointing at `decoy_repo`
+        // so we test real process-level `GIT_*` sanitization without mutating env in the shared test binary.
+        if std::env::var_os("OX_TEST_ROLLBACK_GIT_ENV_CHILD").is_some() {
+            let target_repo = PathBuf::from(std::env::var_os("OX_TEST_TARGET_REPO").unwrap());
+            let wt_path = PathBuf::from(std::env::var_os("OX_TEST_WT_PATH").unwrap());
+            let branch = std::env::var("OX_TEST_BRANCH").unwrap();
+
+            let roots = resolve_repo_roots(&target_repo).unwrap();
+            assert_eq!(roots.canonical_repo, target_repo);
+            assert_eq!(roots.checkout_root, target_repo);
+            let head_cfg = parse_worktree_config_at_head(&target_repo)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                head_cfg.setup_hooks[0].command.display_text(),
+                "echo target"
+            );
+
+            rollback_created_worktree(&target_repo, &wt_path, &branch).unwrap();
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let target_repo = root.join("target-repo");
+        let decoy_repo = root.join("decoy-repo");
+        fs::create_dir_all(&target_repo).unwrap();
+        fs::create_dir_all(&decoy_repo).unwrap();
+
+        let git = |dir: &Path, args: &[&str]| {
+            let out = ox_worktree::sanitized_git(dir).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} in {} failed: {}",
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let has_branch = |dir: &Path, branch: &str| -> bool {
+            ox_worktree::sanitized_git(dir)
+                .args([
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{branch}"),
+                ])
+                .status()
+                .unwrap()
+                .success()
+        };
+
+        for (repo, hook_cmd) in [
+            (&target_repo, "echo target"),
+            (&decoy_repo, "echo decoy-wrong-repo"),
+        ] {
+            git(repo, &["init", "-q"]);
+            git(repo, &["config", "user.email", "test@ox.local"]);
+            git(repo, &["config", "user.name", "OX Test"]);
+            fs::write(
+                repo.join("codeox.toml"),
+                format!("[worktrees]\nsetup = [{hook_cmd:?}]\n"),
+            )
+            .unwrap();
+            git(repo, &["add", "codeox.toml"]);
+            git(repo, &["commit", "-q", "-m", "init"]);
+        }
+
+        // Create worktree + `ox/poisoned` branch in `target_repo`, AND create a same-named
+        // `ox/poisoned` branch in `decoy_repo`.
+        let created = ox_worktree::create(&target_repo, Some("poisoned")).unwrap();
+        assert_eq!(created.branch, "ox/poisoned");
+        assert!(created.path.is_dir());
+        assert!(has_branch(&target_repo, "ox/poisoned"));
+        git(&decoy_repo, &["branch", "ox/poisoned"]);
+        assert!(has_branch(&decoy_repo, "ox/poisoned"));
+
+        // Run rollback in a child process with `GIT_DIR` and sibling `GIT_*` vars aimed at `decoy_repo`.
+        let decoy_git = decoy_repo.join(".git");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "repo_config::tests::rollback_created_worktree_ignores_inherited_git_env_and_propagates_errors",
+                "--nocapture",
+            ])
+            .env("OX_TEST_ROLLBACK_GIT_ENV_CHILD", "1")
+            .env("OX_TEST_TARGET_REPO", &target_repo)
+            .env("OX_TEST_WT_PATH", &created.path)
+            .env("OX_TEST_BRANCH", &created.branch)
+            .env("GIT_DIR", &decoy_git)
+            .env("GIT_WORK_TREE", &decoy_repo)
+            .env("GIT_COMMON_DIR", &decoy_git)
+            .env("GIT_INDEX_FILE", decoy_git.join("index"))
+            .env("GIT_OBJECT_DIRECTORY", decoy_git.join("objects"))
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", decoy_git.join("objects"))
+            .env("GIT_SUPER_PREFIX", "sub/")
+            .env("GIT_NAMESPACE", "poison")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "child rollback failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+
+        assert!(!created.path.exists(), "target worktree must be removed");
+        assert_eq!(ox_worktree::list(&target_repo).unwrap().len(), 1);
+        assert!(
+            !has_branch(&target_repo, "ox/poisoned"),
+            "target repo branch ox/poisoned must be deleted by rollback"
+        );
+        assert!(
+            has_branch(&decoy_repo, "ox/poisoned"),
+            "decoy repo branch ox/poisoned must remain completely untouched!"
+        );
+
+        // 2. When no new `ox/` branch was created (e.g. detached worktree with empty branch),
+        //    rollback removes the worktree cleanly without failing on branch deletion.
+        let detached_path = target_repo.join(".worktrees/detached-no-branch");
+        git(
+            &target_repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                detached_path.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        rollback_created_worktree(&target_repo, &detached_path, "").unwrap();
+        assert!(!detached_path.exists());
+
+        // 3. When worktree removal succeeds (`ox/missing-branch` does not exist), branch deletion
+        //    failure is propagated rather than discarded.
+        let detached_missing_branch = target_repo.join(".worktrees/detached-missing-branch");
+        git(
+            &target_repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                detached_missing_branch.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        let branch_only_err =
+            rollback_created_worktree(&target_repo, &detached_missing_branch, "ox/missing-branch")
+                .unwrap_err();
+        assert!(!detached_missing_branch.exists());
+        assert!(
+            branch_only_err.contains("ox/missing-branch"),
+            "expected branch deletion error, got: {branch_only_err}"
+        );
+
+        // 4. When worktree removal fails (path not registered), branch deletion is still attempted:
+        //    - existing orphan `ox/orphan` branch is cleaned up while removal error is propagated;
+        //    - missing `ox/also-missing` combines both removal and branch deletion errors.
+        git(&target_repo, &["branch", "ox/orphan"]);
+        let rem_only_err = rollback_created_worktree(
+            &target_repo,
+            &target_repo.join(".worktrees/not-a-worktree"),
+            "ox/orphan",
+        )
+        .unwrap_err();
+        assert!(
+            !has_branch(&target_repo, "ox/orphan"),
+            "orphan ox/orphan branch should still be cleaned up when worktree removal fails"
+        );
+        assert!(
+            rem_only_err.contains("not a worktree"),
+            "expected worktree removal error, got: {rem_only_err}"
+        );
+
+        let combined_err = rollback_created_worktree(
+            &target_repo,
+            &target_repo.join(".worktrees/not-a-worktree"),
+            "ox/also-missing",
+        )
+        .unwrap_err();
+        assert!(
+            combined_err.contains("not a worktree")
+                && combined_err.contains("branch cleanup also failed"),
+            "expected combined worktree + branch error, got: {combined_err}"
         );
     }
 }

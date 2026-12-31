@@ -491,16 +491,20 @@ fn date(days: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-fn git(dir: &Path) -> Command {
+/// A `git` command targeting `dir` with inherited repository, worktree, index,
+/// config, namespace, and super-prefix environment variables stripped.
+pub fn sanitized_git(dir: &Path) -> Command {
     let mut command = Command::new("git");
     // A host can itself be started from a worktree or a Git hook.
     for key in [
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CEILING_DIRECTORIES",
         "GIT_COMMON_DIR",
         "GIT_CONFIG",
         "GIT_CONFIG_COUNT",
         "GIT_CONFIG_PARAMETERS",
         "GIT_DIR",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
         "GIT_GRAFT_FILE",
         "GIT_IMPLICIT_WORK_TREE",
         "GIT_INDEX_FILE",
@@ -510,6 +514,7 @@ fn git(dir: &Path) -> Command {
         "GIT_QUARANTINE_PATH",
         "GIT_REPLACE_REF_BASE",
         "GIT_SHALLOW_FILE",
+        "GIT_SUPER_PREFIX",
         "GIT_WORK_TREE",
     ] {
         command.env_remove(key);
@@ -521,6 +526,10 @@ fn git(dir: &Path) -> Command {
         .arg(dir)
         .stdin(Stdio::null());
     command
+}
+
+fn git(dir: &Path) -> Command {
+    sanitized_git(dir)
 }
 
 fn run(dir: &Path, args: &[&str]) -> Result<String, String> {

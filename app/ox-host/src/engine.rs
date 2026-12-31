@@ -2584,45 +2584,58 @@ impl Engine {
                                                                         ),
                                                                     },
                                                                     Err(rb_err) => {
-                                                                        let msg = format!(
+                                                                        let base_msg = format!(
                                                                             "Refused unapproved setup hook in {}, and could not roll back worktree: {rb_err}",
                                                                             path.display()
                                                                         );
-                                                                        let _ = flight.finish(
+                                                                        let message = match flight.finish(
                                                                             &state_dir,
                                                                             crate::repo_config::WorktreeOpOutcome::Failed {
-                                                                                message: msg.clone(),
+                                                                                message: base_msg.clone(),
                                                                             },
                                                                             true,
                                                                             now,
-                                                                        );
+                                                                        ) {
+                                                                            Ok(()) => base_msg,
+                                                                            Err(pe) => format!(
+                                                                                "{base_msg} (could not persist failure receipt: {pe})"
+                                                                            ),
+                                                                        };
                                                                         (
-                                                                            Some(path),
+                                                                            path.is_dir().then_some(path),
                                                                             Server::Error {
                                                                                 id: Some(key),
-                                                                                message: msg,
+                                                                                message,
                                                                             },
                                                                         )
                                                                     }
                                                                 }
                                                             }
                                                             PostCheckoutCheck::ConfigError(cfg_msg) => {
-                                                                let _ = crate::repo_config::rollback_created_worktree(&project, &path, &branch);
+                                                                let (made, base_msg) = match crate::repo_config::rollback_created_worktree(&project, &path, &branch) {
+                                                                    Ok(()) => (None, cfg_msg),
+                                                                    Err(rb_err) => (
+                                                                        path.is_dir().then_some(path),
+                                                                        format!(
+                                                                            "{cfg_msg} (and could not roll back worktree: {rb_err})"
+                                                                        ),
+                                                                    ),
+                                                                };
                                                                 let message = match flight.finish(
                                                                     &state_dir,
                                                                     crate::repo_config::WorktreeOpOutcome::Failed {
-                                                                        message: cfg_msg.clone(),
+                                                                        message: base_msg.clone(),
                                                                     },
                                                                     true,
                                                                     now,
                                                                 ) {
-                                                                    Ok(()) => cfg_msg,
+                                                                    Ok(()) => base_msg,
                                                                     Err(pe) => format!(
-                                                                        "{cfg_msg} (could not persist failure receipt: {pe})"
+                                                                        "{base_msg} (could not persist failure receipt: {pe})"
                                                                     ),
                                                                 };
                                                                 (
-                                                                    None,
+                                                                    made,
                                                                     Server::Error {
                                                                         id: Some(key),
                                                                         message,
@@ -25390,6 +25403,59 @@ for line in sys.stdin:
         };
         assert!(wt2_path.is_dir());
         assert!(v2_setup_sentinel.exists());
+
+        // 3. Regression Test 3 (post-checkout `codeox.toml` ConfigError surfaces rollback failure
+        //    AND still tracks the unremoved worktree rather than silently discarding rollback errors):
+        //    Configure a smudge filter on `codeox.toml` that writes invalid TOML on worktree checkout
+        //    and registers a nested worktree entry under `$PWD/nested` so `rollback_created_worktree`
+        //    fails deterministically across all platforms/UIDs.
+        std::fs::write(
+            project.join(".gitattributes"),
+            "codeox.toml filter=badcfg\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("codeox.toml"), "[worktrees]\nsetup = []\n").unwrap();
+        git(&project, &["add", ".gitattributes", "codeox.toml"]);
+        git(
+            &project,
+            &["commit", "-q", "-m", "clean head before smudge"],
+        );
+        let head_oid_out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&project)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let head_oid = String::from_utf8(head_oid_out.stdout).unwrap();
+        let head_oid = head_oid.trim();
+        let nested_admin = project.join(".git/worktrees/badcfg-nested");
+        let smudge_cmd = format!(
+            "sh -c 'mkdir -p \"$1\" \"$PWD/nested\" && printf \"%s/nested/.git\\n\" \"$PWD\" > \"$1/gitdir\" && printf \"../..\\n\" > \"$1/commondir\" && printf \"%s\\n\" \"$2\" > \"$1/HEAD\" && printf \"invalid = [\\n\"' -- '{}' '{}'",
+            nested_admin.display(),
+            head_oid
+        );
+        git(&project, &["config", "filter.badcfg.smudge", &smudge_cmd]);
+
+        match ask(Client::NewWorktree {
+            id: "create-badcfg".into(),
+            project: project.clone(),
+            name: Some("badcfg".into()),
+            approved_hooks: Vec::new(),
+            skip_hooks: false,
+            operation_id: Some("op-badcfg".into()),
+        }) {
+            Server::Error { id, message } => {
+                assert_eq!(id.as_deref(), Some("create-badcfg"));
+                assert!(
+                    message.contains("codeox.toml is invalid")
+                        && message.contains("could not roll back worktree")
+                        && message.contains("branch cleanup also failed"),
+                    "expected combined post-checkout config + rollback error, got: {message}"
+                );
+            }
+            other => panic!("expected Server::Error on post-checkout ConfigError, got {other:?}"),
+        }
+        assert!(project.join(".worktrees/badcfg").is_dir());
 
         mailbox.send(Message::Stop).unwrap();
         host.join().unwrap().unwrap();
