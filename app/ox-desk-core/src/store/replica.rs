@@ -22,11 +22,17 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 type Writer = Box<dyn Fn(Action, Option<String>) -> io::Result<String> + Send + Sync>;
 type OutboxWriter = Box<dyn Fn(String, Action) -> io::Result<()> + Send + Sync>;
+type SecretWriter = Box<
+    dyn Fn(RequestId, String, Option<crate::asks::SecretString>) -> io::Result<String>
+        + Send
+        + Sync,
+>;
 pub struct Remote {
     review_routes: Vec<Route>,
     reviews: HashMap<String, ReviewTools>,
     writer: Writer,
     outbox_writer: Option<OutboxWriter>,
+    secret_writer: Option<SecretWriter>,
     prepared: Option<String>,
     dedupe: bool,
     checkpoints: HashMap<String, Vec<(String, String)>>,
@@ -276,6 +282,7 @@ impl Store {
             review_routes: vec![],
             writer: Box::new(send),
             outbox_writer: None,
+            secret_writer: None,
             prepared: None,
             dedupe: false,
             reviews: Default::default(),
@@ -594,15 +601,30 @@ impl Store {
     pub fn prefers_queue(&self, owner: Option<&str>, preferred: bool) -> bool {
         owner.is_some_and(|id| self.can_queue(id) && (preferred || !self.can_steer(id)))
     }
+    pub fn has_queue_capacity(&self, id: &str) -> bool {
+        self.prompt_queues
+            .get(id)
+            .is_none_or(|q| q.len() < crate::mentions::MAX_QUEUE_DEPTH)
+    }
     pub fn can_queue(&self, id: &str) -> bool {
         self.state == Connection::Ready
             && self.has_capability(id, crate::host_protocol::PROMPT_QUEUE_CAPABILITY)
+            && self.has_queue_capacity(id)
             && self
                 .transcript(id)
                 .is_some_and(|t| t.active_turn().is_some())
             && !self
                 .remote()
                 .is_some_and(|r| r.queue_receipts.values().any(|(owner, _)| owner == id))
+    }
+    /// Whether `owner`'s composer draft can accept staged attachments right now:
+    /// directly composable (`can_compose`), or eligible for the follow-up queue
+    /// with remaining `MAX_QUEUE_DEPTH` capacity (`can_queue`).
+    pub fn can_stage_draft_attachment(&self, owner: Option<&str>) -> bool {
+        match owner {
+            Some(id) => self.can_compose(Some(id)) || self.can_queue(id),
+            None => self.can_compose(None),
+        }
     }
     pub fn can_steer(&self, id: &str) -> bool {
         if let Some(remote) = self.remote() {
@@ -667,6 +689,69 @@ impl Store {
             Action::AnswerAsk(id.clone(), decline),
             Some(token.to_owned()),
         )
+    }
+    /// Submit a masked secret for a pending `request_ox_secret` ask over the
+    /// dedicated `Client::SubmitSecret` frame without entering `Action` journals.
+    pub fn submit_secret(
+        &mut self,
+        request: RequestId,
+        mut secret: crate::asks::SecretString,
+    ) -> io::Result<()> {
+        if secret.is_empty() || secret.len() > crate::asks::MAX_SECRET_BYTES {
+            secret.zeroize();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Enter a secret of 1 B to 64 KiB.",
+            ));
+        }
+        self.dispatch_secret_reply(request, Some(secret))
+    }
+    /// Decline a pending `request_ox_secret` ask cleanly via `Client::DeclineSecret`.
+    pub fn decline_secret(&mut self, request: RequestId) -> io::Result<()> {
+        self.dispatch_secret_reply(request, None)
+    }
+    fn dispatch_secret_reply(
+        &mut self,
+        request: RequestId,
+        mut secret: Option<crate::asks::SecretString>,
+    ) -> io::Result<()> {
+        let token = {
+            let r = self
+                .remote()
+                .ok_or_else(|| io::Error::other("No host connection"))?;
+            if r.answering_asks.contains_key(&request) {
+                if let Some(ref mut s) = secret {
+                    s.zeroize();
+                }
+                return Ok(());
+            }
+            r.tokens.get(&request).cloned().ok_or_else(|| {
+                if let Some(ref mut s) = secret {
+                    s.zeroize();
+                }
+                io::Error::other("This request has already been resolved")
+            })?
+        };
+        let receipt = if let Some(writer) = self.remote().and_then(|r| r.secret_writer.as_ref()) {
+            writer(request.clone(), token.clone(), secret)?
+        } else if secret.is_none() {
+            (self.remote().expect("checked host connection").writer)(
+                Action::AnswerAsk(request.clone(), 0),
+                Some(token.clone()),
+            )?
+        } else {
+            if let Some(ref mut s) = secret {
+                s.zeroize();
+            }
+            return Err(io::Error::other(
+                "This host connection does not support secret submission",
+            ));
+        };
+        self.remote_mut()
+            .answering_asks
+            .insert(request, (token, receipt));
+        self.changed.mark(Changed::ASK);
+        Ok(())
     }
     pub(crate) fn forward(&mut self, action: Action) -> io::Result<()> {
         let ask_id = match &action {
@@ -2401,6 +2486,7 @@ impl Store {
                             questions,
                             decisions,
                             lock_screen,
+                            secret: v.secret.map(Box::new),
                         }
                     })
                     .collect();
@@ -3053,6 +3139,7 @@ mod local_command_tests {
                     questions: vec![],
                     held_for_parent: false,
                     lock_screen: None,
+                    secret: None,
                 }],
             })
             .unwrap();
@@ -3108,6 +3195,7 @@ mod local_command_tests {
             questions: vec![],
             held_for_parent: false,
             lock_screen: None,
+            secret: None,
         };
         store
             .apply_change(Change::Asks {
@@ -3160,6 +3248,7 @@ mod local_command_tests {
             questions: vec![],
             held_for_parent: false,
             lock_screen: Some(pair),
+            secret: None,
         };
         store
             .apply_change(Change::Asks {
@@ -3540,6 +3629,36 @@ mod local_command_tests {
             route: Route::CODEX_SUBSCRIPTION,
             provider: "openai".into(),
         }
+    }
+
+    #[test]
+    fn custom_acp_profiles_are_excluded_from_review_choices_and_fleet_starts() {
+        use crate::fleet::{BoardState, FleetAction, FleetKind};
+
+        let (store, _) = counting_replica();
+        let custom = Route::acp_profile("custom");
+        let stock = crate::runtime::Runtime::Antigravity.route(None);
+        let routes = vec![Route::CODEX_SUBSCRIPTION, stock.clone(), custom.clone()];
+        let choices = store.review_choices("lead", routes.clone());
+        assert_eq!(
+            choices,
+            vec![(Route::CODEX_SUBSCRIPTION, None), (stock, None)]
+        );
+
+        let mut board = BoardState::default();
+        board.hosts.push(("parent".into(), "Local".into()));
+        let mut targets: Vec<_> = board.choices(choices).into_iter().map(|(_, t)| t).collect();
+        let valid = |targets| {
+            FleetAction::Start {
+                kind: FleetKind::FanOut,
+                prompt: "Compare".into(),
+                targets,
+            }
+            .valid(|route| routes.contains(route))
+        };
+        assert!(valid(targets.clone()));
+        targets[1].route = custom;
+        assert!(!valid(targets));
     }
 
     #[test]
@@ -5086,6 +5205,7 @@ mod local_command_tests {
             lock_screen: None,
             questions: vec![],
             held_for_parent: false,
+            secret: None,
         };
         store
             .apply_host(Server::Delta {

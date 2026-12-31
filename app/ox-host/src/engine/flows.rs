@@ -112,7 +112,7 @@ impl Engine {
     }
 
     /// Whether the worker of this job is running or waiting for the operator.
-    fn worker_active(&self, job_id: u64) -> bool {
+    pub(super) fn worker_active(&self, job_id: u64) -> bool {
         self.job_status(job_id).is_ok_and(|s| {
             matches!(
                 s["status"].as_str(),
@@ -393,6 +393,10 @@ impl Engine {
                 entry.marks.expired = true;
                 entry.marks.cancelled = true;
             }
+            self.revoke_session_secrets(&scope, &id)?;
+            if self.running.contains_key(&scope) {
+                self.process(&scope, vec![], true)?;
+            }
             self.persist_marks(&scope)?;
         }
         Ok(())
@@ -401,6 +405,7 @@ impl Engine {
     /// Drop the grants a session gave: they end with the session.
     pub(super) fn drop_grant(&mut self, scope: &Scope, session: &str) -> io::Result<()> {
         self.end_linked_shells(scope, session)?;
+        self.revoke_session_secrets(scope, session)?;
         if self
             .ledger
             .data

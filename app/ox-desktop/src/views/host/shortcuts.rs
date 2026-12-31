@@ -171,7 +171,11 @@ impl Host {
                         if let Some(ask) = store.asks().get(pane.visible_ask_index(store))
                             && !store.answering_ask(&ask.id)
                         {
-                            pane.submit_question_answers(ask.id.clone(), cx);
+                            if ask.secret_prompt().is_some() {
+                                pane.submit_secret_request(ask.id.clone(), window, cx);
+                            } else {
+                                pane.submit_question_answers(ask.id.clone(), cx);
+                            }
                         }
                     }
                     _ => {}

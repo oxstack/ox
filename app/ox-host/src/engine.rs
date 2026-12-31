@@ -628,6 +628,10 @@ pub(crate) struct Engine {
     shell_asks: BTreeMap<u64, linked_shell::ShellAsk>,
     /// The operator's one-time answers to shell requests.
     allowed_shells: linked_shell::Allowed,
+    /// Masked `request_ox_secret` prompts waiting for the operator, by request.
+    secret_asks: BTreeMap<u64, secrets::SecretAsk>,
+    /// Host-private `0700` vault owning active `0600` secret temp files in memory.
+    secret_vault: secrets::SecretVault,
     preparing: Vec<Preparing>,
     reading: Vec<Reading>,
     relays: flows::history::Relays,
@@ -684,6 +688,7 @@ pub(crate) mod quota_resume;
 pub(crate) mod review_guide;
 mod routine_access;
 mod routines;
+pub(crate) mod secrets;
 mod session_messages;
 mod side_chat;
 mod source_moves;
@@ -840,6 +845,8 @@ impl Engine {
             mode_requests: Default::default(),
             shell_asks: Default::default(),
             allowed_shells: Default::default(),
+            secret_asks: Default::default(),
+            secret_vault: secrets::SecretVault::open(host_dir)?,
             preparing: Default::default(),
             reading: Default::default(),
             relays: Default::default(),
@@ -927,6 +934,7 @@ impl Engine {
                         && self.subprocs.active_count() == 0
                 };
                 if settled || Instant::now() >= at {
+                    self.retire_all_secrets_for_handover()?;
                     crate::handover::record(&self.state_dir, "upgrade", running)?;
                     if running == 0 {
                         crate::transport::flush_outputs(
@@ -970,6 +978,7 @@ impl Engine {
                 .chain(self.move_check_deadline())
                 .chain(self.move_send.activation_deadline())
                 .chain(self.shell_wait_deadline())
+                .chain(self.secret_deadline())
                 .chain(self.pr_watch_deadline())
                 .chain(self.quota_resume_deadline(now_unix()))
                 .min();
@@ -1052,6 +1061,7 @@ impl Engine {
                     }
                     self.advance_flows()?;
                     self.expire_shell_waits(now)?;
+                    self.expire_secrets(now)?;
                     self.tick_pr_watches()?;
                     self.tick_quota_resumes()?;
                 }
@@ -1069,6 +1079,7 @@ impl Engine {
                         continue;
                     }
                     let running = self.running_turns();
+                    self.retire_all_secrets_for_handover()?;
                     crate::handover::record(&self.state_dir, "upgrade", running)?;
                     if running == 0 {
                         crate::transport::flush_outputs(
@@ -1080,6 +1091,7 @@ impl Engine {
                 }
                 Some(Message::Stop) => {
                     self.replacement = None;
+                    self.retire_all_secrets_for_handover()?;
                     self.subprocs.cancel_all();
                     crate::handover::record(&self.state_dir, "stop", self.running_turns())?;
                     break;
@@ -1164,6 +1176,14 @@ impl Engine {
                     }
                     Gateway::Call(ParentCall::Routine { host, request }) => {
                         self.routine_agent(&caller, host, request, reply)?
+                    }
+                    Gateway::Call(ParentCall::RequestSecret {
+                        label,
+                        purpose,
+                        env_var,
+                        ttl_seconds,
+                    }) => {
+                        self.request_secret(&caller, label, purpose, env_var, ttl_seconds, reply)?
                     }
                     Gateway::Call(ParentCall::PrWatch { request }) => {
                         self.handle_pr_watch_parent_call(&caller, request, reply)?
@@ -1468,6 +1488,7 @@ impl Engine {
                 capabilities.push(wire::TURN_CHECKPOINTS.into());
                 capabilities.push(wire::OUTBOX_DEDUPE.into());
                 capabilities.push(wire::PROMPT_QUEUE_CAPABILITY.into());
+                capabilities.push(wire::SECRET_REQUEST_CAPABILITY.into());
                 capabilities.push("worker_inventory".into());
                 capabilities.push("worker_codex_subscription".into());
                 capabilities.push("worker_placement".into());
@@ -1786,12 +1807,31 @@ impl Engine {
                     ParentCall::Routine { host, request } => {
                         self.routine_agent(&caller, host, request, reply)
                     }
+                    ParentCall::RequestSecret {
+                        label,
+                        purpose,
+                        env_var,
+                        ttl_seconds,
+                    } => self.request_secret(&caller, label, purpose, env_var, ttl_seconds, reply),
                     ParentCall::PrWatch { request } => {
                         self.handle_pr_watch_parent_call(&caller, request, reply)
                     }
                     call => self.dispatch_parent_call(&caller, call, reply),
                 }
             }
+            Client::SubmitSecret {
+                id: key,
+                scope,
+                request,
+                approval,
+                secret,
+            } => self.submit_secret(id, key, scope, request, approval, secret),
+            Client::DeclineSecret {
+                id: key,
+                scope,
+                request,
+                approval,
+            } => self.decline_secret(id, key, scope, request, approval),
             Client::Act {
                 id: key,
                 scope,
@@ -4027,12 +4067,19 @@ impl Engine {
         };
         client.subscription = Some(scope.clone());
         let version = client.version.unwrap_or(wire::MIN_VERSION);
+        let supports_secret = client
+            .peer
+            .capabilities
+            .as_ref()
+            .is_some_and(|caps| caps.contains(wire::SECRET_REQUEST_CAPABILITY));
         let mut replay = None;
         if !fresh
             && same_subscription
             && let Some(cursor) = after
             && client.version.is_some()
-            && let Some(frames) = self.replay.after(scope.as_ref(), &cursor, version)
+            && let Some(frames) =
+                self.replay
+                    .after(scope.as_ref(), &cursor, version, supports_secret)
         {
             // A scoped resume always ends with an empty delta at the current cursor
             // (`wire::SUBSCRIBE_RESUME_VERSION`): the client learns the replay was
@@ -4694,6 +4741,11 @@ impl Engine {
             // Its route worker answers later, under the key of the client's action.
             live.store.opencode_key(key);
         }
+        if let Action::AnswerAsk(ask, _) = &action
+            && secrets::job_of(ask).is_some()
+        {
+            return self.answer_secret_legacy_decline(scope, ask);
+        }
         if let Action::AnswerAsk(ask, choice) = &action
             && let Some(job) = crate::yolo::job_of(ask)
         {
@@ -5032,6 +5084,10 @@ impl Engine {
                 },
             );
         }
+        let stopped_thread = match &action {
+            Action::Stop(thread) => Some(thread.clone()),
+            _ => None,
+        };
         let antigravity_images = scope.route.runtime == Runtime::Antigravity
             && matches!(&action, Action::SendImages(_, _, images) if images.iter().any(|image| matches!(image, ox_desk_core::mentions::ImageInput::Clipboard(..))));
         let sent = if let Some((move_id, native, request)) = first_moved_input {
@@ -5073,6 +5129,9 @@ impl Engine {
         }
         if fork && let (Some(origin), Some(source)) = (&origin, &target) {
             live.fork_origin = Some(origin.fork(source));
+        }
+        if let Some(ref stopped) = stopped_thread {
+            self.revoke_session_secrets(scope, stopped)?;
         }
         if let Some(t) = &target
             && let Some(entry) = self.workers.get_mut(scope, t)
@@ -5432,7 +5491,7 @@ impl Engine {
         let previous_yolo: Vec<wire::AskView> = {
             let (yolo, native): (Vec<_>, Vec<_>) = std::mem::take(&mut live.state.asks)
                 .into_iter()
-                .partition(crate::yolo::is_request);
+                .partition(|ask| crate::yolo::is_request(ask) || secrets::is_request(ask));
             live.state.asks = native;
             yolo
         };
@@ -5739,6 +5798,8 @@ impl Engine {
                 } if self.workers.reports_to_parent(scope, thread)
             )
         });
+        self.reconcile_scope_secrets(scope)?;
+        let live = self.running.get_mut(scope).unwrap();
         crate::yolo::merge(
             &self.asking,
             self.mode_requests
@@ -5750,6 +5811,12 @@ impl Engine {
                         .values()
                         .filter(|a| a.scope() == scope)
                         .map(linked_shell::ShellAsk::view),
+                )
+                .chain(
+                    self.secret_asks
+                        .values()
+                        .filter(|a| a.scope() == scope)
+                        .map(secrets::SecretAsk::view),
                 ),
             scope,
             previous_yolo,
@@ -5981,6 +6048,7 @@ impl Engine {
         // A worker's run just ended (or restarted): carry its final answer in the saved
         // rows so it outlives the process and the host.
         let finals_changed = self.capture_finals(scope);
+        self.reconcile_scope_secrets(scope)?;
         if worker_state_changed || finals_changed {
             self.observe_worker_notices(scope)?;
         }
@@ -5990,12 +6058,20 @@ impl Engine {
         Ok(())
     }
     fn answer(&mut self, reply: Replier, result: Result<Value, String>) -> io::Result<()> {
+        let _ = self.answer_delivered(reply, result)?;
+        Ok(())
+    }
+    pub(super) fn answer_delivered(
+        &mut self,
+        reply: Replier,
+        result: Result<Value, String>,
+    ) -> io::Result<bool> {
         match reply {
-            Replier::Channel(tx) => {
-                let _ = tx.send(result);
-                Ok(())
-            }
+            Replier::Channel(tx) => Ok(tx.send(result).is_ok()),
             Replier::Client(id, key) => {
+                if !self.clients.contains_key(&id) {
+                    return Ok(false);
+                }
                 let (result, error) = match result {
                     Ok(v) => (Some(v), None),
                     Err(e) => (None, Some(e)),
@@ -6007,7 +6083,8 @@ impl Engine {
                         result,
                         error,
                     },
-                )
+                )?;
+                Ok(true)
             }
         }
     }
@@ -6124,6 +6201,7 @@ impl Engine {
             && self.pr_watches.in_flight_registrations() == 0
             && self.subprocs.active_count() == 0
             && self.terminals.active_count() == 0
+            && self.secret_asks.is_empty()
     }
 
     /// Accepted sends, in-flight session opens/forks (`live.opening`), and
@@ -6201,6 +6279,7 @@ impl Engine {
         let pending_sends = self.pending_sends();
         let approvals: usize = self.asking.len()
             + self.mode_requests.len()
+            + self.secret_asks.len()
             + self
                 .running
                 .values()
@@ -6382,6 +6461,7 @@ impl Engine {
             || self.asking.contains_key(&candidate)
             || self.mode_requests.contains_key(&candidate)
             || self.shell_asks.contains_key(&candidate)
+            || self.secret_asks.contains_key(&candidate)
             || self
                 .ledger
                 .data
@@ -7041,8 +7121,10 @@ impl Engine {
                 };
             }
             ParentCall::ListHosts => unreachable!("host inventory is answered asynchronously"),
-            ParentCall::HostShell { .. } | ParentCall::HostMaintenance { .. } => {
-                unreachable!("linked host operations are answered asynchronously")
+            ParentCall::HostShell { .. }
+            | ParentCall::HostMaintenance { .. }
+            | ParentCall::RequestSecret { .. } => {
+                unreachable!("linked host and secret operations are answered asynchronously")
             }
             ParentCall::List => {
                 let mut jobs: Vec<u64> = self
@@ -7129,7 +7211,8 @@ impl Engine {
             | ParentCall::Status { .. }
             | ParentCall::ReadThread { .. }
             | ParentCall::PrWatch { .. }
-            | ParentCall::Routine { .. } => self.job_status(job_id),
+            | ParentCall::Routine { .. }
+            | ParentCall::RequestSecret { .. } => self.job_status(job_id),
             ParentCall::Answer {
                 request,
                 choice,
@@ -7181,10 +7264,12 @@ impl Engine {
                     if let Some(entry) = self.workers.get_mut(&scope, &id) {
                         entry.marks.cancelled = true;
                     }
-                    if self.running.contains_key(&scope) {
-                        self.process(&scope, vec![], true)
-                            .map_err(|e| e.to_string())?;
-                    }
+                }
+                self.revoke_session_secrets(&scope, &id)
+                    .map_err(|e| e.to_string())?;
+                if self.running.contains_key(&scope) {
+                    self.process(&scope, vec![], true)
+                        .map_err(|e| e.to_string())?;
                 }
                 self.job_status(job_id)
             }
@@ -7537,6 +7622,7 @@ impl Engine {
             && live.terminal.is_none()
             && live.held_handoff.is_none()
             && !self.mode_requests.values().any(|r| &r.scope == scope)
+            && !self.secret_asks.values().any(|a| a.scope() == scope)
             && !self
                 .asking
                 .values()
@@ -7548,6 +7634,7 @@ impl Engine {
         self.capture_finals(scope);
         self.withdraw_activations(|r| &r.scope == scope, "The session host closed this route.")?;
         self.withdraw_shell_asks(|a| &a.scope == scope, "The session host closed this route.")?;
+        self.revoke_route_secrets(scope)?;
         self.occupied.remove(scope);
         let live = self.running.remove(scope).expect("checked above");
         self.swap.remove_scope(scope);
@@ -7651,7 +7738,7 @@ impl Engine {
                 scope: scope.clone(),
                 changes: rates,
             })?;
-            self.send_scope_delta(scope, packet);
+            self.send_scope_delta(scope, packet, None);
             return Ok(());
         }
         self.replay.cursor.seq = self.ledger.next_sequence(self.replay.cursor.seq)?;
@@ -7709,36 +7796,86 @@ impl Engine {
         // Items go out slim, and a whole timeline as its tail.
         let mut changes = changes;
         changes.iter_mut().for_each(wire::slim::wire);
+        let has_secret_ask = changes.iter().any(|change| {
+            matches!(change, Change::Asks { asks } if asks.iter().any(|a| a.secret.is_some()))
+        });
+        let legacy_changes = has_secret_ask.then(|| {
+            let mut projected = changes.clone();
+            for change in &mut projected {
+                if let Change::Asks { asks } = change {
+                    for ask in asks {
+                        secrets::project_ask_for_legacy_client(ask);
+                    }
+                }
+            }
+            projected
+        });
+
         let mut frame = Server::Delta {
             cursor: self.replay.cursor.clone(),
             scope: scope.clone(),
             changes,
         };
         let packet = encode(&frame)?;
-        self.replay.append(scope.clone(), packet.clone());
+        let mut legacy_frame = legacy_changes.map(|projected| Server::Delta {
+            cursor: self.replay.cursor.clone(),
+            scope: scope.clone(),
+            changes: projected,
+        });
+        let legacy_replay_packet = match &legacy_frame {
+            Some(lf) => Some(encode(lf)?),
+            None => None,
+        };
+        self.replay
+            .append_with_legacy(scope.clone(), packet.clone(), legacy_replay_packet.clone());
 
         // Append live readings only to the original delivery, after their text.
-        let packet = if rates.is_empty() {
-            packet
+        let (packet, legacy_live_packet) = if rates.is_empty() {
+            (packet, legacy_replay_packet)
         } else {
+            let legacy_live = match &mut legacy_frame {
+                Some(Server::Delta { changes, .. }) => {
+                    changes.extend(rates.clone());
+                    Some(encode(legacy_frame.as_ref().unwrap())?)
+                }
+                _ => None,
+            };
             if let Server::Delta { changes, .. } = &mut frame {
                 changes.extend(rates);
             }
-            encode(&frame)?
+            (encode(&frame)?, legacy_live)
         };
-        self.send_scope_delta(scope, packet);
+        self.send_scope_delta(scope, packet, legacy_live_packet.as_ref());
         Ok(())
     }
 
-    fn send_scope_delta(&mut self, scope: &Scope, packet: crate::transport::Packet) {
+    fn send_scope_delta(
+        &mut self,
+        scope: &Scope,
+        packet: crate::transport::Packet,
+        legacy_without_secret: Option<&crate::transport::Packet>,
+    ) {
         let what = format!("{} {}", scope.project.display(), scope.route.label());
         self.clients.retain(|_, c| {
-            !c.supports_scope(scope)
-                || match c.subscription.as_ref() {
-                    Some(Some(s)) if s == scope => c.peer.send_for(packet.clone(), &what),
-                    Some(None) if !c.catalog => c.peer.send_for(packet.clone(), &what),
-                    _ => true,
-                }
+            if !c.supports_scope(scope) {
+                return true;
+            }
+            let chosen = if let Some(legacy) = legacy_without_secret
+                && !c
+                    .peer
+                    .capabilities
+                    .as_ref()
+                    .is_some_and(|caps| caps.contains(wire::SECRET_REQUEST_CAPABILITY))
+            {
+                legacy
+            } else {
+                &packet
+            };
+            match c.subscription.as_ref() {
+                Some(Some(s)) if s == scope => c.peer.send_for(chosen.clone(), &what),
+                Some(None) if !c.catalog => c.peer.send_for(chosen.clone(), &what),
+                _ => true,
+            }
         });
     }
 }
@@ -9511,6 +9648,7 @@ mod tests {
             questions: vec![],
             held_for_parent: false,
             lock_screen: Some(decisions),
+            secret: None,
         };
         let approval = wire::ApprovalRef {
             id,
@@ -9705,6 +9843,7 @@ mod tests {
             questions: vec![],
             held_for_parent: false,
             lock_screen: None,
+            secret: None,
         };
         // Request 7 has a live token; request 8 has none yet.
         let asks = vec![ask(7, Some("t"), &"ab".repeat(16)), ask(8, Some("t"), "")];
@@ -10499,6 +10638,7 @@ mod tests {
                 questions: vec![],
                 held_for_parent: false,
                 lock_screen: None,
+                secret: None,
             }
         }
 
@@ -11093,6 +11233,7 @@ mod tests {
                 questions: vec![],
                 held_for_parent: false,
                 lock_screen: None,
+                secret: None,
             };
             let (l, log) = live(
                 &worker,
@@ -11293,6 +11434,7 @@ mod tests {
                 questions: vec![],
                 held_for_parent: false,
                 lock_screen: None,
+                secret: None,
             };
             let mut files = command.clone();
             files.id = RequestId::Number(10);
@@ -11667,6 +11809,7 @@ mod tests {
                 questions: vec![],
                 held_for_parent: false,
                 lock_screen: None,
+                secret: None,
             };
             let (l, log) = live(
                 &worker,
@@ -12368,6 +12511,7 @@ mod tests {
                 questions: vec![],
                 held_for_parent: false,
                 lock_screen: None,
+                secret: None,
             };
             let (l, log) = live(
                 &worker,
@@ -13569,6 +13713,7 @@ mod tests {
                 questions: vec![],
                 held_for_parent: false,
                 lock_screen: None,
+                secret: None,
             };
             engine.running.insert(
                 source.clone(),
@@ -20969,7 +21114,7 @@ for line in sys.stdin:
 
         let replay: Vec<_> = engine
             .replay
-            .after(Some(&scope), &before_live_rate, wire::VERSION)
+            .after(Some(&scope), &before_live_rate, wire::VERSION, true)
             .unwrap()
             .map(|packet| serde_json::from_slice::<Value>(&packet).unwrap())
             .collect();
@@ -20994,7 +21139,7 @@ for line in sys.stdin:
         assert_eq!(
             engine
                 .replay
-                .after(Some(&scope), &cursor, wire::VERSION)
+                .after(Some(&scope), &cursor, wire::VERSION, true)
                 .unwrap()
                 .count(),
             0

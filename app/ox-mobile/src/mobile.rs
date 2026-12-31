@@ -317,6 +317,28 @@ struct ReviewedAsk {
     token: String,
 }
 
+struct SecretFieldState {
+    review: ReviewedAsk,
+    input: Entity<InputState>,
+    revealed: bool,
+    _subscription: Subscription,
+}
+
+impl SecretFieldState {
+    fn clear(&mut self, window: &mut Window, cx: &mut App) {
+        self.revealed = false;
+        self.input.update(cx, |f, cx| {
+            f.set_value("", window, cx);
+            // Replace `InputState` to wipe retained undo/redo edit history and rope buffers.
+            *f = InputState::new(window, cx)
+                .placeholder("Enter secret value")
+                .masked(true);
+        });
+    }
+}
+
+const SECRET_PRIVACY_CAPTION: &str = "Stored in 0600 temp file · never enters model context";
+
 /// One row above the composer: a slash command, or an `@` file the host
 /// searched for the exact token the person is editing. Choosing either only
 /// changes the draft.
@@ -598,6 +620,8 @@ pub(crate) struct Mobile {
     /// What `question_fields` answers, to know the same ask after a reconnect.
     question_asked: Option<Asked>,
     question_subscriptions: Vec<Subscription>,
+    secret_field: Option<SecretFieldState>,
+    dismissed_secret_ask: Option<RequestId>,
     session_actions: session_actions::SessionActions,
     access_picker: access_picker::AccessPicker,
     file_preview: crate::file_preview::FilePreviewState<Entity<std::sync::Arc<gpui::RenderImage>>>,
@@ -1235,6 +1259,8 @@ impl Mobile {
             question_fields: None,
             question_asked: None,
             question_subscriptions: Vec::new(),
+            secret_field: None,
+            dismissed_secret_ask: None,
             session_actions: session_actions::SessionActions::default(),
             access_picker: access_picker::AccessPicker::default(),
             file_preview: crate::file_preview::FilePreviewState::default(),
@@ -3677,6 +3703,10 @@ impl Mobile {
         self.question_fields = None;
         self.question_asked = None;
         self.question_subscriptions.clear();
+        if let Some(mut field) = self.secret_field.take() {
+            field.clear(window, cx);
+        }
+        self.dismissed_secret_ask = None;
         // Host settings, the handoff form and the process list belong to the
         // host being left, and a status read still in flight must not fill
         // them for the next one.
@@ -4619,6 +4649,10 @@ impl Mobile {
                     app.question_fields = None;
                     app.question_asked = None;
                     app.question_subscriptions.clear();
+                    if let Some(mut field) = app.secret_field.take() {
+                        field.clear(window, cx);
+                    }
+                    app.dismissed_secret_ask = None;
                     app.stash_active_review_note(cx);
                     app.review_note_field_key = None;
                     app.turn_review = None;
@@ -5391,6 +5425,53 @@ impl Mobile {
         {
             self.tap.warn(tap::Notice::NoLongerWaiting);
         }
+        match self.session.as_ref().map(|session| &session.store) {
+            Some(store) => crate::ask_arrival::reconcile_dismissed_secret_ask(
+                &mut self.dismissed_secret_ask,
+                store.state() == &Connection::Ready,
+                store.asks(),
+            ),
+            None => self.dismissed_secret_ask = None,
+        }
+        let current_secret = self
+            .visible_approval()
+            .filter(|ask| ask.secret_prompt().is_some())
+            .filter(|ask| !self.is_dismissed_secret_ask(ask))
+            .and_then(|ask| self.reviewed_ask(&ask.id));
+        if current_secret.as_ref() != self.secret_field.as_ref().map(|f| &f.review) {
+            if let Some(mut previous) = self.secret_field.take() {
+                previous.clear(window, cx);
+            }
+            self.secret_field = current_secret.map(|review| {
+                let input = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("Enter secret value")
+                        .masked(true)
+                });
+                let sub_review = review.clone();
+                let subscription =
+                    cx.subscribe_in(&input, window, move |app, _, event, window, cx| {
+                        keyboard(event, window, cx);
+                        if matches!(
+                            event,
+                            InputEvent::PressEnter {
+                                secondary: false,
+                                ..
+                            }
+                        ) {
+                            app.submit_secret_request(&sub_review, window, cx);
+                        }
+                        cx.notify();
+                    });
+                SecretFieldState {
+                    review,
+                    input,
+                    revealed: false,
+                    _subscription: subscription,
+                }
+            });
+        }
+
         let current = self
             .visible_approval()
             .filter(|ask| !ask.questions.is_empty())
@@ -5505,6 +5586,10 @@ impl Mobile {
             cx,
         );
         false
+    }
+
+    fn is_dismissed_secret_ask(&self, ask: &ox_desk_core::asks::Ask) -> bool {
+        ask.secret_prompt().is_some() && self.dismissed_secret_ask.as_ref() == Some(&ask.id)
     }
 
     fn visible_approval(&self) -> Option<&ox_desk_core::asks::Ask> {
@@ -8137,11 +8222,11 @@ impl Render for Mobile {
                 )
                 .into_any_element(),
             Screen::Sessions => {
-                let approval = self
-                    .visible_approval()
-                    .map(|ask| self.approval(ask, window, cx).into_any_element());
-                // A short screen shows the approval alone, then the list.
-                let list = approval.is_none() || !room.short;
+                let visible = self.visible_approval();
+                let full_approval = visible.is_some_and(|ask| !self.is_dismissed_secret_ask(ask));
+                let approval = visible.map(|ask| self.approval(ask, window, cx).into_any_element());
+                // A short screen shows an active approval sheet alone, then the list.
+                let list = !full_approval || !room.short;
                 column()
                     .size_full()
                     .children(approval)
@@ -9202,11 +9287,17 @@ impl Mobile {
 
     fn back_step(&self, cx: &App) -> Option<back::Step> {
         let conversation = self.screen == Screen::Conversation;
+        let secret_request = matches!(self.screen, Screen::Conversation | Screen::Sessions)
+            && self
+                .visible_approval()
+                .filter(|ask| ask.secret_prompt().is_some())
+                .is_some_and(|ask| !self.is_dismissed_secret_ask(ask));
         let layers = back::Layers {
             fleet: self.board_is(ox_desk_core::fleet::Panel::Fleet),
             evidence: self.board_is(ox_desk_core::fleet::Panel::Evidence),
             review_sheet: self.showing_review_sheet(),
             cabinet: self.cabinet.is_some(),
+            secret_request,
             session_actions: conversation && self.session_actions.thread().is_some(),
             access_picker: conversation && self.access_picker.belongs_to(self.owner()),
             file_preview: conversation && self.file_preview.is_open(),
@@ -9263,6 +9354,7 @@ impl Mobile {
             Step::Fleet | Step::Evidence | Step::ReviewSheet => self.close_review_sheet(cx),
             // The same as the cabinet's Close: an unfinished run is kept.
             Step::Cabinet => self.leave_pocket_cabinet(cx),
+            Step::SecretRequest => self.close_secret_request_sheet(window, cx),
             Step::SessionActions => self.session_actions.close(),
             Step::AccessPicker => self.access_picker.close(),
             Step::FilePreview => self.close_file_preview(cx),
@@ -14781,7 +14873,11 @@ impl Mobile {
 
         // With little height, what is being typed or answered comes first: the
         // controls and the transcript return with the keyboard or the answer.
-        let answering = room.short && !inline_review && self.ask().is_some();
+        let answering = room.short
+            && !inline_review
+            && self
+                .ask()
+                .is_some_and(|ask| !self.is_dismissed_secret_ask(ask));
         column()
             .flex_1()
             .min_h_0()
@@ -15540,12 +15636,384 @@ impl Mobile {
         )
     }
 
+    fn close_secret_request_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ask_id = self
+            .visible_approval()
+            .filter(|ask| ask.secret_prompt().is_some())
+            .map(|ask| ask.id.clone());
+        if let Some(mut field) = self.secret_field.take() {
+            field.clear(window, cx);
+        }
+        self.dismissed_secret_ask = ask_id;
+        window.blur(cx);
+    }
+
+    fn submit_secret_request(
+        &mut self,
+        review: &ReviewedAsk,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .store()
+            .is_some_and(|store| store.answering_ask(&review.id))
+        {
+            return;
+        }
+        if !self.review_is_current(review, cx) {
+            return;
+        }
+        let Some(mut field) = self.secret_field.take().filter(|f| &f.review == review) else {
+            return;
+        };
+        let mut secret =
+            ox_desk_core::asks::SecretString::new(field.input.read(cx).value().as_ref());
+        field.clear(window, cx);
+        self.dismissed_secret_ask = None;
+        window.blur(cx);
+        if secret.is_empty() {
+            secret.zeroize();
+            self.refresh_conversation(window, cx);
+            cx.notify();
+            return;
+        }
+        self.error = None;
+        if let Some(store) = self.store_mut() {
+            if let Err(error) = store.submit_secret(review.id.clone(), secret) {
+                self.failure(error, cx);
+                return;
+            }
+            arcade::haptics::trigger(arcade::haptics::Haptic::Success);
+        } else {
+            secret.zeroize();
+        }
+        self.refresh_conversation(window, cx);
+        cx.notify();
+    }
+
+    fn decline_secret_request(
+        &mut self,
+        review: &ReviewedAsk,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .store()
+            .is_some_and(|store| store.answering_ask(&review.id))
+        {
+            return;
+        }
+        if !self.review_is_current(review, cx) {
+            return;
+        }
+        if let Some(mut field) = self.secret_field.take() {
+            field.clear(window, cx);
+        }
+        self.dismissed_secret_ask = None;
+        window.blur(cx);
+        self.error = None;
+        if let Some(store) = self.store_mut() {
+            if let Err(error) = store.decline_secret(review.id.clone()) {
+                self.failure(error, cx);
+                return;
+            }
+            arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+        }
+        self.refresh_conversation(window, cx);
+        cx.notify();
+    }
+
+    fn secret_approval_sheet(
+        &self,
+        ask: &ox_desk_core::asks::Ask,
+        secret: &ox_desk_core::asks::SecretPrompt,
+        position: usize,
+        total: usize,
+        next_thread: Option<String>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = Palette::get(cx);
+        let room = self.room(window);
+        let review = self.reviewed_ask(&ask.id);
+        let answering = self
+            .store()
+            .is_some_and(|store| store.answering_ask(&ask.id));
+        let eyebrow_text = if total > 1 {
+            format!("SECRET REQUEST · {position} OF {total}")
+        } else {
+            "SECRET REQUEST".to_owned()
+        };
+
+        if self.is_dismissed_secret_ask(ask) {
+            let decline_review = review.clone();
+            let compact = div()
+                .id("approval")
+                .flex()
+                .flex_row()
+                .flex_shrink_0()
+                .overflow_hidden()
+                .rounded(px(arcade::CARD_RADIUS))
+                .bg(rgb(palette.panel))
+                .border_1()
+                .border_color(rgb(palette.line_strong))
+                .child(arcade::stripe(palette.warning))
+                .child(
+                    column()
+                        .flex_1()
+                        .min_w_0()
+                        .pl(px(9.))
+                        .pr(px(12.))
+                        .py(px(10.))
+                        .child(arcade::eyebrow(palette, Tone::Warning, eyebrow_text, cx))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(secret.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(button("reopen-secret-ask", "Enter secret").on_click(
+                                    cx.listener(|app, _, window, cx| {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        app.dismissed_secret_ask = None;
+                                        app.refresh_conversation(window, cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(
+                                    button("decline-secret-compact", "Decline")
+                                        .disabled(decline_review.is_none() || answering)
+                                        .on_click(cx.listener(move |app, _, window, cx| {
+                                            if let Some(ref rev) = decline_review {
+                                                app.decline_secret_request(rev, window, cx);
+                                            }
+                                        })),
+                                ),
+                        ),
+                );
+            return compact.into_any_element();
+        }
+
+        let matched_field = self
+            .secret_field
+            .as_ref()
+            .filter(|f| Some(&f.review) == review.as_ref());
+        let revealed = matched_field.is_some_and(|f| f.revealed);
+        let ready = matched_field.is_some_and(|f| !f.input.read(cx).value().is_empty());
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .min_w_0()
+            .child(div().min_w_0().truncate().child(arcade::eyebrow(
+                palette,
+                Tone::Warning,
+                eyebrow_text,
+                cx,
+            )))
+            .child(
+                button("secret-ask-close", "Close")
+                    .ghost()
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.close_secret_request_sheet(window, cx);
+                        cx.notify();
+                    })),
+            );
+
+        let title_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child(secret.label.clone()),
+            )
+            .when_some(secret.env_var.as_ref(), |row, env_var| {
+                row.child(arcade::status_pill(
+                    palette,
+                    Tone::Accent,
+                    env_var.clone(),
+                    cx,
+                ))
+            });
+
+        let mut content = column()
+            .flex_1()
+            .min_w_0()
+            .pl(px(9.))
+            .pr(px(12.))
+            .py(px(12.))
+            .child(header)
+            .child(title_row)
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child(secret.purpose.clone()),
+            );
+
+        if let Some(field_state) = matched_field {
+            let input_entity = field_state.input.clone();
+            let toggle_review = field_state.review.clone();
+            content = content.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(div().flex_1().min_w_0().child(keyboard_on_tap(
+                        Input::new(&input_entity).min_h(px(arcade::TOUCH_TARGET)),
+                        input_entity.read(cx).focus_handle(cx),
+                    )))
+                    .child(
+                        button(
+                            "toggle-secret-visibility",
+                            if revealed { "Hide" } else { "Show" },
+                        )
+                        .disabled(answering)
+                        .on_click(cx.listener(
+                            move |app, _, window, cx| {
+                                if let Some(field) = app
+                                    .secret_field
+                                    .as_mut()
+                                    .filter(|f| f.review == toggle_review)
+                                {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    field.revealed = !field.revealed;
+                                    let masked = !field.revealed;
+                                    field
+                                        .input
+                                        .update(cx, |f, cx| f.set_masked(masked, window, cx));
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                    ),
+            );
+        }
+
+        content = content.child(
+            div()
+                .text_xs()
+                .text_color(rgb(palette.muted))
+                .child(SECRET_PRIVACY_CAPTION),
+        );
+
+        let pane = div()
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .rounded(px(arcade::CARD_RADIUS))
+            .bg(rgb(palette.panel))
+            .border_1()
+            .border_color(rgb(palette.line_strong))
+            .child(arcade::stripe(palette.warning))
+            .child(content);
+
+        let provide_review = review.clone();
+        let decline_review = review.clone();
+        let provide_base = button("provide-secret", "Provide securely")
+            .w_full()
+            .h(px(arcade::PRIMARY_HEIGHT));
+        let provide_btn = if ready && !answering && provide_review.is_some() {
+            arcade::primary_keycap(provide_base, palette)
+        } else {
+            arcade::disabled_keycap(provide_base, palette).disabled(true)
+        }
+        .on_click(cx.listener(move |app, _, window, cx| {
+            if let Some(ref rev) = provide_review {
+                app.submit_secret_request(rev, window, cx);
+            }
+        }));
+
+        let decline_btn = button("decline-secret", "Decline")
+            .w_full()
+            .h(px(arcade::PRIMARY_HEIGHT))
+            .disabled(decline_review.is_none() || answering)
+            .on_click(cx.listener(move |app, _, window, cx| {
+                if let Some(ref rev) = decline_review {
+                    app.decline_secret_request(rev, window, cx);
+                }
+            }));
+
+        let height = window.viewport_size().height.as_f32();
+        let detail_cap = px((height * 0.40).clamp(140., 320.));
+        let detail = div()
+            .id("approval-detail")
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(pane);
+        let decision_buttons = if room.short {
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap_2()
+                .child(div().flex_1().min_w(px(136.)).child(decline_btn))
+                .child(div().flex_1().min_w(px(152.)).child(provide_btn))
+                .into_any_element()
+        } else {
+            column()
+                .gap_2()
+                .child(provide_btn)
+                .child(decline_btn)
+                .into_any_element()
+        };
+        let actions =
+            column()
+                .id("approval-answers")
+                .flex_shrink_0()
+                .gap_2()
+                .child(decision_buttons)
+                .when_some(next_thread, |view, thread| {
+                    view.child(button("next-waiting", "Next waiting").w_full().on_click(
+                        cx.listener(move |app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.open_thread(thread.clone(), window, cx);
+                        }),
+                    ))
+                });
+        let sheet = column().id("approval").min_h_0().gap_2();
+        if room.short {
+            sheet
+                .flex_1()
+                .child(detail.flex_1())
+                .child(actions)
+                .into_any_element()
+        } else {
+            sheet
+                .flex_shrink_1()
+                .max_h(relative(0.60))
+                .child(detail.flex_shrink_1().max_h(detail_cap))
+                .child(actions)
+                .into_any_element()
+        }
+    }
+
     fn approval(
         &self,
         ask: &ox_desk_core::asks::Ask,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let palette = Palette::get(cx);
         let room = self.room(window);
         // In landscape the decisions sit beside the detail; in a short, narrow
@@ -15573,6 +16041,17 @@ impl Mobile {
             })
             .and_then(|next| asks[next].thread.clone())
         });
+        if let Some(secret) = ask.secret_prompt() {
+            return self.secret_approval_sheet(
+                ask,
+                secret,
+                position,
+                total,
+                next_thread,
+                window,
+                cx,
+            );
+        }
         let mut content = column()
             .flex_1()
             .min_w_0()
@@ -15896,12 +16375,14 @@ impl Mobile {
                         .h_full()
                         .overflow_y_scroll(),
                 )
+                .into_any_element()
         } else {
             sheet
                 .max_h(relative(if room.short { 1. } else { 0.55 }))
                 .overflow_y_scroll()
                 .child(detail.when(!room.short, |detail| detail.max_h(detail_cap)))
                 .child(answers)
+                .into_any_element()
         }
     }
 

@@ -72,6 +72,8 @@
 //! ```
 #![allow(dead_code)]
 
+#[path = "../src/acp_profiles.rs"]
+mod acp_profiles;
 #[path = "../src/catalog.rs"]
 mod catalog;
 #[path = "../src/provider.rs"]

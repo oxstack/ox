@@ -992,10 +992,14 @@ impl CodeoxConfig {
         }
     }
 
-    /// A host operator can configure previews before ever configuring an API provider.
-    /// Every other existing document still goes through normal registry validation.
+    /// A host operator can configure previews or `[acp.<name>]` profiles before ever
+    /// configuring an API provider. Every other existing document still goes through
+    /// normal registry validation.
     pub fn host_only(table: &toml_edit::Table) -> bool {
-        table.len() == 1 && table.get("host").is_some_and(Item::is_table_like)
+        !table.is_empty()
+            && table
+                .iter()
+                .all(|(k, v)| matches!(k, "host" | "acp") && v.is_table_like())
     }
 
     pub fn registry_present(path: &Path) -> Result<bool, RelayError> {
@@ -1011,6 +1015,7 @@ impl CodeoxConfig {
 
     pub fn from_optional_str(raw: &str) -> Result<Option<Self>, RelayError> {
         let document = Document::parse(raw).map_err(|_| "could not parse codeox.toml")?;
+        crate::acp_profiles::parse_from_document(&document)?;
         if Self::host_only(document.as_table()) {
             return Ok(None);
         }

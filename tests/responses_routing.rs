@@ -8,6 +8,8 @@
 //! binary-only target with no library surface to link an integration test to.
 #![allow(dead_code)]
 
+#[path = "../src/acp_profiles.rs"]
+mod acp_profiles;
 #[path = "../src/catalog.rs"]
 mod catalog;
 #[path = "../src/provider.rs"]

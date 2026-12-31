@@ -1862,6 +1862,7 @@ mod tests {
             questions: vec![],
             held_for_parent: false,
             lock_screen: None,
+            secret: None,
         };
         let timeline = Timeline {
             items: vec![TimelineItem {

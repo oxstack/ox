@@ -103,7 +103,7 @@ for source in app.rglob("*.rs"):
         raise SystemExit(f"{relative} must edit provider settings through OX")
 
 runtime_ports = {
-    "links/antigravity.rs", "links/codex.rs", "links/claude.rs",
+    "links/acp.rs", "links/antigravity.rs", "links/codex.rs", "links/claude.rs",
     "ports/ox.rs", "native_catalog.rs", "codex/installed.rs",
 }
 for source in (desktop / "ox-desk-core/src").rglob("*.rs"):

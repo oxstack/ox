@@ -27,25 +27,71 @@ fn dimensions(prefix: &[u8]) -> Option<(u32, u32)> {
 }
 
 impl WorkspacePng {
+    /// Validate that `bytes` is a non-empty static PNG image within `max_bytes`
+    /// with valid PNG signature, IHDR dimensions, IDAT payload, and IEND trailer.
+    pub fn validate_attachment(bytes: &[u8], max_bytes: usize) -> Result<(u32, u32), &'static str> {
+        if bytes.is_empty() {
+            return Err("Screenshot file is empty.");
+        }
+        if bytes.len() > max_bytes {
+            return Err("Choose up to 10 attachments totaling 24 MiB or less.");
+        }
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+            return Err("Screenshot is not a valid PNG image.");
+        }
+        let width = u32::from_be_bytes(
+            bytes
+                .get(16..20)
+                .and_then(|s| s.try_into().ok())
+                .ok_or("Screenshot has an incomplete PNG header.")?,
+        );
+        let height = u32::from_be_bytes(
+            bytes
+                .get(20..24)
+                .and_then(|s| s.try_into().ok())
+                .ok_or("Screenshot has an incomplete PNG header.")?,
+        );
+        let pixels = u64::from(width) * u64::from(height);
+        if width == 0 || height == 0 || width > 8192 || height > 8192 || pixels > 8192 * 8192 {
+            return Err("Screenshot PNG dimensions are out of bounds.");
+        }
+        let mut chunks = bytes
+            .get(33..)
+            .ok_or("Screenshot PNG is truncated before image data.")?;
+        let mut has_data = false;
+        loop {
+            let length = u32::from_be_bytes(
+                chunks
+                    .get(..4)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or("Screenshot PNG has a truncated chunk header.")?,
+            ) as usize;
+            let kind = chunks
+                .get(4..8)
+                .ok_or("Screenshot PNG has a truncated chunk type.")?;
+            let step = length
+                .checked_add(12)
+                .ok_or("Screenshot PNG chunk length overflowed.")?;
+            chunks = chunks
+                .get(step..)
+                .ok_or("Screenshot PNG chunk extends past end of file.")?;
+            match kind {
+                b"acTL" | b"IHDR" => return Err("Screenshot must be a single static PNG image."),
+                b"IDAT" => has_data |= length != 0,
+                b"IEND" if length == 0 && chunks.is_empty() && has_data => break,
+                b"IEND" => return Err("Screenshot PNG has trailing bytes or missing image data."),
+                _ => {}
+            }
+        }
+        Ok((width, height))
+    }
+
     pub fn from_bytes(bytes: Vec<u8>) -> Option<Self> {
         if bytes.len() > MAX_BYTES {
             return None;
         }
         let dimensions = dimensions(&bytes)?;
-        let mut chunks = bytes.get(33..)?; // signature and IHDR
-        let mut has_data = false;
-        loop {
-            let length = u32::from_be_bytes(chunks.get(..4)?.try_into().ok()?) as usize;
-            let kind = chunks.get(4..8)?;
-            chunks = chunks.get(length.checked_add(12)?..)?;
-            match kind {
-                b"acTL" | b"IHDR" => return None,
-                b"IDAT" => has_data |= length != 0,
-                b"IEND" if length == 0 && chunks.is_empty() && has_data => break,
-                b"IEND" => return None,
-                _ => {}
-            }
-        }
+        let _ = Self::validate_attachment(&bytes, MAX_BYTES).ok()?;
         Some(Self { bytes, dimensions })
     }
 
@@ -76,6 +122,10 @@ impl WorkspacePng {
 
     pub fn dimensions(&self) -> (u32, u32) {
         self.dimensions
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
     }
 
     pub fn into_bytes(self) -> Vec<u8> {

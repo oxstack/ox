@@ -650,6 +650,7 @@ pub(super) fn asks(
                 questions: Vec::new(),
                 held_for_parent: false,
                 lock_screen: None,
+                secret: None,
             };
             match ask {
                 NativeAsk::Permission(ask) => {

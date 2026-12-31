@@ -242,11 +242,14 @@ impl HostLink {
                 Some("read_thread" | "list_hosts" | "routine" | "host_shell")
             )
         });
+        let secret_request = call.as_ref().is_some_and(|c| c["op"] == "request_secret");
         let linked_routine = call
             .as_ref()
             .is_some_and(|c| c["op"] == "routine" && !c["host"].is_null());
         let routine = call.as_ref().is_some_and(|c| c["op"] == "routine");
-        let wait = Duration::from_secs(if linked_routine {
+        let wait = Duration::from_secs(if secret_request {
+            115
+        } else if linked_routine {
             85
         } else if start.is_some() {
             80
@@ -344,7 +347,7 @@ impl HostLink {
                 let mut buf = Vec::new();
                 let has_verified_level = caller.get("verified_level").is_some();
                 let mut frame = frame;
-                if placement || explicit_parent || routine || has_verified_level {
+                if placement || explicit_parent || routine || secret_request || has_verified_level {
                     let hello = read_bounded_line(&mut reader, &mut buf, deadline)
                         .map_err(|e| e.to_string())?;
                     if !hello {
@@ -362,6 +365,9 @@ impl HostLink {
                             .as_array()
                             .is_some_and(|caps| caps.iter().any(|c| c == capability))
                     };
+                    if secret_request && !supports("secret_request") {
+                        return Err("Update the OX session host to request secrets securely.".into());
+                    }
                     if routine && !supports("routines") {
                         return Err("Update the OX session host to manage routines.".into());
                     }

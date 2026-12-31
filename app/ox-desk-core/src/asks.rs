@@ -46,6 +46,134 @@ pub struct Choice {
     pub description: String,
 }
 
+pub const SECRET_REQUEST_PREFIX: &str = "ox-secret-";
+pub const DEFAULT_SECRET_TTL_SECONDS: u64 = 900;
+pub const MAX_SECRET_BYTES: usize = 64 * 1024;
+
+/// Validate an optional environment variable hint (`[A-Z0-9_]+`, 1..=128 bytes).
+pub fn valid_secret_env_var(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Metadata displayed on Desktop and Mobile for a pending `request_ox_secret` ask.
+/// Never carries a secret value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SecretPrompt {
+    pub label: String,
+    pub purpose: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_var: Option<String>,
+    /// Seconds before the host overwrites and unlinks the `0600` temp file (`0` = session lifetime).
+    pub ttl_seconds: u64,
+}
+
+/// Redacted secret buffer whose `Debug` output never reveals its bytes and whose
+/// backing storage is overwritten with volatile zeros on `zeroize()` and `Drop`.
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Overwrite the in-memory UTF-8 byte buffer with zeros before clearing it.
+    pub fn zeroize(&mut self) {
+        // SAFETY: clearing and writing zero bytes preserves valid UTF-8 invariants.
+        let bytes = unsafe { self.0.as_mut_vec() };
+        zeroize_byte_vec(bytes);
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("\"[REDACTED]\"")
+    }
+}
+
+/// Overwrite every allocated byte of `bytes` with volatile zeros and clear its length.
+pub fn zeroize_byte_vec(bytes: &mut Vec<u8>) {
+    bytes.clear();
+    let cap = bytes.capacity();
+    let ptr = bytes.as_mut_ptr();
+    for idx in 0..cap {
+        // SAFETY: `ptr` spans the vector's owned heap allocation `0..cap`.
+        unsafe {
+            std::ptr::write_volatile(ptr.add(idx), 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Byte buffer whose backing allocation is volatile-zeroed whenever cleared or dropped.
+#[derive(Default)]
+pub struct ZeroizingBytes(pub Vec<u8>);
+
+impl ZeroizingBytes {
+    pub fn clear_and_zeroize(&mut self) {
+        zeroize_byte_vec(&mut self.0);
+    }
+}
+
+impl std::ops::Deref for ZeroizingBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ZeroizingBytes {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        zeroize_byte_vec(&mut self.0);
+    }
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for SecretString {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        <String as schemars::JsonSchema>::schema_name()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        <String as schemars::JsonSchema>::json_schema(generator)
+    }
+}
+
 pub fn choice_selected(value: &str, label: &str, multi_select: bool) -> bool {
     if multi_select {
         value.split(", ").any(|choice| choice == label)
@@ -267,12 +395,17 @@ pub struct Ask {
     pub(crate) decisions: Vec<Decision>,
     /// The exact stock allow-once/deny pair the host proved, if any.
     pub(crate) lock_screen: Option<LockScreenDecisions>,
+    /// Present when this ask requests a masked secret via `request_ox_secret`.
+    pub secret: Option<Box<SecretPrompt>>,
 }
 /// Request-id prefix of the approval the host raises for a worker that waits
 /// for YOLO acceptance on its parent session (see the host's yolo module).
 pub const YOLO_REQUEST_PREFIX: &str = "ox-yolo-";
 
 impl Ask {
+    pub fn secret_prompt(&self) -> Option<&SecretPrompt> {
+        self.secret.as_deref()
+    }
     pub fn decisions(&self) -> &[Decision] {
         &self.decisions
     }
