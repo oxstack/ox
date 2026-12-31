@@ -6,7 +6,7 @@ use ox_desk_core::mentions::{ImageInput, MAX_UPLOAD_BYTES};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -287,17 +287,30 @@ impl Storage {
             return Err(invalid());
         }
         let mut keep = HashSet::new();
-        let existing: HashSet<_> = index
+        // Keep the immutable prompt, blobs and unknown fields when only the
+        // receipt changes for an existing request.
+        let mut updated = false;
+        let existing: HashMap<_, _> = index
             .entries
             .iter()
-            .filter(|e| &e.scope == scope)
-            .filter_map(Entry::request)
+            .enumerate()
+            .filter(|(_, e)| &e.scope == scope)
+            .filter_map(|(i, e)| Some((e.request()?.to_owned(), i)))
             .collect();
         let mut additions = Vec::new();
         for send in sends {
             let Some(outbox) = &send.outbox else { continue };
             let id = outbox.request.as_str();
-            if !keep.insert(id) || existing.contains(id) {
+            if !keep.insert(id) {
+                continue;
+            }
+            if let Some(&i) = existing.get(id) {
+                if let Some(error) = outbox.rejection.as_deref()
+                    && index.entries[i].send["outbox"]["rejection"].as_str() != Some(error)
+                {
+                    index.entries[i].send["outbox"]["rejection"] = error.into();
+                    updated = true;
+                }
                 continue;
             }
             let mut send = send.clone();
@@ -314,7 +327,7 @@ impl Storage {
                 extra: Extra::new(),
             });
         }
-        if !additions.is_empty() {
+        if updated || !additions.is_empty() {
             let before = index.entries.len();
             index.entries.extend(additions);
             if let Err(error) = self.write(&index) {

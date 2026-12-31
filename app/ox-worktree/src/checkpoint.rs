@@ -5,9 +5,49 @@ use std::{
     time::{Duration, Instant},
 };
 
+const FILE_LIMIT: &str = "OX_CHECKPOINT_MAX_FILE_BYTES";
+const TOTAL_LIMIT: &str = "OX_CHECKPOINT_MAX_TOTAL_BYTES";
+
+/// Dirty file budgets in bytes. Zero disables the corresponding budget.
+#[derive(Clone, Copy)]
+pub struct CheckpointLimits {
+    pub max_file_bytes: u64,
+    pub max_total_bytes: u64,
+}
+
+impl Default for CheckpointLimits {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: 8 * 1024 * 1024,
+            max_total_bytes: 32 * 1024 * 1024,
+        }
+    }
+}
+
+impl CheckpointLimits {
+    pub fn from_env() -> Self {
+        let defaults = Self::default();
+        let bytes = |key: &str| std::env::var(key).ok()?.parse::<u64>().ok();
+        Self {
+            max_file_bytes: bytes(FILE_LIMIT).unwrap_or(defaults.max_file_bytes),
+            max_total_bytes: bytes(TOTAL_LIMIT).unwrap_or(defaults.max_total_bytes),
+        }
+    }
+
+    fn check(size: u64, limit: u64, key: &str) -> io::Result<()> {
+        if limit != 0 && size > limit {
+            return Err(io::Error::other(format!(
+                "Checkpoint capture exceeds {key} ({size} > {limit} bytes). Increase it or set {key}=0 on the host for unlimited capture."
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Checkout<'a> {
     pub root: &'a Path,
+    pub limits: CheckpointLimits,
     pub index: &'a Path,
     pub deadline: Instant,
     pub run: Runner,
@@ -71,7 +111,7 @@ impl Checkout<'_> {
                 dirty: false,
             });
         }
-        let mut total = 0;
+        let mut total = 0u64;
         let mut names = Vec::new();
         for entry in status.split_terminator('\0') {
             let name = entry
@@ -85,15 +125,14 @@ impl Checkout<'_> {
             let path = self.path(name)?;
             match fs::symlink_metadata(&path) {
                 Ok(meta) => {
-                    if !meta.is_file()
-                        || meta.len() > 8 * 1024 * 1024
-                        || total + meta.len() > 32 * 1024 * 1024
-                    {
+                    if !meta.is_file() {
                         return Err(io::Error::other(
-                            "Checkpoint exceeds capture limits or includes a nested checkout",
+                            "Checkpoint includes a nested checkout or unsupported file",
                         ));
                     }
-                    total += meta.len();
+                    CheckpointLimits::check(meta.len(), self.limits.max_file_bytes, FILE_LIMIT)?;
+                    total = total.saturating_add(meta.len());
+                    CheckpointLimits::check(total, self.limits.max_total_bytes, TOTAL_LIMIT)?;
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),

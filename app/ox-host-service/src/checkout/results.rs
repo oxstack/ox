@@ -855,8 +855,17 @@ pub fn checkpoint_git(
     timeout: std::time::Duration,
 ) -> io::Result<Vec<u8>> {
     let mut cmd = super::git(repo);
+    // Status compares with the snapshot index, and restore uses it to
+    // remove captured additions. A fork must initialize its own index.
+    if matches!(
+        args.first(),
+        Some(&("read-tree" | "status" | "add" | "write-tree" | "restore"))
+    ) {
+        cmd.env("GIT_INDEX_FILE", index);
+    } else {
+        cmd.env_remove("GIT_INDEX_FILE");
+    }
     cmd.args(["-c", "commit.gpgsign=false"])
-        .env("GIT_INDEX_FILE", index)
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GIT_AUTHOR_NAME", "OX")
         .env("GIT_AUTHOR_EMAIL", "checkpoint@localhost")

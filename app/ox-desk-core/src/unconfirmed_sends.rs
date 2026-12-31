@@ -164,6 +164,7 @@ mod tests {
         let mut file = UnconfirmedFile::load(&path, "one").unwrap();
         let mut item = send("pending");
         item.outbox = Some(crate::store::replica::Outbox {
+            rejection: None,
             request: "outbox-a".into(),
             prompt: Default::default(),
         });

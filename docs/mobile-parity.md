@@ -57,8 +57,15 @@ client. This preference defaults to off.
 The owning host advertises `turn_checkpoints` for sessions with saved turns.
 Git repositories need a committed HEAD and an open project at the repository
 root. Snapshots respect Git ignores and skip linked worktrees. A protected
-path, changed symlink, unsupported file type, file over 8 MiB, changes over
-32 MiB or Git timeout can leave a turn without a checkpoint. The host keeps
+path, changed symlink, unsupported file type or Git timeout can leave a turn
+without a checkpoint. By default the host captures up to 8 MiB per dirty file
+and 32 MiB total. Set `OX_CHECKPOINT_MAX_FILE_BYTES` and
+`OX_CHECKPOINT_MAX_TOTAL_BYTES` in the host environment before starting OX
+to change these budgets for turn snapshots, inspection and pre-rewind safety
+copies. Set either to `0` to disable that limit. Larger captures can consume
+more disk space in the Git object store.
+
+The host keeps
 32 entries per session including safety copies, using hidden Git refs under
 `refs/ox/checkpoints/` and a separate `turn-checkpoints-v1.json` per session.
 Codex can fork at the turn boundary or roll back a fork when its protocol
@@ -81,7 +88,10 @@ checks the action receipt before dispatch. **Cancel retry** stops a pending
 offline retry. It cannot retract a message already delivered. If the host
 epoch changes or the owner lacks deduplication, check the thread and queue
 for the message first. **Delivery uncertain** offers a manual retry or
-**Dismiss** to keep the draft editable.
+**Dismiss** to keep the draft editable. If the host rejects a replay after
+you change the draft, the outbox shows the error and keeps the original
+follow-up, context and attachments. Use **Retry queue** when a turn is running
+or **Dismiss** to remove the saved follow-up.
 
 ## The table
 

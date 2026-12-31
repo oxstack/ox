@@ -14758,7 +14758,9 @@ impl Mobile {
                             "Outbox {count} - {}",
                             if uncertain {
                                 if queued {
-                                    "Follow-up delivery uncertain"
+                                    store
+                                        .and_then(|s| s.queue_rejection(owner))
+                                        .unwrap_or("Follow-up delivery uncertain")
                                 } else {
                                     "Delivery uncertain"
                                 }

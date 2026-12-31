@@ -1,7 +1,7 @@
 //! Only the session owner resolves an opaque turn ID to a local ref.
 use super::*;
 use ox_desk_core::host_protocol::{CheckpointOperation, Scope, SessionView};
-use ox_worktree::checkpoint::Checkout;
+use ox_worktree::checkpoint::{Checkout, CheckpointLimits};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -64,6 +64,7 @@ fn checkout<T>(
     let temp = tempfile::tempdir()?;
     operation(&Checkout {
         root,
+        limits: CheckpointLimits::from_env(),
         index: &temp.path().join("index"),
         deadline: Instant::now() + Duration::from_secs(5),
         run: results::checkpoint_git,
@@ -423,6 +424,53 @@ mod tests {
         String::from_utf8(out.stdout).unwrap().trim().into()
     }
     #[test]
+    fn large_dirty_file_can_be_captured_and_restored_with_custom_budgets() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().canonicalize().unwrap();
+        command(&repo, &["init", "-b", "main"]);
+        command(
+            &repo,
+            &[
+                "-c",
+                "user.name=Tests",
+                "-c",
+                "user.email=tests@example.org",
+                "commit",
+                "--no-gpg-sign",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        );
+        let asset = repo.join("asset");
+        let bytes = vec![42u8; 8 * 1024 * 1024 + 1];
+        fs::write(&asset, &bytes).unwrap();
+        checkout(&repo, &GitDiffPolicy::default(), |g| {
+            let mut git = Checkout {
+                limits: CheckpointLimits::default(),
+                ..*g
+            };
+            let error = git.snapshot().err().unwrap().to_string();
+            assert!(error.contains("OX_CHECKPOINT_MAX_FILE_BYTES=0"), "{error}");
+            git.limits = CheckpointLimits {
+                max_file_bytes: 0,
+                max_total_bytes: bytes.len() as u64 - 1,
+            };
+            let error = git.snapshot().err().unwrap().to_string();
+            assert!(error.contains("OX_CHECKPOINT_MAX_TOTAL_BYTES=0"), "{error}");
+            git.limits.max_total_bytes = 0;
+            let target = git.snapshot()?;
+            fs::write(&asset, vec![43u8; bytes.len()])?;
+            git.limits.max_file_bytes = bytes.len() as u64;
+            let safety = git.snapshot()?;
+            git.restore(&safety.oid, &target.oid, "test safety")?;
+            assert_eq!(fs::read(&asset)?, bytes);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn snapshot_fork_and_restore_preserve_branch_index_and_ignored_files() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -533,6 +581,7 @@ mod tests {
             "before"
         );
         assert!(!fork.join("ignored").exists());
+        assert_eq!(command(&fork, &["status", "--short"]), "");
         let mut restore = |allow_shared| {
             history.apply(
                 &scope,

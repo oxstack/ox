@@ -878,6 +878,7 @@ mod tests {
         let mut send = sent(&format!("follow up {n}"));
         send.attachments = images.len();
         send.outbox = Some(Outbox {
+            rejection: None,
             request: format!("outbox-epoch-{n:016x}"),
             prompt: QueuedPrompt {
                 id: format!("queue-{n}"),
@@ -943,6 +944,8 @@ mod tests {
         }
         let next = DraftStorage::open_in(dir.path(), A, "one").unwrap();
         assert_eq!(next.restore(&scope).2, [full, other.clone()]);
+        let mut other = other;
+        other.outbox.as_mut().unwrap().rejection = Some("Turn ended".into());
         // Host ack removes only the PNG. Dismissing the second send releases the PDF.
         next.replace_scope(&scope, [], [], [other.clone()]).unwrap();
         assert_eq!(fs::read_dir(&blobs).unwrap().count(), 1);

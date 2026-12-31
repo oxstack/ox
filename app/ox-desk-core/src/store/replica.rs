@@ -154,6 +154,9 @@ pub struct UnconfirmedSend {
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Outbox {
+    /// A negative receipt requires explicit retry, even after relaunch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<String>,
     pub request: String,
     /// A nonempty prompt ID identifies a follow-up.
     pub prompt: crate::mentions::QueuedPrompt,
@@ -161,6 +164,7 @@ pub struct Outbox {
 impl Outbox {
     fn record(request: &str, prompt: crate::mentions::QueuedPrompt) -> Option<Self> {
         (request.starts_with("outbox-") || request.starts_with("uncertain-")).then(|| Self {
+            rejection: None,
             request: request.into(),
             prompt,
         })
@@ -178,6 +182,7 @@ enum QueueReceipt {
 }
 
 struct Unconfirmed {
+    rejection: Option<String>,
     request: String,
     owner: Option<String>,
     text: String,
@@ -702,6 +707,7 @@ impl Store {
             None => self.drafts.get(&record.thread)?.payload(),
         };
         record.outbox = Some(Outbox {
+            rejection: None,
             request: request.clone(),
             prompt,
         });
@@ -856,6 +862,7 @@ impl Store {
                     seen: *seen,
                     after: after.clone(),
                     outbox: Some(Outbox {
+                        rejection: None,
                         request: request.clone(),
                         prompt: prompt.clone(),
                     }),
@@ -881,7 +888,11 @@ impl Store {
                     .queued
                     .clone()
                     .or_else(|| sent.composer_copy(self).map(|d| d.payload()))
-                    .and_then(|p| Outbox::record(&sent.request, p)),
+                    .and_then(|p| Outbox::record(&sent.request, p))
+                    .map(|mut record| {
+                        record.rejection.clone_from(&sent.rejection);
+                        record
+                    }),
                 thread: sent.owner.clone(),
                 text: sent.text.clone(),
                 attachments: sent.images.len(),
@@ -911,14 +922,21 @@ impl Store {
         };
         for (index, send) in kept.into_iter().enumerate() {
             let complete = send.outbox.is_some();
-            let Outbox { request, prompt } = send.outbox.unwrap_or_else(|| Outbox {
+            let Outbox {
+                request,
+                prompt,
+                rejection,
+            } = send.outbox.unwrap_or_else(|| Outbox {
+                rejection: None,
                 request: format!("restored-{index}"),
                 prompt: crate::mentions::QueuedPrompt {
                     text: send.text.clone(),
                     ..Default::default()
                 },
             });
-            if prompt.id.is_empty() || !self.drafts.contains_key(&send.thread) {
+            if rejection.is_none()
+                && (prompt.id.is_empty() || !self.drafts.contains_key(&send.thread))
+            {
                 let mut draft =
                     compose::Draft::with_input(prompt.text.clone(), prompt.attachments.clone());
                 draft.contexts = prompt.contexts.clone();
@@ -934,11 +952,23 @@ impl Store {
                     images: prompt.attachments.clone(),
                     seen: send.seen,
                     after: send.after,
+                    rejection,
                     queued: (!prompt.id.is_empty()).then_some(prompt),
                 });
             }
         }
-        self.returned_unconfirmed(notice);
+        if let Some(error) = self
+            .remote()
+            .unwrap()
+            .unconfirmed
+            .iter()
+            .find_map(|u| u.rejection.clone())
+        {
+            self.notice = Some(error);
+            self.changed.mark(Changed::NOTICE);
+        } else {
+            self.returned_unconfirmed(notice);
+        }
         self.changed.mark(Changed::DRAFT);
     }
 
@@ -1687,8 +1717,33 @@ impl Store {
                     self.changed.mark(Changed::GIT_DIFF);
                     return Ok(());
                 }
-                if let Some(key) = &id {
-                    self.remote_mut().queue_receipts.remove(key);
+                if let Some(key) = &id
+                    && let Some((
+                        thread,
+                        QueueReceipt::Enqueue {
+                            prompt,
+                            seen,
+                            after,
+                        },
+                    )) = self.remote_mut().queue_receipts.remove(key)
+                    && (key.starts_with("outbox-") || key.starts_with("uncertain-"))
+                    && !self.drafts.get(&Some(thread.clone())).is_some_and(|d| {
+                        d.text == prompt.text
+                            && d.images == prompt.attachments
+                            && d.contexts == prompt.contexts
+                    })
+                {
+                    self.remote_mut().unconfirmed.push(Unconfirmed {
+                        request: key.clone(),
+                        owner: Some(thread),
+                        text: crate::mentions::attributed(&prompt.text, &prompt.contexts),
+                        images: prompt.attachments.clone(),
+                        seen,
+                        after,
+                        queued: Some(prompt),
+                        rejection: Some(message.clone()),
+                    });
+                    self.changed.mark(Changed::DRAFT);
                 }
                 if let Some(id) = &id {
                     self.page_answered(id);
@@ -1793,6 +1848,7 @@ impl Store {
                 images,
                 seen: input.seen,
                 after: input.after,
+                rejection: None,
                 queued: None,
             });
         }
@@ -1818,6 +1874,7 @@ impl Store {
                 images: prompt.attachments.clone(),
                 seen,
                 after,
+                rejection: None,
                 queued: Some(prompt),
             });
         }
@@ -1874,6 +1931,14 @@ impl Store {
             returned.is_some_and(|u| u.queued.is_some()),
         ))
     }
+    pub fn queue_rejection(&self, owner: Option<&str>) -> Option<&str> {
+        self.remote()?
+            .unconfirmed
+            .iter()
+            .find(|u| u.owner.as_deref() == owner && u.queued.is_some())?
+            .rejection
+            .as_deref()
+    }
     pub fn returned_queue(&self, owner: &str) -> Option<Action> {
         self.remote()?
             .unconfirmed
@@ -1917,6 +1982,11 @@ impl Store {
     fn reconcile_unconfirmed(&mut self) {
         let waiting = std::mem::take(&mut self.remote_mut().unconfirmed);
         for u in waiting {
+            // A rejected send cannot be confirmed by a later, identical message.
+            if u.rejection.is_some() {
+                self.remote_mut().unconfirmed.push(u);
+                continue;
+            }
             let queued_draft = u.queued.as_ref().map(queued_draft);
             let Some(draft) = queued_draft.as_ref().or_else(|| u.composer_copy(self)) else {
                 continue;
@@ -3405,30 +3475,32 @@ mod local_command_tests {
         s.apply_host(Server::Ack { id: "edit".into() }).unwrap();
         assert!(s.draft(owner).is_empty() && s.contexts(owner).len() == 1);
     }
-    #[test]
-    fn mobile_outbox_relaunch_preserves_queue_payload_and_reuses_only_negotiated_ids() {
+    fn outbox_replica(
+        epoch: &str,
+        enabled: bool,
+    ) -> (Store, std::sync::mpsc::Receiver<(String, Action)>) {
         use crate::host_protocol::{Cursor, OUTBOX_DEDUPE, PROMPT_QUEUE_CAPABILITY};
-        let replica = |epoch: &str, enabled: bool| {
-            let mut s = Store::remote_client(profile(), |_, _| panic!("fresh ID"));
-            s.set_outbox_dedupe(enabled);
-            s.remote_mut().resume.applied = Some(Cursor {
-                epoch: epoch.into(),
-                seq: 1,
-            });
-            s.state = Connection::Ready;
-            s.remote_mut().caps.insert(
-                "t".into(),
-                vec![PROMPT_QUEUE_CAPABILITY.into(), OUTBOX_DEDUPE.into()],
-            );
-            s.transcripts.entry("t".into()).or_default().active_turn = Some("running".into());
-            let (tx, rx) = std::sync::mpsc::channel();
-            s.remote_mut().outbox_writer = Some(Box::new(move |id, action| {
-                tx.send((id, action)).unwrap();
-                Ok(())
-            }));
-            (s, rx)
-        };
-        let (mut s, rx) = replica("a", true);
+
+        let mut s = Store::remote_client(profile(), |_, _| panic!("fresh ID"));
+        s.set_outbox_dedupe(enabled);
+        s.remote_mut().resume.applied = Some(Cursor {
+            epoch: epoch.into(),
+            seq: 1,
+        });
+        s.state = Connection::Ready;
+        s.remote_mut().caps.insert(
+            "t".into(),
+            vec![PROMPT_QUEUE_CAPABILITY.into(), OUTBOX_DEDUPE.into()],
+        );
+        s.transcripts.entry("t".into()).or_default().active_turn = Some("running".into());
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.remote_mut().outbox_writer = Some(Box::new(move |id, action| {
+            tx.send((id, action)).unwrap();
+            Ok(())
+        }));
+        (s, rx)
+    }
+    fn follow_up(s: &mut Store) -> crate::mentions::QueuedPrompt {
         s.edit(Some("t"), "follow up".into());
         let d = s.drafts.get_mut(&Some("t".into())).unwrap();
         d.contexts
@@ -3441,11 +3513,63 @@ mod local_command_tests {
             data: "YWJj".into(),
         });
         let q = d.payload();
-        let q = crate::mentions::QueuedPrompt {
+        crate::mentions::QueuedPrompt {
             id: "q1".into(),
             created_at: 123,
             ..q
+        }
+    }
+
+    #[test]
+    fn rejected_queue_replay_keeps_payload_and_newer_draft() {
+        // The running turn ends between local replay and host processing.
+        let (mut offline, _) = outbox_replica("a", true);
+        offline.state = Connection::Closed("offline".into());
+        let q = follow_up(&mut offline);
+        let before = offline
+            .prepare_outbox(Some("t"), 42, Some(q.clone()))
+            .unwrap();
+        offline.hold_offline(Some("t"), Some(q.clone()));
+        offline.drafts.insert(
+            Some("t".into()),
+            compose::Draft::with_input("new draft".into(), vec![]),
+        );
+        let (mut next, rx) = outbox_replica("a", true);
+        next.recover_replica(&mut offline);
+        next.reconcile_unconfirmed();
+        let (key, Action::QueuePrompt(_, sent)) = rx.try_recv().unwrap() else {
+            panic!()
         };
+        assert_eq!(sent, q);
+        assert_eq!(key, before.outbox.as_ref().unwrap().request);
+        next.transcripts.get_mut("t").unwrap().active_turn = None;
+        next.apply_host(Server::Error {
+            id: Some(key),
+            message: "Turn ended".into(),
+        })
+        .unwrap();
+        next.reconcile_unconfirmed();
+        assert_eq!(next.notice(), Some("Turn ended"));
+        assert_eq!(next.draft(Some("t")), "new draft");
+        assert_eq!(next.outbox_status(Some("t")), Some((1, true, true)));
+        assert!(matches!(next.returned_queue("t"), Some(Action::QueuePrompt(_, p)) if p == q));
+        let mut rejected = before;
+        rejected.outbox.as_mut().unwrap().rejection = Some("Turn ended".into());
+        assert_eq!(next.unconfirmed_sends(), [rejected.clone()]);
+        let (mut restarted, rx) = outbox_replica("a", true);
+        restarted.restore_unconfirmed_sends(vec![rejected]);
+        restarted.reconcile_unconfirmed();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(restarted.queue_rejection(Some("t")), Some("Turn ended"));
+        assert!(matches!(restarted.returned_queue("t"), Some(Action::QueuePrompt(_, p)) if p == q));
+        restarted.dismiss_returned(Some("t"));
+        assert!(restarted.unconfirmed_sends().is_empty());
+    }
+
+    #[test]
+    fn mobile_outbox_relaunch_preserves_queue_payload_and_reuses_only_negotiated_ids() {
+        let (mut s, rx) = outbox_replica("a", true);
+        let q = follow_up(&mut s);
         let before = s.prepare_outbox(Some("t"), 42, Some(q.clone())).unwrap();
         s.dispatch(Action::QueuePrompt("t".into(), q.clone()))
             .unwrap();
@@ -3453,12 +3577,12 @@ mod local_command_tests {
         assert_eq!(s.unconfirmed_sends(), std::slice::from_ref(&before));
         assert!(s.unsent_drafts().is_empty());
         for edit in ["", "different draft"] {
-            let (mut old, _) = replica("a", true);
+            let (mut old, _) = outbox_replica("a", true);
             old.edit(Some("t"), "follow up".into());
             old.prepare_outbox(Some("t"), 42, Some(q.clone())).unwrap();
             old.hold_offline(Some("t"), Some(q.clone()));
             old.edit(Some("t"), edit.into());
-            let (mut next, rx) = replica("a", true);
+            let (mut next, rx) = outbox_replica("a", true);
             next.recover_replica(&mut old);
             assert_eq!(next.unconfirmed_sends(), std::slice::from_ref(&before));
             assert!(matches!(next.returned_queue("t"),Some(Action::QueuePrompt(_,p)) if p==q));
@@ -3476,7 +3600,7 @@ mod local_command_tests {
             assert!(next.unconfirmed_sends().is_empty());
         }
         for (epoch, enabled) in [("a", false), ("b", true), ("a", true)] {
-            let (mut next, rx) = replica(epoch, enabled);
+            let (mut next, rx) = outbox_replica(epoch, enabled);
             next.restore_unconfirmed_sends(
                 serde_json::from_slice(&serde_json::to_vec(&[&before]).unwrap()).unwrap(),
             );
@@ -3987,6 +4111,7 @@ mod local_command_tests {
             images: vec![],
             seen: 0,
             after: None,
+            rejection: None,
             queued: None,
         });
         let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
@@ -4058,6 +4183,7 @@ mod local_command_tests {
                 turn: "last".into(),
                 item: "last".into(),
             }),
+            rejection: None,
             queued: None,
         });
         let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
