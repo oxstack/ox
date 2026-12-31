@@ -20,9 +20,12 @@ use ox_desk_core::{
     runtime::RequestId,
 };
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        io::AsRawFd,
+    },
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -31,6 +34,9 @@ pub(crate) const OPERATOR_SECRET_WAIT: Duration = Duration::from_secs(105);
 const MAX_LABEL_CHARS: usize = 120;
 const MAX_PURPOSE_CHARS: usize = 500;
 const VAULT_DIR_NAME: &str = "secrets-tmp";
+const LIFECYCLE_LOCK_NAME: &str = ".lifecycle.lock";
+const VAULT_LOCK_NAME: &str = ".vault.lock";
+const GEN_DIR_PREFIX: &str = "gen-";
 
 pub(crate) fn request_id(job: u64) -> RequestId {
     RequestId::Text(format!("{SECRET_REQUEST_PREFIX}{job}"))
@@ -75,19 +81,110 @@ struct ActiveSecret {
     path: PathBuf,
     scope: Scope,
     session: String,
+    had_live_session: bool,
     expires_at: Option<Instant>,
 }
 
-/// In-memory vault owning the `0700` host-private temp directory and tracking
-/// active `0600` secret files without persisting any state to disk.
+/// In-memory vault owning a generation-scoped `0700` host-private temp directory
+/// protected by an exclusive `flock` lockfile, tracking active `0600` secret files
+/// without persisting any secret metadata to disk.
 pub(crate) struct SecretVault {
+    base_dir: PathBuf,
     dir: PathBuf,
+    lock: Option<File>,
     active: Vec<ActiveSecret>,
 }
 
 fn current_uid() -> u32 {
     // SAFETY: `geteuid` has no preconditions and reads the effective UID.
     unsafe { libc::geteuid() }
+}
+
+fn flock_exclusive_blocking(file: &File) -> io::Result<()> {
+    loop {
+        // SAFETY: `file.as_raw_fd()` is a valid open file descriptor.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+fn try_flock_exclusive(file: &File) -> io::Result<bool> {
+    // SAFETY: `file.as_raw_fd()` is a valid open file descriptor.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    if err.kind() == io::ErrorKind::WouldBlock
+        || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+        || err.raw_os_error() == Some(libc::EAGAIN)
+    {
+        Ok(false)
+    } else {
+        Err(err)
+    }
+}
+
+fn open_lifecycle_lock(base_dir: &Path) -> io::Result<File> {
+    let lock_path = base_dir.join(LIFECYCLE_LOCK_NAME);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != current_uid() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Host secret lifecycle lock failed ownership verification",
+        ));
+    }
+    flock_exclusive_blocking(&file)?;
+    Ok(file)
+}
+
+fn cleanup_inactive_generation(gen_dir: &Path) {
+    let Ok(meta) = fs::symlink_metadata(gen_dir) else {
+        return;
+    };
+    if !meta.is_dir() || meta.uid() != current_uid() {
+        return;
+    }
+    let lock_path = gen_dir.join(VAULT_LOCK_NAME);
+    let held_lock = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&lock_path)
+    {
+        Ok(file) => match try_flock_exclusive(&file) {
+            Ok(true) => Some(file),
+            // Another live engine generation holds `.vault.lock`: never touch its files!
+            Ok(false) | Err(_) => return,
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return,
+    };
+    if let Ok(entries) = fs::read_dir(gen_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_name() == VAULT_LOCK_NAME {
+                continue;
+            }
+            scrub_and_unlink(&path);
+        }
+    }
+    let _ = fs::remove_file(&lock_path);
+    let _ = fs::remove_dir(gen_dir);
+    drop(held_lock);
 }
 
 /// Overwrite a `0600` regular file with zeros (without following symlinks) and unlink it.
@@ -148,16 +245,54 @@ fn ensure_private_dir(dir: &Path) -> io::Result<()> {
 
 impl SecretVault {
     pub(crate) fn open(host_dir: &Path) -> io::Result<Self> {
-        let dir = host_dir.join(VAULT_DIR_NAME);
-        ensure_private_dir(&dir)?;
-        // Scrub any leftover secret files from an earlier host killed with SIGKILL.
-        if let Ok(entries) = fs::read_dir(&dir) {
+        let base_dir = host_dir.join(VAULT_DIR_NAME);
+        ensure_private_dir(&base_dir)?;
+        let _lifecycle = open_lifecycle_lock(&base_dir)?;
+        // Scrub leftover secret files strictly from demonstrably inactive generations
+        // (whose `.vault.lock` is not held by a live engine).
+        if let Ok(entries) = fs::read_dir(&base_dir) {
             for entry in entries.flatten() {
-                scrub_and_unlink(&entry.path());
+                let name = entry.file_name();
+                if name == LIFECYCLE_LOCK_NAME {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.is_dir() && name.to_str().is_some_and(|s| s.starts_with(GEN_DIR_PREFIX)) {
+                    cleanup_inactive_generation(&path);
+                } else if meta.is_file() {
+                    scrub_and_unlink(&path);
+                }
             }
         }
+        let mut nonce_bytes = [0u8; 12];
+        getrandom::fill(&mut nonce_bytes).map_err(io::Error::other)?;
+        let dir = base_dir.join(format!(
+            "{GEN_DIR_PREFIX}{}-{}",
+            std::process::id(),
+            hex::encode(nonce_bytes)
+        ));
+        ensure_private_dir(&dir)?;
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(dir.join(VAULT_LOCK_NAME))?;
+        if !try_flock_exclusive(&lock_file)? {
+            let _ = fs::remove_file(dir.join(VAULT_LOCK_NAME));
+            let _ = fs::remove_dir(&dir);
+            return Err(io::Error::other(
+                "Could not acquire exclusive lock on new secret vault generation",
+            ));
+        }
         Ok(Self {
+            base_dir,
             dir,
+            lock: Some(lock_file),
             active: Vec::new(),
         })
     }
@@ -202,7 +337,6 @@ impl SecretVault {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn revoke_handle(&mut self, handle: &str) -> bool {
         if let Some(pos) = self.active.iter().position(|s| s.handle == handle) {
             let removed = self.active.swap_remove(pos);
@@ -211,6 +345,20 @@ impl SecretVault {
         } else {
             false
         }
+    }
+
+    pub(crate) fn sessions_in_scope(&self, scope: &Scope) -> Vec<(String, bool)> {
+        let mut out: Vec<(String, bool)> = Vec::new();
+        for entry in &self.active {
+            if &entry.scope == scope
+                && !out
+                    .iter()
+                    .any(|(s, live)| s == &entry.session && *live == entry.had_live_session)
+            {
+                out.push((entry.session.clone(), entry.had_live_session));
+            }
+        }
+        out
     }
 
     pub(crate) fn clear_all(&mut self) {
@@ -223,6 +371,35 @@ impl SecretVault {
         &mut self,
         scope: Scope,
         session: String,
+        had_live_session: bool,
+        secret: &mut SecretString,
+        ttl_seconds: u64,
+        now: Instant,
+    ) -> io::Result<(String, PathBuf)> {
+        let mut rand_bytes = [0u8; 16];
+        if let Err(err) = getrandom::fill(&mut rand_bytes) {
+            secret.zeroize();
+            return Err(io::Error::other(err));
+        }
+        let handle = format!("sec_{}", hex::encode(rand_bytes));
+        self.store_secret_with_handle(
+            scope,
+            session,
+            had_live_session,
+            handle,
+            secret,
+            ttl_seconds,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn store_secret_with_handle(
+        &mut self,
+        scope: Scope,
+        session: String,
+        had_live_session: bool,
+        handle: String,
         secret: &mut SecretString,
         ttl_seconds: u64,
         now: Instant,
@@ -238,13 +415,8 @@ impl SecretVault {
             secret.zeroize();
             return Err(err);
         }
-        let mut rand_bytes = [0u8; 16];
-        if let Err(err) = getrandom::fill(&mut rand_bytes) {
-            secret.zeroize();
-            return Err(io::Error::other(err));
-        }
-        let handle = format!("sec_{}", hex::encode(rand_bytes));
         let path = self.dir.join(&handle);
+        let mut created_file = false;
         let write_res = (|| -> io::Result<()> {
             let mut file = OpenOptions::new()
                 .write(true)
@@ -252,6 +424,7 @@ impl SecretVault {
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(&path)?;
+            created_file = true;
             let meta = file.metadata()?;
             if !meta.is_file()
                 || meta.uid() != current_uid()
@@ -269,7 +442,9 @@ impl SecretVault {
         // Always zeroize the in-memory secret buffer immediately after writing!
         secret.zeroize();
         if let Err(err) = write_res {
-            scrub_and_unlink(&path);
+            if created_file {
+                scrub_and_unlink(&path);
+            }
             return Err(err);
         }
         let expires_at = (ttl_seconds > 0).then(|| {
@@ -281,22 +456,40 @@ impl SecretVault {
             path: path.clone(),
             scope,
             session,
+            had_live_session,
             expires_at,
         });
         Ok((handle, path))
+    }
+
+    #[cfg(test)]
+    fn simulate_crash_without_cleanup(mut self) -> PathBuf {
+        // Drop the active records and release the OS flock without scrubbing or
+        // unlinking the files, mirroring an abrupt `SIGKILL` of the engine process.
+        self.active.clear();
+        drop(self.lock.take());
+        self.dir.clone()
     }
 }
 
 impl Drop for SecretVault {
     fn drop(&mut self) {
         self.clear_all();
-        let _ = fs::remove_dir(&self.dir);
+        if self.lock.is_some() {
+            let _lifecycle = open_lifecycle_lock(&self.base_dir).ok();
+            let _ = fs::remove_file(self.dir.join(VAULT_LOCK_NAME));
+            let _ = fs::remove_dir(&self.dir);
+            drop(self.lock.take());
+        }
     }
 }
 
 pub(super) struct SecretAsk {
     scope: Scope,
     session: String,
+    generation: u64,
+    turn: Option<String>,
+    had_live_session: bool,
     prompt: SecretPrompt,
     view: AskView,
     reply: Replier,
@@ -441,6 +634,28 @@ impl Engine {
                 );
             }
         };
+        let Some(live) = self.running.get(&scope) else {
+            return self.answer(
+                reply,
+                Err("This OX helper's route is not open on the session host.".into()),
+            );
+        };
+        if matches!(
+            live.store.state(),
+            Connection::Closed(_) | Connection::SignInRequired
+        ) {
+            return self.answer(
+                reply,
+                Err("This OX session's runtime is not connected.".into()),
+            );
+        }
+        let generation = live.generation;
+        let turn = live
+            .store
+            .transcript(&session)
+            .and_then(|t| t.active_turn())
+            .map(str::to_owned);
+        let had_live_session = live.store.has_live_session(&session);
         let job = match self.new_job_id() {
             Ok(job) => job,
             Err(error) => return self.answer(reply, Err(error)),
@@ -451,7 +666,7 @@ impl Engine {
             id: request_id(job),
             token: String::new(),
             thread: Some(session.clone()),
-            turn: None,
+            turn: turn.clone(),
             item: None,
             title: prompt.label.clone(),
             detail: prompt.purpose.clone(),
@@ -467,6 +682,9 @@ impl Engine {
             SecretAsk {
                 scope: scope.clone(),
                 session,
+                generation,
+                turn,
+                had_live_session,
                 prompt,
                 view,
                 reply,
@@ -474,6 +692,40 @@ impl Engine {
             },
         );
         self.process(&scope, vec![], true)
+    }
+
+    fn secret_ask_origin_alive(&self, ask: &SecretAsk) -> bool {
+        let Some(live) = self.running.get(&ask.scope) else {
+            return false;
+        };
+        if live.generation != ask.generation
+            || matches!(
+                live.store.state(),
+                Connection::Closed(_) | Connection::SignInRequired
+            )
+            || live.store.archived_threads().contains(&ask.session)
+            || (ask.had_live_session && !live.store.has_live_session(&ask.session))
+        {
+            return false;
+        }
+        if let Some(ref expected_turn) = ask.turn
+            && live
+                .store
+                .transcript(&ask.session)
+                .and_then(|t| t.active_turn())
+                != Some(expected_turn.as_str())
+        {
+            return false;
+        }
+        if let Some(entry) = self.workers.get(&ask.scope, &ask.session)
+            && (entry.marks.cancelled
+                || entry.marks.expired
+                || (entry.origin.relation == ox_desk_core::origin::Relation::Worker
+                    && !self.worker_active(entry.origin.job_id)))
+        {
+            return false;
+        }
+        true
     }
 
     pub(super) fn submit_secret(
@@ -540,6 +792,33 @@ impl Engine {
                 fail("This secret request is no longer active.".into()),
             );
         }
+        let now = Instant::now();
+        if self.secret_asks[&job].until <= now {
+            secret.zeroize();
+            if let Some(expired) = self.secret_asks.remove(&job) {
+                if let Some(live) = self.running.get_mut(&scope) {
+                    live.tokens.remove(&request);
+                }
+                self.process(&scope, vec![], true)?;
+                let _ = self.answer_delivered(expired.reply, Ok(json!({"status": "declined"})))?;
+            }
+            return self.reply(
+                client_id,
+                fail("This secret request expired before it was answered.".into()),
+            );
+        }
+        if !self.secret_ask_origin_alive(&self.secret_asks[&job]) {
+            secret.zeroize();
+            let dead_session = self.secret_asks[&job].session.clone();
+            self.revoke_session_secrets(&scope, &dead_session)?;
+            if self.running.contains_key(&scope) {
+                self.process(&scope, vec![], true)?;
+            }
+            return self.reply(
+                client_id,
+                fail("This secret request is no longer active.".into()),
+            );
+        }
         if secret.is_empty() || secret.len() > MAX_SECRET_BYTES {
             secret.zeroize();
             return self.reply(
@@ -547,10 +826,11 @@ impl Engine {
                 fail("Enter a non-empty secret of up to 64 KiB.".into()),
             );
         }
-        let (session, ttl_seconds, env_hint) = {
+        let (session, had_live_session, ttl_seconds, env_hint) = {
             let ask = &self.secret_asks[&job];
             (
                 ask.session.clone(),
+                ask.had_live_session,
                 ask.prompt.ttl_seconds,
                 ask.prompt.env_var.clone(),
             )
@@ -558,16 +838,20 @@ impl Engine {
         let (handle, path) = match self.secret_vault.store_secret(
             scope.clone(),
             session,
+            had_live_session,
             &mut secret,
             ttl_seconds,
-            Instant::now(),
+            now,
         ) {
             Ok(stored) => stored,
             Err(err) => return self.reply(client_id, fail(err.to_string())),
         };
         let ask = self.secret_asks.remove(&job).expect("verified secret ask");
+        if let Some(live) = self.running.get_mut(&scope) {
+            live.tokens.remove(&request);
+        }
         self.process(&scope, vec![], true)?;
-        self.answer(
+        let delivered = self.answer_delivered(
             ask.reply,
             Ok(json!({
                 "status": "provided",
@@ -576,6 +860,9 @@ impl Engine {
                 "env_hint": env_hint,
             })),
         )?;
+        if !delivered {
+            self.secret_vault.revoke_handle(&handle);
+        }
         self.reply(client_id, Server::Ack { id: key })
     }
 
@@ -666,6 +953,9 @@ impl Engine {
             .collect();
         for job in jobs {
             if let Some(ask) = self.secret_asks.remove(&job) {
+                if let Some(live) = self.running.get_mut(scope) {
+                    live.tokens.remove(&ask.view.id);
+                }
                 self.answer(ask.reply, Ok(json!({"status": "declined"})))?;
             }
         }
@@ -673,7 +963,7 @@ impl Engine {
     }
 
     /// Decline pending secret asks and overwrite + unlink all `0600` temp files
-    /// owned by `(scope, session)` when the session or worker ends.
+    /// owned by `(scope, session)` on stop, cancellation, expiry, or termination.
     pub(super) fn revoke_session_secrets(
         &mut self,
         scope: &Scope,
@@ -685,8 +975,8 @@ impl Engine {
     }
 
     /// Decline pending secret asks and overwrite + unlink all `0600` temp files
-    /// in `scope` when an idle or stopped route closes.
-    pub(super) fn revoke_scope_secrets(&mut self, scope: &Scope) -> io::Result<()> {
+    /// in `scope` when a route loses its runtime or closes.
+    pub(super) fn revoke_route_secrets(&mut self, scope: &Scope) -> io::Result<()> {
         let jobs: Vec<u64> = self
             .secret_asks
             .iter()
@@ -694,10 +984,64 @@ impl Engine {
             .collect();
         for job in jobs {
             if let Some(ask) = self.secret_asks.remove(&job) {
+                if let Some(live) = self.running.get_mut(scope) {
+                    live.tokens.remove(&ask.view.id);
+                }
                 self.answer(ask.reply, Ok(json!({"status": "declined"})))?;
             }
         }
         self.secret_vault.revoke_scope(scope);
+        Ok(())
+    }
+
+    /// Reconcile pending secret asks and active `0600` secret files against live
+    /// runtime connection state, turn boundaries, and worker termination.
+    pub(super) fn reconcile_scope_secrets(&mut self, scope: &Scope) -> io::Result<()> {
+        let Some(live) = self.running.get(scope) else {
+            return self.revoke_route_secrets(scope);
+        };
+        if matches!(
+            live.store.state(),
+            Connection::Closed(_) | Connection::SignInRequired
+        ) {
+            return self.revoke_route_secrets(scope);
+        }
+        let stale_jobs: Vec<u64> = self
+            .secret_asks
+            .iter()
+            .filter_map(|(&job, ask)| {
+                (&ask.scope == scope && !self.secret_ask_origin_alive(ask)).then_some(job)
+            })
+            .collect();
+        for job in stale_jobs {
+            if let Some(ask) = self.secret_asks.remove(&job) {
+                if let Some(live) = self.running.get_mut(scope) {
+                    live.tokens.remove(&ask.view.id);
+                }
+                self.answer(ask.reply, Ok(json!({"status": "declined"})))?;
+            }
+        }
+        let active_sessions = self.secret_vault.sessions_in_scope(scope);
+        let dead_sessions: Vec<String> = active_sessions
+            .into_iter()
+            .filter_map(|(session, had_live_session)| {
+                let Some(live) = self.running.get(scope) else {
+                    return Some(session);
+                };
+                let archived = live.store.archived_threads().contains(&session);
+                let process_ended = had_live_session && !live.store.has_live_session(&session);
+                let worker_terminated = self.workers.get(scope, &session).is_some_and(|entry| {
+                    entry.marks.cancelled
+                        || entry.marks.expired
+                        || (entry.origin.relation == ox_desk_core::origin::Relation::Worker
+                            && !self.worker_active(entry.origin.job_id))
+                });
+                (archived || process_ended || worker_terminated).then_some(session)
+            })
+            .collect();
+        for session in dead_sessions {
+            self.revoke_session_secrets(scope, &session)?;
+        }
         Ok(())
     }
 
@@ -898,12 +1242,15 @@ mod tests {
             // Short-TTL secret expires and is unlinked.
             let mut short = SecretString::new(std::str::from_utf8(secret_bytes).unwrap());
             let (_, short_path) = vault
-                .store_secret(scope.clone(), "s1".into(), &mut short, 5, now)
+                .store_secret(scope.clone(), "s1".into(), true, &mut short, 5, now)
                 .unwrap();
             assert!(
                 short.is_empty(),
                 "store_secret must zeroize in-memory buffer immediately"
             );
+            let gen_dir_meta = fs::symlink_metadata(&vault.dir).unwrap();
+            assert!(gen_dir_meta.is_dir());
+            assert_eq!(gen_dir_meta.mode() & 0o777, 0o700);
             let file_meta = fs::symlink_metadata(&short_path).unwrap();
             assert!(file_meta.is_file());
             assert_eq!(file_meta.mode() & 0o777, 0o600);
@@ -924,7 +1271,7 @@ mod tests {
             // Session-lifetime secret (`ttl_seconds = 0`) survives `expire` and scrubs on `Drop`.
             let mut session_sec = SecretString::new("rk_live_session_bound_secret");
             let (_, keep_path) = vault
-                .store_secret(scope.clone(), "s1".into(), &mut session_sec, 0, now)
+                .store_secret(scope.clone(), "s1".into(), true, &mut session_sec, 0, now)
                 .unwrap();
             vault.expire(now + Duration::from_secs(86_400));
             assert!(keep_path.exists());
@@ -1105,5 +1452,686 @@ mod tests {
             drain_rx.recv().unwrap().unwrap_err(),
             crate::handover::REFUSAL
         );
+    }
+
+    #[test]
+    fn concurrent_primary_and_secondary_vaults_preserve_live_secrets_and_recover_only_crashed_generations()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let scope = test_scope(&root);
+        let now = Instant::now();
+
+        // 1. Primary opens and stores a `ttl_seconds = 0` live secret.
+        let mut primary = SecretVault::open(&root).unwrap();
+        let mut primary_secret = SecretString::new("sk_live_primary_survives_rolling_upgrade");
+        let (_, primary_path) = primary
+            .store_secret(
+                scope.clone(),
+                "primary-sess".into(),
+                true,
+                &mut primary_secret,
+                0,
+                now,
+            )
+            .unwrap();
+        assert!(primary_path.exists());
+
+        // 2. Secondary generation opens against the same `host_dir`: primary's live secret MUST survive!
+        let mut secondary = SecretVault::open(&root).unwrap();
+        assert_ne!(primary.dir, secondary.dir);
+        assert_eq!(
+            fs::read_to_string(&primary_path).unwrap(),
+            "sk_live_primary_survives_rolling_upgrade"
+        );
+        let mut secondary_secret = SecretString::new("sk_live_secondary_crashed_secret");
+        let (_, secondary_path) = secondary
+            .store_secret(
+                scope.clone(),
+                "secondary-sess".into(),
+                true,
+                &mut secondary_secret,
+                0,
+                now,
+            )
+            .unwrap();
+        let secondary_hardlink = root.join("secondary-crash-probe");
+        fs::hard_link(&secondary_path, &secondary_hardlink).unwrap();
+
+        // 3. P2 #1: An `AlreadyExists` collision inside `store_secret_with_handle` must NEVER
+        // scrub or unlink the pre-existing file!
+        let existing_handle = primary_path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let mut collision = SecretString::new("sk_collision_attempt");
+        let collision_err = primary
+            .store_secret_with_handle(
+                scope.clone(),
+                "primary-sess".into(),
+                true,
+                existing_handle,
+                &mut collision,
+                0,
+                now,
+            )
+            .unwrap_err();
+        assert_eq!(collision_err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(collision.is_empty());
+        assert_eq!(
+            fs::read_to_string(&primary_path).unwrap(),
+            "sk_live_primary_survives_rolling_upgrade",
+            "AlreadyExists failure must never scrub or unlink an existing secret file"
+        );
+
+        // 4. Simulate SIGKILL crash of secondary generation (releasing its flock without running Drop).
+        let crashed_dir = secondary.simulate_crash_without_cleanup();
+        assert!(secondary_path.exists());
+
+        // 5. Replacement/rollback vault opens while primary is STILL live:
+        //    - crashed secondary generation's file is zero-overwritten and unlinked, and its dir removed;
+        //    - live primary generation's `ttl_seconds = 0` secret remains 100% intact!
+        let replacement = SecretVault::open(&root).unwrap();
+        assert!(!secondary_path.exists());
+        assert!(!crashed_dir.exists());
+        assert_eq!(
+            fs::read(&secondary_hardlink).unwrap(),
+            vec![0u8; "sk_live_secondary_crashed_secret".len()],
+            "crash recovery must zero-overwrite dead generation secrets before unlinking"
+        );
+        fs::remove_file(&secondary_hardlink).unwrap();
+        assert_eq!(
+            fs::read_to_string(&primary_path).unwrap(),
+            "sk_live_primary_survives_rolling_upgrade",
+            "recovery sweep must never touch a live generation holding its flock"
+        );
+
+        drop(replacement);
+        assert_eq!(
+            fs::read_to_string(&primary_path).unwrap(),
+            "sk_live_primary_survives_rolling_upgrade"
+        );
+        drop(primary);
+        assert!(!primary_path.exists());
+    }
+
+    #[test]
+    fn engine_transitions_revoke_secrets_on_stop_cancel_expiry_runtime_loss_termination_and_late_submit()
+     {
+        use ox_desk_core::{
+            codex::frame::Frame,
+            links::LinkEvent,
+            origin::{Ceiling, Origin, ParentRef, Relation, WorkerMode},
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let project = project.canonicalize().unwrap();
+        let worker_project = root.join("worker-project");
+        fs::create_dir_all(&worker_project).unwrap();
+        let worker_project = worker_project.canonicalize().unwrap();
+        let lead_scope = test_scope(&project);
+        let worker_scope = test_scope(&worker_project);
+
+        let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+        let mut engine = Engine::open(fixture_config(&root), &root, tx).unwrap();
+        seed_live_session(&mut engine, &lead_scope, "lead-1");
+        let _lead_client = attach_test_client(&mut engine, 10, &lead_scope);
+
+        let lead_caller = Caller::Hosted {
+            scope: lead_scope.clone(),
+            hint: Some("lead-1".into()),
+            launch: "launch-lead".into(),
+        };
+
+        // --- A. `Action::Stop` revokes BOTH active `ttl_seconds = 0` secret files AND pending asks ---
+        let (provide_tx, provide_rx) = std::sync::mpsc::sync_channel(1);
+        engine
+            .request_secret(
+                &lead_caller,
+                "Lead session token".into(),
+                "Deploy dry run".into(),
+                Some("DEPLOY_TOKEN".into()),
+                Some(0),
+                Replier::Channel(provide_tx),
+            )
+            .unwrap();
+        let ask1 = engine.running[&lead_scope].state.asks[0].clone();
+        let tok1 = engine.running[&lead_scope].tokens[&ask1.id].clone();
+        engine
+            .submit_secret(
+                10,
+                "sub-stop-1".into(),
+                lead_scope.clone(),
+                ask1.id,
+                tok1,
+                SecretString::new("sec_ttl_zero_stop"),
+            )
+            .unwrap();
+        let stop_secret_path = PathBuf::from(
+            provide_rx.recv().unwrap().unwrap()["path"]
+                .as_str()
+                .unwrap(),
+        );
+        assert!(stop_secret_path.exists());
+
+        // Raise a second pending secret ask on the same session, then dispatch `Action::Stop`.
+        let (pending_tx, pending_rx) = std::sync::mpsc::sync_channel(1);
+        engine
+            .request_secret(
+                &lead_caller,
+                "Second secret".into(),
+                "Pending during stop".into(),
+                None,
+                Some(0),
+                Replier::Channel(pending_tx),
+            )
+            .unwrap();
+        let pending_ask = engine.running[&lead_scope].state.asks[0].clone();
+        let pending_tok = engine.running[&lead_scope].tokens[&pending_ask.id].clone();
+
+        engine
+            .request(
+                10,
+                wire::Client::Act {
+                    id: "act-stop-1".into(),
+                    scope: lead_scope.clone(),
+                    action: Action::Stop("lead-1".into()),
+                    approval: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            !stop_secret_path.exists(),
+            "Action::Stop must immediately scrub and unlink ttl_seconds=0 secret files"
+        );
+        assert_eq!(
+            pending_rx.recv().unwrap().unwrap(),
+            json!({"status": "declined"}),
+            "Action::Stop must immediately decline pending secret asks"
+        );
+        assert!(engine.running[&lead_scope].state.asks.is_empty());
+
+        // Attempting to submit the old token after `Action::Stop` is rejected without writing any file.
+        engine
+            .submit_secret(
+                10,
+                "sub-after-stop".into(),
+                lead_scope.clone(),
+                pending_ask.id,
+                pending_tok,
+                SecretString::new("late_secret_never_written"),
+            )
+            .unwrap();
+        assert!(engine.secret_vault.active.is_empty());
+
+        // --- B. P2 #3: Overdue `ask.until` & disconnected caller delivery scrub ---
+        seed_live_session(&mut engine, &lead_scope, "lead-2");
+        let lead2_caller = Caller::Hosted {
+            scope: lead_scope.clone(),
+            hint: Some("lead-2".into()),
+            launch: "launch-lead-2".into(),
+        };
+        let (exp_tx, exp_rx) = std::sync::mpsc::sync_channel(1);
+        engine
+            .request_secret(
+                &lead2_caller,
+                "Expiring key".into(),
+                "Overdue check".into(),
+                None,
+                Some(0),
+                Replier::Channel(exp_tx),
+            )
+            .unwrap();
+        let exp_ask = engine.running[&lead_scope].state.asks[0].clone();
+        let exp_tok = engine.running[&lead_scope].tokens[&exp_ask.id].clone();
+        let exp_job = job_of(&exp_ask.id).unwrap();
+        engine.secret_asks.get_mut(&exp_job).unwrap().until =
+            Instant::now() - Duration::from_secs(1);
+        engine
+            .submit_secret(
+                10,
+                "sub-overdue".into(),
+                lead_scope.clone(),
+                exp_ask.id,
+                exp_tok,
+                SecretString::new("overdue_secret"),
+            )
+            .unwrap();
+        assert!(
+            engine.secret_vault.active.is_empty(),
+            "overdue secret ask must not write a secret file"
+        );
+        assert_eq!(
+            exp_rx.recv().unwrap().unwrap(),
+            json!({"status": "declined"})
+        );
+
+        // Disconnected caller channel: submitting must immediately revoke and scrub the written file!
+        let (gone_tx, gone_rx) = std::sync::mpsc::sync_channel(1);
+        drop(gone_rx);
+        engine
+            .request_secret(
+                &lead2_caller,
+                "Caller gone key".into(),
+                "Channel dropped".into(),
+                None,
+                Some(0),
+                Replier::Channel(gone_tx),
+            )
+            .unwrap();
+        let gone_ask = engine.running[&lead_scope].state.asks[0].clone();
+        let gone_tok = engine.running[&lead_scope].tokens[&gone_ask.id].clone();
+        engine
+            .submit_secret(
+                10,
+                "sub-caller-gone".into(),
+                lead_scope.clone(),
+                gone_ask.id,
+                gone_tok,
+                SecretString::new("caller_gone_secret"),
+            )
+            .unwrap();
+        assert!(
+            engine.secret_vault.active.is_empty(),
+            "failed channel delivery must immediately revoke and scrub the written secret file"
+        );
+
+        // --- C. Parent-driven `ParentCall::Cancel`, worker expiry, worker termination, and runtime loss ---
+        let stamp_worker = |engine: &mut Engine, worker_id: &str, job_id: u64| {
+            seed_live_session(engine, &worker_scope, worker_id);
+            engine.workers.stamp(
+                &worker_scope,
+                worker_id,
+                Origin {
+                    linked: None,
+                    relation: Relation::Worker,
+                    parent: ParentRef {
+                        project: project.clone(),
+                        scope: Some(lead_scope.clone()),
+                        session: Some("lead-2".into()),
+                        runtime: Some(Runtime::Codex),
+                    },
+                    launch: format!("worker-{job_id}"),
+                    by_operator: false,
+                    runtime: Runtime::Codex,
+                    route: worker_scope.route.clone(),
+                    mode: WorkerMode::Session,
+                    job_id,
+                    requested: Ceiling::Read,
+                    ceiling: Ceiling::Read,
+                    source: None,
+                    started: None,
+                    decided: None,
+                    yolo: None,
+                    handoff: None,
+                    requested_model: None,
+                    pinned_model: None,
+                },
+            );
+            engine.process(&worker_scope, vec![], true).unwrap();
+        };
+        let _worker_client = attach_test_client(&mut engine, 11, &worker_scope);
+
+        // C1. Parent-driven worker cancellation (`ParentCall::Cancel`).
+        stamp_worker(&mut engine, "worker-cancel", 501);
+        let worker_cancel_caller = Caller::Hosted {
+            scope: worker_scope.clone(),
+            hint: Some("worker-cancel".into()),
+            launch: "worker-501".into(),
+        };
+        let (wc_tx, wc_rx) = std::sync::mpsc::sync_channel(1);
+        engine
+            .request_secret(
+                &worker_cancel_caller,
+                "Worker secret".into(),
+                "Cancel test".into(),
+                None,
+                Some(0),
+                Replier::Channel(wc_tx),
+            )
+            .unwrap();
+        let wc_ask = engine.running[&worker_scope].state.asks[0].clone();
+        let wc_tok = engine.running[&worker_scope].tokens[&wc_ask.id].clone();
+        engine
+            .submit_secret(
+                11,
+                "sub-wc".into(),
+                worker_scope.clone(),
+                wc_ask.id,
+                wc_tok,
+                SecretString::new("worker_cancel_secret"),
+            )
+            .unwrap();
+        let wc_path = PathBuf::from(wc_rx.recv().unwrap().unwrap()["path"].as_str().unwrap());
+        assert!(wc_path.exists());
+        let (wc_pend_tx, wc_pend_rx) = std::sync::mpsc::sync_channel(1);
+        engine
+            .request_secret(
+                &worker_cancel_caller,
+                "Worker pending".into(),
+                "Cancel pending test".into(),
+                None,
+                Some(0),
+                Replier::Channel(wc_pend_tx),
+            )
+            .unwrap();
+        engine
+            .parent_call(&lead2_caller, ParentCall::Cancel { job_id: 501 })
+            .unwrap();
+        assert!(
+            !wc_path.exists(),
+            "ParentCall::Cancel must immediately scrub and unlink worker's ttl_seconds=0 secret"
+        );
+        assert_eq!(
+            wc_pend_rx.recv().unwrap().unwrap(),
+            json!({"status": "declined"})
+        );
+        assert!(engine.running[&worker_scope].state.asks.is_empty());
+
+        // C2. Worker expiry (`expire_workers`).
+        stamp_worker(&mut engine, "worker-expire", 502);
+        {
+            let entry = engine
+                .workers
+                .get_mut(&worker_scope, "worker-expire")
+                .unwrap();
+            let past = crate::durable::unix_now() - 120;
+            entry.marks.max_minutes = Some(1);
+            entry.marks.started_at = past;
+            entry.marks.run_started_at = past;
+        }
+        let worker_exp_caller = Caller::Hosted {
+            scope: worker_scope.clone(),
+            hint: Some("worker-expire".into()),
+            launch: "worker-502".into(),
+        };
+        let (we_tx, we_rx) = std::sync::mpsc::sync_channel(1);
+        engine
+            .request_secret(
+                &worker_exp_caller,
+                "Expiring worker secret".into(),
+                "Expiry test".into(),
+                None,
+                Some(0),
+                Replier::Channel(we_tx),
+            )
+            .unwrap();
+        let we_ask = engine.running[&worker_scope].state.asks[0].clone();
+        let we_tok = engine.running[&worker_scope].tokens[&we_ask.id].clone();
+        engine
+            .submit_secret(
+                11,
+                "sub-we".into(),
+                worker_scope.clone(),
+                we_ask.id,
+                we_tok,
+                SecretString::new("worker_expiry_secret"),
+            )
+            .unwrap();
+        let we_path = PathBuf::from(we_rx.recv().unwrap().unwrap()["path"].as_str().unwrap());
+        assert!(we_path.exists());
+        engine.expire_workers().unwrap();
+        assert!(
+            !we_path.exists(),
+            "expire_workers must immediately scrub and unlink expired worker's ttl_seconds=0 secret"
+        );
+
+        // C3. Worker termination (`turn/completed` finishing the worker's run).
+        stamp_worker(&mut engine, "worker-done", 503);
+        let worker_done_caller = Caller::Hosted {
+            scope: worker_scope.clone(),
+            hint: Some("worker-done".into()),
+            launch: "worker-503".into(),
+        };
+        let (wd_tx, wd_rx) = std::sync::mpsc::sync_channel(1);
+        engine
+            .request_secret(
+                &worker_done_caller,
+                "Finishing worker secret".into(),
+                "Completion test".into(),
+                None,
+                Some(0),
+                Replier::Channel(wd_tx),
+            )
+            .unwrap();
+        let wd_ask = engine.running[&worker_scope].state.asks[0].clone();
+        let wd_tok = engine.running[&worker_scope].tokens[&wd_ask.id].clone();
+        engine
+            .submit_secret(
+                11,
+                "sub-wd".into(),
+                worker_scope.clone(),
+                wd_ask.id,
+                wd_tok,
+                SecretString::new("worker_done_secret"),
+            )
+            .unwrap();
+        let wd_path = PathBuf::from(wd_rx.recv().unwrap().unwrap()["path"].as_str().unwrap());
+        assert!(wd_path.exists());
+        let completed = json!({
+            "method": "turn/completed",
+            "params": {"threadId": "worker-done", "turn": {"id": "turn-1", "status": "completed"}}
+        });
+        let completed_frame =
+            Frame::decode(&serde_json::to_vec(&completed).unwrap(), |_| None).unwrap();
+        engine
+            .process(
+                &worker_scope,
+                vec![LinkEvent::Frame(completed_frame)],
+                false,
+            )
+            .unwrap();
+        assert!(
+            !wd_path.exists(),
+            "worker run termination must immediately scrub and unlink ttl_seconds=0 secret"
+        );
+
+        // C4. Runtime loss (`LinkEvent::Closed`) revokes BOTH pending asks AND active ttl_seconds=0 files.
+        seed_live_session(&mut engine, &lead_scope, "lead-loss");
+        let loss_caller = Caller::Hosted {
+            scope: lead_scope.clone(),
+            hint: Some("lead-loss".into()),
+            launch: "launch-loss".into(),
+        };
+        let (rl_tx, rl_rx) = std::sync::mpsc::sync_channel(1);
+        engine
+            .request_secret(
+                &loss_caller,
+                "Runtime loss secret".into(),
+                "Crash test".into(),
+                None,
+                Some(0),
+                Replier::Channel(rl_tx),
+            )
+            .unwrap();
+        let rl_ask = engine.running[&lead_scope].state.asks[0].clone();
+        let rl_tok = engine.running[&lead_scope].tokens[&rl_ask.id].clone();
+        engine
+            .submit_secret(
+                10,
+                "sub-rl".into(),
+                lead_scope.clone(),
+                rl_ask.id,
+                rl_tok,
+                SecretString::new("runtime_loss_secret"),
+            )
+            .unwrap();
+        let rl_path = PathBuf::from(rl_rx.recv().unwrap().unwrap()["path"].as_str().unwrap());
+        assert!(rl_path.exists());
+        let (rl_pend_tx, rl_pend_rx) = std::sync::mpsc::sync_channel(1);
+        engine
+            .request_secret(
+                &loss_caller,
+                "Pending on runtime loss".into(),
+                "Crash pending".into(),
+                None,
+                Some(0),
+                Replier::Channel(rl_pend_tx),
+            )
+            .unwrap();
+        engine
+            .process(
+                &lead_scope,
+                vec![LinkEvent::Closed {
+                    reason: "app-server exited".into(),
+                    stderr_tail: Vec::new(),
+                }],
+                false,
+            )
+            .unwrap();
+        assert!(
+            !rl_path.exists(),
+            "runtime loss must immediately scrub and unlink ttl_seconds=0 secret files"
+        );
+        assert_eq!(
+            rl_pend_rx.recv().unwrap().unwrap(),
+            json!({"status": "declined"})
+        );
+        assert!(engine.running[&lead_scope].state.asks.is_empty());
+    }
+
+    #[test]
+    fn legacy_clients_without_secret_request_receive_projected_asks_on_live_broadcasts_and_cursor_replay()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let project = project.canonicalize().unwrap();
+        let scope = test_scope(&project);
+
+        let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+        let mut engine = Engine::open(fixture_config(&root), &root, tx).unwrap();
+        seed_live_session(&mut engine, &scope, "lead-proj");
+
+        // Attach one modern client (with `secret_request`) and one legacy client (without `secret_request`).
+        let (modern_tx, modern_rx) = std::sync::mpsc::sync_channel(64);
+        engine.clients.insert(
+            21,
+            ClientState {
+                update_lease: None,
+                peer: crate::transport::Peer::for_test(
+                    Some(std::collections::BTreeSet::from([
+                        wire::SECRET_REQUEST_CAPABILITY.to_owned(),
+                    ])),
+                    modern_tx,
+                ),
+                version: Some(wire::VERSION),
+                prepared: None,
+                subscription: Some(Some(scope.clone())),
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        let (legacy_tx, legacy_rx) = std::sync::mpsc::sync_channel(64);
+        engine.clients.insert(
+            22,
+            ClientState {
+                update_lease: None,
+                peer: crate::transport::Peer::for_test(None, legacy_tx),
+                version: Some(wire::VERSION),
+                prepared: None,
+                subscription: Some(Some(scope.clone())),
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+
+        let cursor_before = engine.replay.cursor.clone();
+        let caller = Caller::Hosted {
+            scope: scope.clone(),
+            hint: Some("lead-proj".into()),
+            launch: "launch-proj".into(),
+        };
+        let (mcp_tx, _mcp_rx) = std::sync::mpsc::sync_channel(1);
+        engine
+            .request_secret(
+                &caller,
+                "GitHub deploy token".into(),
+                "Verify release tag signature".into(),
+                Some("GH_DEPLOY_TOKEN".into()),
+                Some(300),
+                Replier::Channel(mcp_tx),
+            )
+            .unwrap();
+
+        let extract_asks = |rx: &std::sync::mpsc::Receiver<crate::transport::Packet>| {
+            let mut latest = None;
+            for pkt in rx.try_iter() {
+                for line in pkt.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                    if let Ok(Server::Delta { changes, .. }) =
+                        serde_json::from_slice::<Server>(line)
+                    {
+                        for change in changes {
+                            if let Change::Asks { asks } = change {
+                                latest = Some(asks);
+                            }
+                        }
+                    }
+                }
+            }
+            latest.expect("expected Change::Asks delta")
+        };
+
+        // 1. Live delta broadcast check:
+        let modern_live_asks = extract_asks(&modern_rx);
+        assert_eq!(modern_live_asks.len(), 1);
+        assert!(modern_live_asks[0].secret.is_some());
+        assert!(modern_live_asks[0].choices.is_empty());
+
+        let legacy_live_asks = extract_asks(&legacy_rx);
+        assert_eq!(legacy_live_asks.len(), 1);
+        assert_eq!(
+            legacy_live_asks[0].secret, None,
+            "legacy live delta broadcast must never expose unprojected secret ask"
+        );
+        assert_eq!(legacy_live_asks[0].choices, vec!["Decline".to_owned()]);
+        assert!(
+            legacy_live_asks[0]
+                .detail
+                .contains("Environment hint: GH_DEPLOY_TOKEN")
+        );
+
+        // 2. Cursor-resume replay check for both legacy and modern subscribers:
+        engine
+            .request(
+                22,
+                wire::Client::Subscribe {
+                    scope: Some(scope.clone()),
+                    after: Some(cursor_before.clone()),
+                    terminal: false,
+                },
+            )
+            .unwrap();
+        let legacy_replay_asks = extract_asks(&legacy_rx);
+        assert_eq!(legacy_replay_asks.len(), 1);
+        assert_eq!(
+            legacy_replay_asks[0].secret, None,
+            "legacy cursor-resume replay must project secret asks to Decline-only"
+        );
+        assert_eq!(legacy_replay_asks[0].choices, vec!["Decline".to_owned()]);
+
+        engine
+            .request(
+                21,
+                wire::Client::Subscribe {
+                    scope: Some(scope),
+                    after: Some(cursor_before),
+                    terminal: false,
+                },
+            )
+            .unwrap();
+        let modern_replay_asks = extract_asks(&modern_rx);
+        assert_eq!(modern_replay_asks.len(), 1);
+        assert!(modern_replay_asks[0].secret.is_some());
     }
 }

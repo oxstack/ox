@@ -462,11 +462,49 @@ struct Subscriber {
     permission_hook: Option<PermissionHook>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionOwnership {
+    Pending {
+        subscriber_id: u64,
+        wire_id: i64,
+        op_generation: u64,
+    },
+    Active {
+        subscriber_id: u64,
+        op_generation: u64,
+    },
+    Retiring {
+        subscriber_id: u64,
+        op_generation: u64,
+    },
+}
+
+impl SessionOwnership {
+    fn subscriber_id(self) -> u64 {
+        match self {
+            Self::Pending { subscriber_id, .. }
+            | Self::Active { subscriber_id, .. }
+            | Self::Retiring { subscriber_id, .. } => subscriber_id,
+        }
+    }
+
+    fn op_generation(self) -> u64 {
+        match self {
+            Self::Pending { op_generation, .. }
+            | Self::Active { op_generation, .. }
+            | Self::Retiring { op_generation, .. } => op_generation,
+        }
+    }
+}
+
 struct InFlightRequest {
     subscriber_id: u64,
     caller_id: i64,
+    op_generation: u64,
+    pending_session_id: Option<String>,
     binds_session_from_result: bool,
-    prompt_session_id: Option<String>,
+    target_session_id: Option<String>,
+    prompt_key: Option<(String, u64, u64)>,
 }
 
 enum InitState {
@@ -481,13 +519,42 @@ enum InitState {
 struct SharedInner {
     transport: Option<AcpTransport>,
     next_wire_id: i64,
+    next_op_generation: u64,
     init: InitState,
     subscribers: HashMap<u64, Subscriber>,
     in_flight: HashMap<i64, InFlightRequest>,
-    session_owners: HashMap<String, u64>,
-    active_prompts: HashMap<String, usize>,
-    permission_owners: HashMap<RequestId, u64>,
+    session_owners: HashMap<String, SessionOwnership>,
+    active_prompts: HashMap<(String, u64, u64), usize>,
+    permission_owners: HashMap<RequestId, (u64, u64)>,
     closed_reason: Option<String>,
+}
+
+impl SharedInner {
+    fn has_outstanding_work(&self, sid: &str, subscriber_id: u64, op_generation: u64) -> bool {
+        self.active_prompts
+            .get(&(sid.to_owned(), subscriber_id, op_generation))
+            .copied()
+            .unwrap_or(0)
+            > 0
+            || self.in_flight.values().any(|req| {
+                req.subscriber_id == subscriber_id
+                    && req.op_generation == op_generation
+                    && (req.target_session_id.as_deref() == Some(sid)
+                        || req.pending_session_id.as_deref() == Some(sid))
+            })
+    }
+
+    fn maybe_clear_retired_session(&mut self, sid: &str, subscriber_id: u64, op_generation: u64) {
+        if self.session_owners.get(sid)
+            == Some(&SessionOwnership::Retiring {
+                subscriber_id,
+                op_generation,
+            })
+            && !self.has_outstanding_work(sid, subscriber_id, op_generation)
+        {
+            self.session_owners.remove(sid);
+        }
+    }
 }
 
 /// Reference-counted multiplexed ACP child process shared across concurrent
@@ -554,6 +621,7 @@ impl SharedAcpPool {
             inner: Mutex::new(SharedInner {
                 transport: None,
                 next_wire_id: 1,
+                next_op_generation: 1,
                 init: InitState::Unstarted,
                 subscribers: HashMap::from([(subscriber_id, subscriber)]),
                 in_flight: HashMap::new(),
@@ -599,14 +667,14 @@ impl SharedAcpProcess {
             .len()
     }
 
-    fn handle_transport_event(&self, event: Event) {
+    fn handle_transport_event(self: &Arc<Self>, event: Event) {
         type EventCallback = Arc<dyn Fn(Event) + Send + Sync>;
         type PendingDelivery = (EventCallback, i64, Result<Value, String>);
 
         match event {
             Event::Reply {
                 id: wire_id,
-                result,
+                mut result,
             } => {
                 let deliveries: Vec<PendingDelivery> = {
                     let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -633,22 +701,108 @@ impl SharedAcpProcess {
                             })
                             .collect()
                     } else if let Some(req) = inner.in_flight.remove(&wire_id) {
-                        if req.binds_session_from_result
-                            && let Ok(val) = &result
-                            && let Some(sid) = val.get("sessionId").and_then(Value::as_str)
-                            && inner.subscribers.contains_key(&req.subscriber_id)
-                        {
-                            inner
-                                .session_owners
-                                .insert(sid.to_owned(), req.subscriber_id);
-                        }
-                        if let Some(sid) = req.prompt_session_id
-                            && let Some(count) = inner.active_prompts.get_mut(&sid)
+                        if let Some(ref key) = req.prompt_key
+                            && let Some(count) = inner.active_prompts.get_mut(key)
                         {
                             *count = count.saturating_sub(1);
                             if *count == 0 {
-                                inner.active_prompts.remove(&sid);
+                                inner.active_prompts.remove(key);
                             }
+                        }
+                        match &result {
+                            Err(_) => {
+                                if let Some(ref pending_sid) = req.pending_session_id
+                                    && inner.session_owners.get(pending_sid)
+                                        == Some(&SessionOwnership::Pending {
+                                            subscriber_id: req.subscriber_id,
+                                            wire_id,
+                                            op_generation: req.op_generation,
+                                        })
+                                {
+                                    inner.session_owners.remove(pending_sid);
+                                }
+                            }
+                            Ok(val) if req.binds_session_from_result => {
+                                let resolved_sid = val
+                                    .get("sessionId")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                                    .or_else(|| req.pending_session_id.clone());
+                                if let Some(ref pending_sid) = req.pending_session_id
+                                    && resolved_sid.as_deref() != Some(pending_sid.as_str())
+                                    && inner.session_owners.get(pending_sid)
+                                        == Some(&SessionOwnership::Pending {
+                                            subscriber_id: req.subscriber_id,
+                                            wire_id,
+                                            op_generation: req.op_generation,
+                                        })
+                                {
+                                    inner.session_owners.remove(pending_sid);
+                                }
+                                if let Some(sid) = resolved_sid {
+                                    if inner.subscribers.contains_key(&req.subscriber_id) {
+                                        match inner.session_owners.get(&sid).copied() {
+                                            None => {
+                                                inner.session_owners.insert(
+                                                    sid,
+                                                    SessionOwnership::Active {
+                                                        subscriber_id: req.subscriber_id,
+                                                        op_generation: req.op_generation,
+                                                    },
+                                                );
+                                            }
+                                            Some(SessionOwnership::Pending {
+                                                subscriber_id,
+                                                wire_id: w,
+                                                ..
+                                            }) if subscriber_id == req.subscriber_id
+                                                && w == wire_id =>
+                                            {
+                                                inner.session_owners.insert(
+                                                    sid,
+                                                    SessionOwnership::Active {
+                                                        subscriber_id: req.subscriber_id,
+                                                        op_generation: req.op_generation,
+                                                    },
+                                                );
+                                            }
+                                            Some(SessionOwnership::Active {
+                                                subscriber_id,
+                                                ..
+                                            }) if subscriber_id == req.subscriber_id => {}
+                                            Some(_) => {
+                                                result = Err(
+                                                    "ACP sessionId is already owned or retiring on another multiplexed session"
+                                                        .into(),
+                                                );
+                                            }
+                                        }
+                                    } else if inner.session_owners.get(&sid)
+                                        == Some(&SessionOwnership::Pending {
+                                            subscriber_id: req.subscriber_id,
+                                            wire_id,
+                                            op_generation: req.op_generation,
+                                        })
+                                    {
+                                        inner.session_owners.remove(&sid);
+                                    }
+                                }
+                            }
+                            Ok(_) => {}
+                        }
+                        if let Some(ref sid) = req.target_session_id {
+                            inner.maybe_clear_retired_session(
+                                sid,
+                                req.subscriber_id,
+                                req.op_generation,
+                            );
+                        }
+                        if let Some(ref sid) = req.pending_session_id {
+                            inner.maybe_clear_retired_session(
+                                sid,
+                                req.subscriber_id,
+                                req.op_generation,
+                            );
                         }
                         inner
                             .subscribers
@@ -673,8 +827,13 @@ impl SharedAcpProcess {
                     params
                         .get("sessionId")
                         .and_then(Value::as_str)
-                        .and_then(|sid| inner.session_owners.get(sid))
-                        .and_then(|sub_id| inner.subscribers.get(sub_id))
+                        .and_then(|sid| match inner.session_owners.get(sid).copied() {
+                            Some(
+                                SessionOwnership::Pending { subscriber_id, .. }
+                                | SessionOwnership::Active { subscriber_id, .. },
+                            ) => inner.subscribers.get(&subscriber_id),
+                            Some(SessionOwnership::Retiring { .. }) | None => None,
+                        })
                         .map(|sub| Arc::clone(&sub.deliver))
                 };
                 if let Some(deliver) = target {
@@ -682,45 +841,119 @@ impl SharedAcpProcess {
                 }
             }
             Event::Permission { id, params } => {
-                enum Action {
-                    HookReply(Value),
+                enum Phase1 {
+                    RunHook {
+                        sid: String,
+                        subscriber_id: u64,
+                        op_generation: u64,
+                        hook: PermissionHook,
+                        deliver: Arc<dyn Fn(Event) + Send + Sync>,
+                    },
                     Deliver(Arc<dyn Fn(Event) + Send + Sync>),
                     CancelOrphan,
                 }
-                let action = {
+                let phase1 = {
                     let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    let owner = params
-                        .get("sessionId")
-                        .and_then(Value::as_str)
-                        .and_then(|sid| inner.session_owners.get(sid).copied());
-                    match owner.and_then(|sub_id| {
-                        inner
-                            .subscribers
-                            .get(&sub_id)
-                            .map(|s| (sub_id, Arc::clone(&s.deliver), s.permission_hook.clone()))
+                    let active_owner =
+                        params
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .and_then(|sid| match inner.session_owners.get(sid).copied() {
+                                Some(
+                                    SessionOwnership::Pending {
+                                        subscriber_id,
+                                        op_generation,
+                                        ..
+                                    }
+                                    | SessionOwnership::Active {
+                                        subscriber_id,
+                                        op_generation,
+                                    },
+                                ) => Some((sid.to_owned(), subscriber_id, op_generation)),
+                                Some(SessionOwnership::Retiring { .. }) | None => None,
+                            });
+                    match active_owner.and_then(|(sid, sub_id, op_gen)| {
+                        inner.subscribers.get(&sub_id).map(|s| {
+                            (
+                                sid,
+                                sub_id,
+                                op_gen,
+                                Arc::clone(&s.deliver),
+                                s.permission_hook.clone(),
+                            )
+                        })
                     }) {
-                        Some((sub_id, deliver, hook)) => {
-                            if let Some(hook) = hook
-                                && let Some(auto_reply) = hook(&id, &params)
-                            {
-                                Action::HookReply(auto_reply)
-                            } else {
-                                inner.permission_owners.insert(id.clone(), sub_id);
-                                Action::Deliver(deliver)
+                        Some((sid, subscriber_id, op_generation, deliver, Some(hook))) => {
+                            Phase1::RunHook {
+                                sid,
+                                subscriber_id,
+                                op_generation,
+                                hook,
+                                deliver,
                             }
                         }
-                        None => Action::CancelOrphan,
+                        Some((_sid, subscriber_id, op_generation, deliver, None)) => {
+                            inner
+                                .permission_owners
+                                .insert(id.clone(), (subscriber_id, op_generation));
+                            Phase1::Deliver(deliver)
+                        }
+                        None => Phase1::CancelOrphan,
                     }
                 };
-                match action {
-                    Action::HookReply(reply) => {
-                        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(transport) = &inner.transport {
-                            let _ = transport.reply(&id, reply);
+                match phase1 {
+                    Phase1::RunHook {
+                        sid,
+                        subscriber_id,
+                        op_generation,
+                        hook,
+                        deliver,
+                    } => {
+                        // Execute external permission hook WITHOUT holding `self.inner`, so
+                        // re-entrant calls on `AcpSession` (e.g. `session_cancel`) never deadlock!
+                        let decision = hook(&id, &params);
+                        let forward = {
+                            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            let still_owned = inner.closed_reason.is_none()
+                                && inner.subscribers.contains_key(&subscriber_id)
+                                && matches!(
+                                    inner.session_owners.get(&sid).copied(),
+                                    Some(
+                                        SessionOwnership::Pending {
+                                            subscriber_id: s,
+                                            op_generation: g,
+                                            ..
+                                        }
+                                        | SessionOwnership::Active {
+                                            subscriber_id: s,
+                                            op_generation: g,
+                                        }
+                                    ) if s == subscriber_id && g == op_generation
+                                );
+                            if !still_owned {
+                                if let Some(transport) = &inner.transport {
+                                    let _ = transport
+                                        .reply(&id, json!({"outcome":{"outcome":"cancelled"}}));
+                                }
+                                None
+                            } else if let Some(reply) = decision {
+                                if let Some(transport) = &inner.transport {
+                                    let _ = transport.reply(&id, reply);
+                                }
+                                None
+                            } else {
+                                inner
+                                    .permission_owners
+                                    .insert(id.clone(), (subscriber_id, op_generation));
+                                Some(deliver)
+                            }
+                        };
+                        if let Some(deliver) = forward {
+                            deliver(Event::Permission { id, params });
                         }
                     }
-                    Action::Deliver(deliver) => deliver(Event::Permission { id, params }),
-                    Action::CancelOrphan => {
+                    Phase1::Deliver(deliver) => deliver(Event::Permission { id, params }),
+                    Phase1::CancelOrphan => {
                         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(transport) = &inner.transport {
                             let _ =
@@ -734,7 +967,7 @@ impl SharedAcpProcess {
                     let mut map = pool.lock().unwrap_or_else(|e| e.into_inner());
                     if map
                         .get(&self.key)
-                        .is_some_and(|current| Arc::ptr_eq(current, &self.self_arc_check(&map)))
+                        .is_some_and(|current| Arc::as_ptr(current) == Arc::as_ptr(self))
                     {
                         map.remove(&self.key);
                     }
@@ -753,13 +986,6 @@ impl SharedAcpProcess {
                 }
             }
         }
-    }
-
-    fn self_arc_check(
-        &self,
-        map: &HashMap<AcpProcessKey, Arc<SharedAcpProcess>>,
-    ) -> Arc<SharedAcpProcess> {
-        map.get(&self.key).cloned().unwrap()
     }
 
     fn send_request(
@@ -810,48 +1036,186 @@ impl SharedAcpProcess {
                     .get("sessionId")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                if let Some(ref sid) = maybe_sid {
-                    if let Some(&owner) = inner.session_owners.get(sid)
-                        && owner != subscriber_id
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "ACP sessionId belongs to another multiplexed session",
-                        ));
+                match method {
+                    "session/new" => {
+                        let op_generation = inner.next_op_generation;
+                        inner.next_op_generation += 1;
+                        let wire_id = inner.next_wire_id;
+                        inner.next_wire_id += 1;
+                        let Some(transport) = inner.transport.as_ref() else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                format!("{} writer closed", self.agent_name),
+                            ));
+                        };
+                        transport.request(wire_id, method, params)?;
+                        inner.in_flight.insert(
+                            wire_id,
+                            InFlightRequest {
+                                subscriber_id,
+                                caller_id,
+                                op_generation,
+                                pending_session_id: None,
+                                binds_session_from_result: true,
+                                target_session_id: None,
+                                prompt_key: None,
+                            },
+                        );
+                        return Ok(());
                     }
-                    inner.session_owners.insert(sid.clone(), subscriber_id);
+                    "session/fork" => {
+                        if let Some(ref source_sid) = maybe_sid {
+                            match inner.session_owners.get(source_sid).copied() {
+                                Some(SessionOwnership::Active {
+                                    subscriber_id: owner,
+                                    ..
+                                }) if owner == subscriber_id => {}
+                                _ => {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::PermissionDenied,
+                                        "ACP sessionId belongs to another multiplexed session or is not active",
+                                    ));
+                                }
+                            }
+                        }
+                        let op_generation = inner.next_op_generation;
+                        inner.next_op_generation += 1;
+                        let wire_id = inner.next_wire_id;
+                        inner.next_wire_id += 1;
+                        let Some(transport) = inner.transport.as_ref() else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                format!("{} writer closed", self.agent_name),
+                            ));
+                        };
+                        transport.request(wire_id, method, params)?;
+                        inner.in_flight.insert(
+                            wire_id,
+                            InFlightRequest {
+                                subscriber_id,
+                                caller_id,
+                                op_generation,
+                                pending_session_id: None,
+                                binds_session_from_result: true,
+                                target_session_id: maybe_sid,
+                                prompt_key: None,
+                            },
+                        );
+                        return Ok(());
+                    }
+                    "session/load" | "session/resume" => {
+                        let Some(sid) = maybe_sid else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("{method} requires a sessionId"),
+                            ));
+                        };
+                        let (op_generation, pending_claim) = match inner
+                            .session_owners
+                            .get(&sid)
+                            .copied()
+                        {
+                            None => {
+                                let op_gen = inner.next_op_generation;
+                                inner.next_op_generation += 1;
+                                (op_gen, true)
+                            }
+                            Some(SessionOwnership::Active {
+                                subscriber_id: owner,
+                                op_generation,
+                            }) if owner == subscriber_id => (op_generation, false),
+                            Some(_) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    "ACP sessionId belongs to or is retiring on another multiplexed session",
+                                ));
+                            }
+                        };
+                        let wire_id = inner.next_wire_id;
+                        inner.next_wire_id += 1;
+                        let Some(transport) = inner.transport.as_ref() else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                format!("{} writer closed", self.agent_name),
+                            ));
+                        };
+                        transport.request(wire_id, method, params)?;
+                        if pending_claim {
+                            inner.session_owners.insert(
+                                sid.clone(),
+                                SessionOwnership::Pending {
+                                    subscriber_id,
+                                    wire_id,
+                                    op_generation,
+                                },
+                            );
+                        }
+                        inner.in_flight.insert(
+                            wire_id,
+                            InFlightRequest {
+                                subscriber_id,
+                                caller_id,
+                                op_generation,
+                                pending_session_id: pending_claim.then(|| sid.clone()),
+                                binds_session_from_result: pending_claim,
+                                target_session_id: Some(sid),
+                                prompt_key: None,
+                            },
+                        );
+                        return Ok(());
+                    }
+                    _ => {
+                        let op_generation = if let Some(ref sid) = maybe_sid {
+                            match inner.session_owners.get(sid).copied() {
+                                Some(SessionOwnership::Active {
+                                    subscriber_id: owner,
+                                    op_generation,
+                                }) if owner == subscriber_id => op_generation,
+                                _ => {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::PermissionDenied,
+                                        "ACP sessionId belongs to another multiplexed session or is not active",
+                                    ));
+                                }
+                            }
+                        } else {
+                            let op_gen = inner.next_op_generation;
+                            inner.next_op_generation += 1;
+                            op_gen
+                        };
+                        let wire_id = inner.next_wire_id;
+                        inner.next_wire_id += 1;
+                        let Some(transport) = inner.transport.as_ref() else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                format!("{} writer closed", self.agent_name),
+                            ));
+                        };
+                        transport.request(wire_id, method, params)?;
+                        let prompt_key = if method == "session/prompt" {
+                            maybe_sid.as_ref().map(|sid| {
+                                let key = (sid.clone(), subscriber_id, op_generation);
+                                *inner.active_prompts.entry(key.clone()).or_default() += 1;
+                                key
+                            })
+                        } else {
+                            None
+                        };
+                        inner.in_flight.insert(
+                            wire_id,
+                            InFlightRequest {
+                                subscriber_id,
+                                caller_id,
+                                op_generation,
+                                pending_session_id: None,
+                                binds_session_from_result: false,
+                                target_session_id: maybe_sid,
+                                prompt_key,
+                            },
+                        );
+                        return Ok(());
+                    }
                 }
-                let wire_id = inner.next_wire_id;
-                inner.next_wire_id += 1;
-                let Some(transport) = inner.transport.as_ref() else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        format!("{} writer closed", self.agent_name),
-                    ));
-                };
-                transport.request(wire_id, method, params)?;
-                let binds_session_from_result = matches!(
-                    method,
-                    "session/new" | "session/load" | "session/resume" | "session/fork"
-                );
-                let prompt_session_id = if method == "session/prompt" {
-                    if let Some(ref sid) = maybe_sid {
-                        *inner.active_prompts.entry(sid.clone()).or_default() += 1;
-                    }
-                    maybe_sid
-                } else {
-                    None
-                };
-                inner.in_flight.insert(
-                    wire_id,
-                    InFlightRequest {
-                        subscriber_id,
-                        caller_id,
-                        binds_session_from_result,
-                        prompt_session_id,
-                    },
-                );
-                return Ok(());
             }
         };
         if let Some((deliver, cached)) = immediate_init {
@@ -864,17 +1228,35 @@ impl SharedAcpProcess {
     }
 
     fn send_notify(&self, subscriber_id: u64, method: &str, params: Value) -> io::Result<()> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reason) = &inner.closed_reason {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, reason.clone()));
+        }
+        if !inner.subscribers.contains_key(&subscriber_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                format!("{} session closed", self.agent_name),
+            ));
+        }
         if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
-            if let Some(&owner) = inner.session_owners.get(sid)
-                && owner != subscriber_id
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "ACP sessionId belongs to another multiplexed session",
-                ));
+            match inner.session_owners.get(sid).copied() {
+                Some(
+                    SessionOwnership::Pending {
+                        subscriber_id: owner,
+                        ..
+                    }
+                    | SessionOwnership::Active {
+                        subscriber_id: owner,
+                        ..
+                    },
+                ) if owner == subscriber_id => {}
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "ACP sessionId belongs to another multiplexed session or is not active",
+                    ));
+                }
             }
-            inner.session_owners.insert(sid.to_owned(), subscriber_id);
         }
         let Some(transport) = inner.transport.as_ref() else {
             return Err(io::Error::new(
@@ -888,7 +1270,7 @@ impl SharedAcpProcess {
     fn send_reply(&self, subscriber_id: u64, id: &RequestId, result: Value) -> io::Result<()> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match inner.permission_owners.get(id).copied() {
-            Some(owner) if owner == subscriber_id => {
+            Some((owner, _)) if owner == subscriber_id => {
                 inner.permission_owners.remove(id);
             }
             Some(_) => {
@@ -910,7 +1292,7 @@ impl SharedAcpProcess {
 
     fn send_unsupported(&self, subscriber_id: u64, id: &RequestId) -> io::Result<()> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&owner) = inner.permission_owners.get(id)
+        if let Some(&(owner, _)) = inner.permission_owners.get(id)
             && owner != subscriber_id
         {
             return Err(io::Error::new(
@@ -940,19 +1322,39 @@ impl SharedAcpProcess {
         if let InitState::InFlight { waiters, .. } = &mut inner.init {
             waiters.retain(|(sub, _)| *sub != subscriber_id);
         }
-        let owned_sessions: Vec<String> = inner
+        let owned_sessions: Vec<(String, u64)> = inner
             .session_owners
             .iter()
-            .filter(|&(_, &owner)| owner == subscriber_id)
-            .map(|(sid, _)| sid.clone())
+            .filter(|&(_, ownership)| ownership.subscriber_id() == subscriber_id)
+            .map(|(sid, ownership)| (sid.clone(), ownership.op_generation()))
             .collect();
-        for sid in &owned_sessions {
-            inner.session_owners.remove(sid);
+        let mut prompts_to_cancel = Vec::new();
+        for (sid, op_generation) in owned_sessions {
+            let has_prompts = inner
+                .active_prompts
+                .get(&(sid.clone(), subscriber_id, op_generation))
+                .copied()
+                .unwrap_or(0)
+                > 0;
+            if has_prompts {
+                prompts_to_cancel.push(sid.clone());
+            }
+            if inner.has_outstanding_work(&sid, subscriber_id, op_generation) {
+                inner.session_owners.insert(
+                    sid,
+                    SessionOwnership::Retiring {
+                        subscriber_id,
+                        op_generation,
+                    },
+                );
+            } else {
+                inner.session_owners.remove(&sid);
+            }
         }
         let orphan_permissions: Vec<RequestId> = inner
             .permission_owners
             .iter()
-            .filter(|&(_, &owner)| owner == subscriber_id)
+            .filter(|&(_, &(owner, _))| owner == subscriber_id)
             .map(|(id, _)| id.clone())
             .collect();
         for pid in &orphan_permissions {
@@ -976,11 +1378,7 @@ impl SharedAcpProcess {
         }
 
         // Other sessions remain active on this shared ACP process: cancel any
-        // unanswered permissions or in-flight prompts belonging to the closed session.
-        let prompts_to_cancel: Vec<String> = owned_sessions
-            .into_iter()
-            .filter(|sid| inner.active_prompts.remove(sid).is_some())
-            .collect();
+        // unanswered permissions or in-flight prompts belonging to the retiring session.
         if let Some(transport) = inner.transport.as_ref() {
             for pid in orphan_permissions {
                 let _ = transport.reply(&pid, json!({"outcome":{"outcome":"cancelled"}}));
@@ -1305,7 +1703,14 @@ for raw in sys.stdin:
         if text == "ask-perm":
             perm_id = f"perm-{sid}"
             send(id=perm_id, method="session/request_permission", params={"sessionId": sid, "tool": "bash"})
-            reply = json.loads(sys.stdin.readline())
+            while True:
+                reply = json.loads(sys.stdin.readline())
+                if reply.get("method") == "session/cancel":
+                    cancelled.add(reply["params"]["sessionId"])
+                    continue
+                if "id" not in reply:
+                    continue
+                break
             assert reply["id"] == perm_id
             outcome = reply["result"]["outcome"]
             send(method="session/update", params={"sessionId": sid, "chunk": f"perm:{outcome.get('optionId', outcome['outcome'])}"})
@@ -1602,5 +2007,303 @@ for raw in sys.stdin:
         assert!(envs.contains(&(OsStr::new("CUSTOM_VAR"), Some(OsStr::new("ok")))));
         assert!(envs.contains(&(OsStr::new("MANAGED_SECRET"), None)));
         assert!(envs.contains(&(OsStr::new("OPENAI_API_KEY"), None)));
+    }
+
+    #[test]
+    fn shared_acp_retiring_session_blocks_conflicting_load_rolls_back_failed_load_and_isolates_late_events()
+     {
+        const RETIRING_ACP_SCRIPT: &str = r#"
+import json, os, sys, threading, time
+from pathlib import Path
+
+gate_file = Path(os.environ["ACP_GATE_FILE"])
+cancelled_ack = Path(os.environ["ACP_CANCEL_SEEN_FILE"])
+fail_once = {"done": False}
+write_lock = threading.Lock()
+
+def send(**msg):
+    with write_lock:
+        print(json.dumps(dict(jsonrpc="2.0", **msg)), flush=True)
+
+def finish_after_gate(req_id, sid):
+    while not gate_file.exists():
+        time.sleep(0.01)
+    # Emit late update and final cancelled reply after subscriber A already dropped.
+    send(method="session/update", params={"sessionId": sid, "chunk": "late-from-A"})
+    send(id=req_id, result={"stopReason": "cancelled"})
+
+for raw in sys.stdin:
+    frame = json.loads(raw)
+    method = frame.get("method")
+    req_id = frame.get("id")
+    params = frame.get("params") or {}
+    if method == "initialize":
+        send(id=req_id, result={"protocolVersion": 1})
+    elif method == "session/new":
+        send(id=req_id, result={"sessionId": "shared-sid-1"})
+    elif method == "session/cancel":
+        cancelled_ack.write_text(params["sessionId"])
+    elif method == "session/load":
+        sid = params["sessionId"]
+        if sid == "transient-fail" and not fail_once["done"]:
+            fail_once["done"] = True
+            send(id=req_id, error={"code": -32001, "message": "temporary load failure"})
+        else:
+            send(method="session/update", params={"sessionId": sid, "chunk": f"loaded:{sid}"})
+            send(id=req_id, result={"sessionId": sid})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        text = params["prompt"][0]["text"]
+        if text == "hold-until-gate":
+            threading.Thread(target=finish_after_gate, args=(req_id, sid), daemon=True).start()
+        else:
+            send(method="session/update", params={"sessionId": sid, "chunk": f"b-reply:{text}"})
+            send(id=req_id, result={"stopReason": "end_turn"})
+"#;
+
+        let dir = tempfile::tempdir().unwrap();
+        let gate_file = dir.path().join("release.gate");
+        let cancel_seen = dir.path().join("cancel.seen");
+        let pool = SharedAcpPool::new();
+        let mut spec = AcpProcessSpec::new("python3");
+        spec.agent_name = "RetiringMock".into();
+        spec.args = vec!["-u".into(), "-c".into(), RETIRING_ACP_SCRIPT.into()];
+        spec.cwd = Some(dir.path().to_path_buf());
+        spec.shared_process = true;
+        spec.env
+            .insert("ACP_GATE_FILE".into(), gate_file.display().to_string());
+        spec.env.insert(
+            "ACP_CANCEL_SEEN_FILE".into(),
+            cancel_seen.display().to_string(),
+        );
+
+        let (tx_a, rx_a) = mpsc::channel();
+        let (tx_b, rx_b) = mpsc::channel();
+        let sub_a = AcpSession::spawn_in_pool(&pool, &spec, move |ev| {
+            let _ = tx_a.send(ev);
+        })
+        .unwrap();
+        let sub_b = AcpSession::spawn_in_pool(&pool, &spec, move |ev| {
+            let _ = tx_b.send(ev);
+        })
+        .unwrap();
+
+        sub_a.initialize(1, json!({"protocolVersion": 1})).unwrap();
+        sub_b.initialize(1, json!({"protocolVersion": 1})).unwrap();
+        let _ = rx_a.recv_timeout(Duration::from_secs(5)).unwrap();
+        let _ = rx_b.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // 1. Failed `session/load` rolls back `Pending` ownership so a retry or another subscriber can bind it.
+        sub_b
+            .session_load(2, json!({"sessionId": "transient-fail"}))
+            .unwrap();
+        assert!(matches!(
+            rx_b.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Reply {
+                id: 2,
+                result: Err(_)
+            }
+        ));
+        let (tx_c, rx_c) = mpsc::channel();
+        let sub_c = AcpSession::spawn_in_pool(&pool, &spec, move |ev| {
+            let _ = tx_c.send(ev);
+        })
+        .unwrap();
+        sub_c
+            .session_load(3, json!({"sessionId": "transient-fail"}))
+            .unwrap();
+        assert_eq!(
+            rx_c.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Update(json!({"sessionId": "transient-fail", "chunk": "loaded:transient-fail"}))
+        );
+        assert!(matches!(
+            rx_c.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Reply {
+                id: 3,
+                result: Ok(_)
+            }
+        ));
+        drop(sub_c);
+
+        // 2. Subscriber A opens `shared-sid-1`, starts an in-flight prompt, and drops mid-prompt.
+        sub_a.session_new(10, json!({})).unwrap();
+        let Event::Reply {
+            id: 10,
+            result: Ok(opened),
+        } = rx_a.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected session/new reply");
+        };
+        assert_eq!(opened["sessionId"], "shared-sid-1");
+
+        sub_a
+            .session_prompt(
+                11,
+                json!({"sessionId": "shared-sid-1", "prompt": [{"type": "text", "text": "hold-until-gate"}]}),
+            )
+            .unwrap();
+        drop(sub_a);
+
+        // Wait until the shared process sent `session/cancel` for A's retiring prompt.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !cancel_seen.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected detach_subscriber to emit session/cancel"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // While `shared-sid-1` is `Retiring`, Subscriber B MUST be blocked from loading or prompting it!
+        let conflict = sub_b
+            .session_load(20, json!({"sessionId": "shared-sid-1"}))
+            .unwrap_err();
+        assert_eq!(conflict.kind(), io::ErrorKind::PermissionDenied);
+
+        // Release the gate so A's cancelled prompt emits its late update + reply and finishes retiring.
+        std::fs::write(&gate_file, "go").unwrap();
+        let settle_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            match sub_b.session_load(21, json!({"sessionId": "shared-sid-1"})) {
+                Ok(()) => break,
+                Err(_) if std::time::Instant::now() < settle_deadline => {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(err) => panic!("retiring session never released after settlement: {err}"),
+            }
+        }
+
+        // Subscriber B MUST NEVER receive A's `late-from-A` update — only its own `loaded:shared-sid-1`!
+        assert_eq!(
+            rx_b.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Update(json!({"sessionId": "shared-sid-1", "chunk": "loaded:shared-sid-1"}))
+        );
+        assert!(matches!(
+            rx_b.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Reply {
+                id: 21,
+                result: Ok(_)
+            }
+        ));
+
+        sub_b
+            .session_prompt(
+                22,
+                json!({"sessionId": "shared-sid-1", "prompt": [{"type": "text", "text": "clean-takeover"}]}),
+            )
+            .unwrap();
+        assert_eq!(
+            rx_b.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Update(json!({"sessionId": "shared-sid-1", "chunk": "b-reply:clean-takeover"}))
+        );
+        assert_eq!(
+            rx_b.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Reply {
+                id: 22,
+                result: Ok(json!({"stopReason": "end_turn"})),
+            }
+        );
+    }
+
+    #[test]
+    fn shared_acp_permission_hook_releases_inner_lock_for_reentrant_calls_and_stale_close_preserves_replacement()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SharedAcpPool::new();
+        let session_slot: Arc<Mutex<Option<Arc<AcpSession>>>> = Arc::new(Mutex::new(None));
+        let hook_slot = Arc::clone(&session_slot);
+        let (hook_ran_tx, hook_ran_rx) = mpsc::channel();
+
+        let mut spec = AcpProcessSpec::new("python3");
+        spec.agent_name = "ReentrantHookMock".into();
+        spec.args = vec!["-u".into(), "-c".into(), MOCK_MULTIPLEX_ACP.into()];
+        spec.cwd = Some(dir.path().to_path_buf());
+        spec.shared_process = true;
+        spec.permission_hook = Some(Arc::new(move |_id, params| {
+            let sid = params["sessionId"].as_str().unwrap();
+            // Re-enter `AcpSession` from inside `permission_hook` (`send_notify` acquires `self.inner.lock()`).
+            // Holding `self.inner` across `hook()` would deadlock immediately here!
+            if let Some(sess) = hook_slot.lock().unwrap().as_ref().cloned() {
+                sess.session_cancel(sid).unwrap();
+            }
+            let _ = hook_ran_tx.send(true);
+            Some(json!({"outcome":{"outcome":"selected","optionId":"reentrant-allow"}}))
+        }));
+
+        let (tx, rx) = mpsc::channel();
+        let session = Arc::new(
+            AcpSession::spawn_in_pool(&pool, &spec, move |ev| {
+                let _ = tx.send(ev);
+            })
+            .unwrap(),
+        );
+        *session_slot.lock().unwrap() = Some(Arc::clone(&session));
+
+        session
+            .initialize(1, json!({"protocolVersion": 1}))
+            .unwrap();
+        let _ = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        session.session_new(2, json!({})).unwrap();
+        let Event::Reply {
+            id: 2,
+            result: Ok(opened),
+        } = rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected session/new reply");
+        };
+        let sid = opened["sessionId"].as_str().unwrap().to_owned();
+
+        session
+            .session_prompt(
+                3,
+                json!({"sessionId": sid, "prompt": [{"type": "text", "text": "ask-perm"}]}),
+            )
+            .unwrap();
+        assert!(hook_ran_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Update(json!({"sessionId": sid, "chunk": "perm:reentrant-allow"}))
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Reply {
+                id: 3,
+                result: Ok(json!({"stopReason": "end_turn"})),
+            }
+        );
+
+        // P2 #4: Verify a stale `Event::Closed` callback on a superseded `SharedAcpProcess`
+        // never evicts a newer replacement `Arc<SharedAcpProcess>` stored at the same `key`!
+        let SessionInner::Shared { process: first, .. } = &session.inner else {
+            unreachable!()
+        };
+        let first_proc = Arc::clone(first);
+        // Mark `first_proc` closed before acquiring a replacement under the same key.
+        first_proc.inner.lock().unwrap().closed_reason = Some("superseded".into());
+        let (_tx2, _rx2) = mpsc::channel();
+        let replacement_session =
+            AcpSession::spawn_in_pool(&pool, &spec, move |ev| drop(_tx2.send(ev))).unwrap();
+        let SessionInner::Shared {
+            process: replacement_proc,
+            ..
+        } = &replacement_session.inner
+        else {
+            unreachable!()
+        };
+        assert!(!Arc::ptr_eq(&first_proc, replacement_proc));
+
+        // Firing late `Event::Closed` on `first_proc` must leave `replacement_proc` in the pool!
+        first_proc.handle_transport_event(Event::Closed("late-close".into()));
+        assert_eq!(pool.active_process_count(), 1);
+        let current_in_pool = pool
+            .entries
+            .lock()
+            .unwrap()
+            .get(&first_proc.key)
+            .cloned()
+            .expect("replacement process must remain in pool");
+        assert!(Arc::ptr_eq(&current_in_pool, replacement_proc));
+
+        *session_slot.lock().unwrap() = None;
     }
 }

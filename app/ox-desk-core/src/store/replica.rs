@@ -595,15 +595,30 @@ impl Store {
     pub fn prefers_queue(&self, owner: Option<&str>, preferred: bool) -> bool {
         owner.is_some_and(|id| self.can_queue(id) && (preferred || !self.can_steer(id)))
     }
+    pub fn has_queue_capacity(&self, id: &str) -> bool {
+        self.prompt_queues
+            .get(id)
+            .is_none_or(|q| q.len() < crate::mentions::MAX_QUEUE_DEPTH)
+    }
     pub fn can_queue(&self, id: &str) -> bool {
         self.state == Connection::Ready
             && self.has_capability(id, crate::host_protocol::PROMPT_QUEUE_CAPABILITY)
+            && self.has_queue_capacity(id)
             && self
                 .transcript(id)
                 .is_some_and(|t| t.active_turn().is_some())
             && !self
                 .remote()
                 .is_some_and(|r| r.queue_receipts.values().any(|(owner, _)| owner == id))
+    }
+    /// Whether `owner`'s composer draft can accept staged attachments right now:
+    /// directly composable (`can_compose`), or eligible for the follow-up queue
+    /// with remaining `MAX_QUEUE_DEPTH` capacity (`can_queue`).
+    pub fn can_stage_draft_attachment(&self, owner: Option<&str>) -> bool {
+        match owner {
+            Some(id) => self.can_compose(Some(id)) || self.can_queue(id),
+            None => self.can_compose(None),
+        }
     }
     pub fn can_steer(&self, id: &str) -> bool {
         if let Some(remote) = self.remote() {

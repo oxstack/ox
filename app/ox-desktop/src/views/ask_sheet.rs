@@ -33,7 +33,12 @@ impl SecretField {
         self.revealed = false;
         self.input.update(cx, |f, cx| {
             f.set_value("", window, cx);
-            f.set_masked(true, window, cx);
+            // Replace the entire `InputState` so no retained undo/redo edit history
+            // or rope chunk holds the typed secret after submit, decline, or close.
+            *f = InputState::new(window, cx)
+                .default_value(String::new())
+                .masked(true)
+                .placeholder("Enter secret value…");
         });
     }
 }

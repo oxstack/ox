@@ -4031,12 +4031,19 @@ impl Engine {
         };
         client.subscription = Some(scope.clone());
         let version = client.version.unwrap_or(wire::MIN_VERSION);
+        let supports_secret = client
+            .peer
+            .capabilities
+            .as_ref()
+            .is_some_and(|caps| caps.contains(wire::SECRET_REQUEST_CAPABILITY));
         let mut replay = None;
         if !fresh
             && same_subscription
             && let Some(cursor) = after
             && client.version.is_some()
-            && let Some(frames) = self.replay.after(scope.as_ref(), &cursor, version)
+            && let Some(frames) =
+                self.replay
+                    .after(scope.as_ref(), &cursor, version, supports_secret)
         {
             // A scoped resume always ends with an empty delta at the current cursor
             // (`wire::SUBSCRIBE_RESUME_VERSION`): the client learns the replay was
@@ -5087,7 +5094,7 @@ impl Engine {
             live.fork_origin = Some(origin.fork(source));
         }
         if let Some(ref stopped) = stopped_thread {
-            self.cancel_pending_secrets(scope, stopped)?;
+            self.revoke_session_secrets(scope, stopped)?;
         }
         if let Some(t) = &target
             && let Some(entry) = self.workers.get_mut(scope, t)
@@ -5743,6 +5750,8 @@ impl Engine {
                 } if self.workers.reports_to_parent(scope, thread)
             )
         });
+        self.reconcile_scope_secrets(scope)?;
+        let live = self.running.get_mut(scope).unwrap();
         crate::yolo::merge(
             &self.asking,
             self.mode_requests
@@ -5990,6 +5999,7 @@ impl Engine {
         // A worker's run just ended (or restarted): carry its final answer in the saved
         // rows so it outlives the process and the host.
         let finals_changed = self.capture_finals(scope);
+        self.reconcile_scope_secrets(scope)?;
         if worker_state_changed || finals_changed {
             self.observe_worker_notices(scope)?;
         }
@@ -5999,12 +6009,20 @@ impl Engine {
         Ok(())
     }
     fn answer(&mut self, reply: Replier, result: Result<Value, String>) -> io::Result<()> {
+        let _ = self.answer_delivered(reply, result)?;
+        Ok(())
+    }
+    pub(super) fn answer_delivered(
+        &mut self,
+        reply: Replier,
+        result: Result<Value, String>,
+    ) -> io::Result<bool> {
         match reply {
-            Replier::Channel(tx) => {
-                let _ = tx.send(result);
-                Ok(())
-            }
+            Replier::Channel(tx) => Ok(tx.send(result).is_ok()),
             Replier::Client(id, key) => {
+                if !self.clients.contains_key(&id) {
+                    return Ok(false);
+                }
                 let (result, error) = match result {
                     Ok(v) => (Some(v), None),
                     Err(e) => (None, Some(e)),
@@ -6016,7 +6034,8 @@ impl Engine {
                         result,
                         error,
                     },
-                )
+                )?;
+                Ok(true)
             }
         }
     }
@@ -7182,10 +7201,12 @@ impl Engine {
                     if let Some(entry) = self.workers.get_mut(&scope, &id) {
                         entry.marks.cancelled = true;
                     }
-                    if self.running.contains_key(&scope) {
-                        self.process(&scope, vec![], true)
-                            .map_err(|e| e.to_string())?;
-                    }
+                }
+                self.revoke_session_secrets(&scope, &id)
+                    .map_err(|e| e.to_string())?;
+                if self.running.contains_key(&scope) {
+                    self.process(&scope, vec![], true)
+                        .map_err(|e| e.to_string())?;
                 }
                 self.job_status(job_id)
             }
@@ -7550,7 +7571,7 @@ impl Engine {
         self.capture_finals(scope);
         self.withdraw_activations(|r| &r.scope == scope, "The session host closed this route.")?;
         self.withdraw_shell_asks(|a| &a.scope == scope, "The session host closed this route.")?;
-        self.revoke_scope_secrets(scope)?;
+        self.revoke_route_secrets(scope)?;
         self.occupied.remove(scope);
         let live = self.running.remove(scope).expect("checked above");
         self.swap.remove_scope(scope);
@@ -7654,7 +7675,7 @@ impl Engine {
                 scope: scope.clone(),
                 changes: rates,
             })?;
-            self.send_scope_delta(scope, packet);
+            self.send_scope_delta(scope, packet, None);
             return Ok(());
         }
         self.replay.cursor.seq = self.ledger.next_sequence(self.replay.cursor.seq)?;
@@ -7712,36 +7733,86 @@ impl Engine {
         // Items go out slim, and a whole timeline as its tail.
         let mut changes = changes;
         changes.iter_mut().for_each(wire::slim::wire);
+        let has_secret_ask = changes.iter().any(|change| {
+            matches!(change, Change::Asks { asks } if asks.iter().any(|a| a.secret.is_some()))
+        });
+        let legacy_changes = has_secret_ask.then(|| {
+            let mut projected = changes.clone();
+            for change in &mut projected {
+                if let Change::Asks { asks } = change {
+                    for ask in asks {
+                        secrets::project_ask_for_legacy_client(ask);
+                    }
+                }
+            }
+            projected
+        });
+
         let mut frame = Server::Delta {
             cursor: self.replay.cursor.clone(),
             scope: scope.clone(),
             changes,
         };
         let packet = encode(&frame)?;
-        self.replay.append(scope.clone(), packet.clone());
+        let mut legacy_frame = legacy_changes.map(|projected| Server::Delta {
+            cursor: self.replay.cursor.clone(),
+            scope: scope.clone(),
+            changes: projected,
+        });
+        let legacy_replay_packet = match &legacy_frame {
+            Some(lf) => Some(encode(lf)?),
+            None => None,
+        };
+        self.replay
+            .append_with_legacy(scope.clone(), packet.clone(), legacy_replay_packet.clone());
 
         // Append live readings only to the original delivery, after their text.
-        let packet = if rates.is_empty() {
-            packet
+        let (packet, legacy_live_packet) = if rates.is_empty() {
+            (packet, legacy_replay_packet)
         } else {
+            let legacy_live = match &mut legacy_frame {
+                Some(Server::Delta { changes, .. }) => {
+                    changes.extend(rates.clone());
+                    Some(encode(legacy_frame.as_ref().unwrap())?)
+                }
+                _ => None,
+            };
             if let Server::Delta { changes, .. } = &mut frame {
                 changes.extend(rates);
             }
-            encode(&frame)?
+            (encode(&frame)?, legacy_live)
         };
-        self.send_scope_delta(scope, packet);
+        self.send_scope_delta(scope, packet, legacy_live_packet.as_ref());
         Ok(())
     }
 
-    fn send_scope_delta(&mut self, scope: &Scope, packet: crate::transport::Packet) {
+    fn send_scope_delta(
+        &mut self,
+        scope: &Scope,
+        packet: crate::transport::Packet,
+        legacy_without_secret: Option<&crate::transport::Packet>,
+    ) {
         let what = format!("{} {}", scope.project.display(), scope.route.label());
         self.clients.retain(|_, c| {
-            !c.supports_scope(scope)
-                || match c.subscription.as_ref() {
-                    Some(Some(s)) if s == scope => c.peer.send_for(packet.clone(), &what),
-                    Some(None) if !c.catalog => c.peer.send_for(packet.clone(), &what),
-                    _ => true,
-                }
+            if !c.supports_scope(scope) {
+                return true;
+            }
+            let chosen = if let Some(legacy) = legacy_without_secret
+                && !c
+                    .peer
+                    .capabilities
+                    .as_ref()
+                    .is_some_and(|caps| caps.contains(wire::SECRET_REQUEST_CAPABILITY))
+            {
+                legacy
+            } else {
+                &packet
+            };
+            match c.subscription.as_ref() {
+                Some(Some(s)) if s == scope => c.peer.send_for(chosen.clone(), &what),
+                Some(None) if !c.catalog => c.peer.send_for(chosen.clone(), &what),
+                _ => true,
+            }
         });
     }
 }
@@ -20816,7 +20887,7 @@ for line in sys.stdin:
 
         let replay: Vec<_> = engine
             .replay
-            .after(Some(&scope), &before_live_rate, wire::VERSION)
+            .after(Some(&scope), &before_live_rate, wire::VERSION, true)
             .unwrap()
             .map(|packet| serde_json::from_slice::<Value>(&packet).unwrap())
             .collect();
@@ -20841,7 +20912,7 @@ for line in sys.stdin:
         assert_eq!(
             engine
                 .replay
-                .after(Some(&scope), &cursor, wire::VERSION)
+                .after(Some(&scope), &cursor, wire::VERSION, true)
                 .unwrap()
                 .count(),
             0

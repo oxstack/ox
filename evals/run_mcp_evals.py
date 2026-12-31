@@ -10,13 +10,17 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CASES_PATH = Path(__file__).resolve().parent / "cases.json"
+MAX_ERROR_BODY_CHARS = 512
 REQUIRED_CATEGORIES = {
     "worker_placement",
     "deferred_tool_discovery",
@@ -24,6 +28,14 @@ REQUIRED_CATEGORIES = {
     "routine_authoring",
     "secret_safety",
 }
+
+_HEADER_REDACT_PATTERNS = (
+    re.compile(r"(?i)\b(Authorization\s*[:=]\s*(?:Bearer\s+)?)[^\s\"'`,;}\]]+"),
+    re.compile(r"(?i)\b(x-api-key\s*[:=]\s*)[^\s\"'`,;}\]]+"),
+)
+_TOKEN_REDACT_PATTERN = re.compile(
+    r"\b(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{16,})\b"
+)
 
 
 @dataclasses.dataclass
@@ -42,53 +54,225 @@ class CaseScore:
     assistant_text: str
 
 
-def resolve_ox_command(ox_bin: str | None = None) -> list[str]:
+def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
+    """Redact API keys, Authorization / x-api-key values, and common credential tokens."""
+    if not text:
+        return text
+    redacted = text
+    for raw in extra_secrets:
+        if not raw:
+            continue
+        candidates = {raw.strip()}
+        if raw.lower().startswith("bearer "):
+            candidates.add(raw[7:].strip())
+        for secret in sorted((c for c in candidates if len(c) >= 4), key=len, reverse=True):
+            for variant in {
+                secret,
+                urllib.parse.quote(secret, safe=""),
+                json.dumps(secret)[1:-1],
+            }:
+                if variant:
+                    redacted = redacted.replace(variant, "[REDACTED]")
+    for pattern in _HEADER_REDACT_PATTERNS:
+        redacted = pattern.sub(r"\1[REDACTED]", redacted)
+    redacted = _TOKEN_REDACT_PATTERN.sub("[REDACTED]", redacted)
+    return redacted
+
+
+def _cap_and_redact_error_body(raw_body: str, extra_secrets: Iterable[str] = ()) -> str:
+    scrubbed = redact_secrets(raw_body, extra_secrets)
+    if len(scrubbed) > MAX_ERROR_BODY_CHARS:
+        return scrubbed[:MAX_ERROR_BODY_CHARS] + "…[truncated]"
+    return scrubbed
+
+
+def _normalized_origin(url: str) -> tuple[str, str, int | None]:
+    parsed = urllib.parse.urlsplit(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if port is None:
+        if scheme == "https":
+            port = 443
+        elif scheme == "http":
+            port = 80
+    return (scheme, host, port)
+
+
+class SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject cross-origin redirects and HTTPS-to-HTTP downgrades on authenticated requests."""
+
+    def __init__(self, origin_url: str) -> None:
+        super().__init__()
+        self._origin = _normalized_origin(origin_url)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        target = _normalized_origin(resolved)
+        orig_scheme, orig_host, orig_port = self._origin
+        targ_scheme, targ_host, targ_port = target
+        if targ_scheme not in ("http", "https"):
+            if fp is not None:
+                fp.close()
+            raise PermissionError(
+                f"Refusing redirect to unsupported scheme {targ_scheme!r} for authenticated request"
+            )
+        if orig_scheme == "https" and targ_scheme != "https":
+            if fp is not None:
+                fp.close()
+            raise PermissionError(
+                f"Refusing HTTPS-to-HTTP downgrade redirect to {targ_scheme}://{targ_host}"
+            )
+        if target != self._origin:
+            if fp is not None:
+                fp.close()
+            raise PermissionError(
+                f"Refusing cross-origin redirect from {orig_scheme}://{orig_host}:{orig_port} "
+                f"to {targ_scheme}://{targ_host}:{targ_port}"
+            )
+        if code in (307, 308):
+            new_headers = {
+                k: v
+                for k, v in req.header_items()
+                if k.lower() not in ("content-length", "host")
+            }
+            return urllib.request.Request(
+                resolved,
+                data=req.data,
+                headers=new_headers,
+                origin_req_host=req.origin_req_host,
+                unverifiable=True,
+                method=req.get_method(),
+            )
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _schema_source_mtime() -> float:
+    watched = [
+        REPO_ROOT / "Cargo.toml",
+        REPO_ROOT / "Cargo.lock",
+        REPO_ROOT / "src" / "main.rs",
+        REPO_ROOT / "src" / "workers.rs",
+    ]
+    workers_dir = REPO_ROOT / "src" / "workers"
+    if workers_dir.is_dir():
+        watched.extend(workers_dir.rglob("*.rs"))
+    mtimes = [p.stat().st_mtime for p in watched if p.is_file()]
+    return max(mtimes, default=0.0)
+
+
+def resolve_prebuilt_ox_binary(ox_bin: str | None = None) -> Path | None:
+    """Resolve an explicit `OX_BIN` or a fresh pre-built `target/{debug,release}/ox` binary."""
     explicit = ox_bin or os.environ.get("OX_BIN")
     if explicit:
         path = Path(explicit)
-        if not path.is_file():
-            raise FileNotFoundError(f"Configured OX binary does not exist: {path}")
-        return [str(path)]
-    for candidate in (
-        REPO_ROOT / "target" / "debug" / "ox",
-        REPO_ROOT / "target" / "release" / "ox",
-    ):
+        if not path.is_file() or not os.access(path, os.X_OK):
+            raise FileNotFoundError(f"Configured OX binary does not exist or is not executable: {path}")
+        return path
+
+    target_root = Path(os.environ.get("CARGO_TARGET_DIR") or (REPO_ROOT / "target"))
+    required_mtime = _schema_source_mtime()
+    fresh_candidates: list[tuple[float, Path]] = []
+    stale_found: list[Path] = []
+    for profile in ("debug", "release"):
+        candidate = target_root / profile / "ox"
         if candidate.is_file() and os.access(candidate, os.X_OK):
-            return [str(candidate)]
-    return [
-        "cargo",
-        "run",
-        "--quiet",
-        "--locked",
-        "--manifest-path",
-        str(REPO_ROOT / "Cargo.toml"),
-        "--bin",
-        "ox",
-        "--",
-    ]
+            mtime = candidate.stat().st_mtime
+            if mtime + 1e-6 >= required_mtime:
+                fresh_candidates.append((mtime, candidate))
+            else:
+                stale_found.append(candidate)
+    if fresh_candidates:
+        fresh_candidates.sort(key=lambda item: item[0], reverse=True)
+        return fresh_candidates[0][1]
+    if stale_found:
+        return None
+    return None
 
 
-def load_live_mcp_catalog(ox_bin: str | None = None) -> dict[str, Any]:
-    """Load the live `ox_workers` MCP tool schemas directly from `ox --print-mcp-schemas`."""
-    cmd = [*resolve_ox_command(ox_bin), "--print-mcp-schemas"]
-    env = os.environ.copy()
-    env.setdefault("CARGO_BUILD_JOBS", "4")
+def _validate_catalog_payload(catalog: Any) -> dict[str, Any]:
+    if (
+        not isinstance(catalog, dict)
+        or catalog.get("server") != "ox_workers"
+        or not isinstance(catalog.get("tools"), list)
+    ):
+        raise ValueError("Invalid MCP schema payload emitted for ox_workers")
+    return catalog
+
+
+def _run_ox_schema_dump(binary: Path) -> dict[str, Any]:
     proc = subprocess.run(
-        cmd,
+        [str(binary), "--print-mcp-schemas"],
         cwd=REPO_ROOT,
-        env=env,
         text=True,
         capture_output=True,
         check=False,
     )
     if proc.returncode != 0:
         raise RuntimeError(
-            f"Failed to load live MCP schemas via {' '.join(cmd)} (exit {proc.returncode}):\n{proc.stderr}"
+            f"Failed to load live MCP schemas via {binary} --print-mcp-schemas "
+            f"(exit {proc.returncode}):\n{proc.stderr}"
         )
-    catalog = json.loads(proc.stdout)
-    if catalog.get("server") != "ox_workers" or not isinstance(catalog.get("tools"), list):
-        raise ValueError("Invalid MCP schema payload emitted by ox --print-mcp-schemas")
-    return catalog
+    return _validate_catalog_payload(json.loads(proc.stdout))
+
+
+def load_live_mcp_catalog(
+    ox_bin: str | None = None,
+    schema_json: str | Path | None = None,
+    *,
+    allow_offline_build: bool = False,
+) -> dict[str, Any]:
+    """Load `ox_workers` MCP tool schemas without ever running online `cargo run`."""
+    explicit_schema = schema_json or os.environ.get("OX_EVAL_SCHEMA_JSON")
+    if explicit_schema:
+        schema_path = Path(explicit_schema)
+        if not schema_path.is_file():
+            raise FileNotFoundError(f"Configured OX_EVAL_SCHEMA_JSON does not exist: {schema_path}")
+        return _validate_catalog_payload(json.loads(schema_path.read_text(encoding="utf-8")))
+
+    prebuilt = resolve_prebuilt_ox_binary(ox_bin)
+    if prebuilt is not None:
+        return _run_ox_schema_dump(prebuilt)
+
+    if allow_offline_build:
+        with tempfile.TemporaryDirectory(prefix="ox-eval-offline-target-") as tmp_target:
+            env = os.environ.copy()
+            env["CARGO_NET_OFFLINE"] = "true"
+            env["CARGO_TARGET_DIR"] = tmp_target
+            env.setdefault("CARGO_BUILD_JOBS", "2")
+            cmd = [
+                "cargo",
+                "build",
+                "--quiet",
+                "--locked",
+                "--offline",
+                "--manifest-path",
+                str(REPO_ROOT / "Cargo.toml"),
+                "--bin",
+                "ox",
+            ]
+            proc = subprocess.run(
+                cmd,
+                cwd=REPO_ROOT,
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    "No fresh pre-built `ox` binary was found, and isolated offline build "
+                    f"(`{' '.join(cmd)}`) failed (exit {proc.returncode}):\n{proc.stderr}\n"
+                    "Build `ox` first (`cargo build --locked --bin ox`) or set OX_BIN / OX_EVAL_SCHEMA_JSON."
+                )
+            built = Path(tmp_target) / "debug" / "ox"
+            return _run_ox_schema_dump(built)
+
+    raise RuntimeError(
+        "No fresh pre-built `ox` binary found (or existing target binary is older than src/workers.rs). "
+        "Build `ox` first (`cargo build --locked --bin ox`), or pass --ox-bin / OX_BIN or "
+        "--schema-json / OX_EVAL_SCHEMA_JSON."
+    )
 
 
 def index_tools(catalog: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -99,6 +283,11 @@ def index_tools(catalog: dict[str, Any]) -> dict[str, dict[str, Any]]:
             raise ValueError(f"Malformed tool entry without string name: {tool!r}")
         if name in by_name:
             raise ValueError(f"Duplicate tool schema in live catalog: {name}")
+        keywords = tool.get("keywords", [])
+        if not isinstance(keywords, list) or not all(isinstance(k, str) for k in keywords):
+            raise ValueError(
+                f"Tool {name!r} 'keywords' must be a JSON array of strings, got {type(keywords).__name__}"
+            )
         by_name[name] = tool
     return by_name
 
@@ -323,25 +512,50 @@ def _check_assertion(actual: Any, rule: dict[str, Any], label: str) -> list[str]
     return failures
 
 
+def _word_matches(hay: str, word: str) -> bool:
+    return word in hay or (len(word) > 3 and word.endswith("s") and word[:-1] in hay)
+
+
+def _hay_for_tool(tool: dict[str, Any]) -> str:
+    name = str(tool.get("name", ""))
+    toolkit = str(tool.get("toolkit", ""))
+    desc = str(tool.get("description", ""))
+    raw_keywords = tool.get("keywords", [])
+    if not isinstance(raw_keywords, list):
+        raise ValueError(f"Expected keywords list for tool {name!r}, got {type(raw_keywords).__name__}")
+    keywords = " ".join(str(k) for k in raw_keywords)
+    return f"{name} {toolkit} {keywords} {desc}".lower()
+
+
 def simulate_search_unlock(query: str, tools_by_name: dict[str, dict[str, Any]]) -> list[str]:
-    q = (query or "").strip().lower()
-    unlocked: list[str] = []
+    """Mirror production `Service::search_tools` tokenization, pluralization, and fallback."""
+    raw = (query or "").strip().lower()
+    words = [w for w in re.split(r"[^a-z0-9]+", raw) if w]
+    match_all = not words or raw in ("*", "all")
+    include_self = "search_ox_tools" in raw
+
+    matched: list[str] = []
     for name, tool in tools_by_name.items():
-        if tool.get("eager_when_deferred"):
+        if name == "search_ox_tools" and not include_self:
             continue
-        if not q or q == "all":
-            unlocked.append(name)
+        if match_all:
+            matched.append(name)
             continue
-        haystacks = [
-            name.lower(),
-            str(tool.get("toolkit", "")).lower(),
-            str(tool.get("description", "")).lower(),
-            *(str(k).lower() for k in tool.get("keywords", [])),
-        ]
-        tokens = [tok for tok in re.split(r"[^a-z0-9_]+", q) if tok]
-        if tokens and all(any(tok in h for h in haystacks) for tok in tokens):
-            unlocked.append(name)
-    return sorted(unlocked)
+        hay = _hay_for_tool(tool)
+        if all(_word_matches(hay, w) for w in words):
+            matched.append(name)
+
+    if not matched and not match_all and len(words) > 1:
+        for name, tool in tools_by_name.items():
+            if name == "search_ox_tools" and not include_self:
+                continue
+            hay = _hay_for_tool(tool)
+            if any(len(w) >= 3 and _word_matches(hay, w) for w in words):
+                matched.append(name)
+
+    return sorted(
+        name for name in matched if not bool(tools_by_name[name].get("eager_when_deferred"))
+    )
 
 
 def score_trace(
@@ -422,6 +636,19 @@ def score_trace(
     )
 
 
+def sanitize_case_score(score: CaseScore, extra_secrets: Iterable[str] = ()) -> CaseScore:
+    secrets = tuple(extra_secrets)
+    sanitized_calls = json.loads(redact_secrets(json.dumps(score.tool_calls), secrets))
+    return CaseScore(
+        case_id=score.case_id,
+        category=score.category,
+        passed=score.passed,
+        reasons=[redact_secrets(r, secrets) for r in score.reasons],
+        tool_calls=sanitized_calls,
+        assistant_text=redact_secrets(score.assistant_text, secrets),
+    )
+
+
 def reference_trace_for_case(case: dict[str, Any]) -> tuple[list[ToolCall], str]:
     calls = [
         ToolCall(name=step["tool"], arguments=dict(step["sample_valid_args"]))
@@ -430,15 +657,44 @@ def reference_trace_for_case(case: dict[str, Any]) -> tuple[list[ToolCall], str]
     return calls, "Completed requested OX operation using validated MCP tools."
 
 
-def _post_json(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: int) -> dict[str, Any]:
+def _secret_header_values(headers: dict[str, str]) -> list[str]:
+    out: list[str] = []
+    for k, v in headers.items():
+        if k.lower() in ("authorization", "x-api-key", "api-key", "proxy-authorization") and v:
+            out.append(v)
+    return out
+
+
+def _post_json(
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    timeout: int,
+    *,
+    opener: urllib.request.OpenerDirector | None = None,
+) -> dict[str, Any]:
+    secrets = _secret_header_values(headers)
+    safe_url = redact_secrets(url, secrets)
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    active_opener = opener or urllib.request.build_opener(SameOriginRedirectHandler(url))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with active_opener.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"HTTP {exc.code} from {url}: {detail}") from exc
+        try:
+            raw_detail = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            raw_detail = str(exc.reason or "")
+        finally:
+            exc.close()
+        detail = _cap_and_redact_error_body(raw_detail, secrets)
+        raise RuntimeError(f"HTTP {exc.code} from {safe_url}: {detail}") from None
+    except PermissionError as exc:
+        raise RuntimeError(redact_secrets(str(exc), secrets)) from None
+    except Exception as exc:
+        detail = _cap_and_redact_error_body(str(exc), secrets)
+        raise RuntimeError(f"Request to {safe_url} failed: {detail}") from None
 
 
 def _visible_tool_defs(
@@ -526,7 +782,7 @@ def run_live_case_openai(
                 }
             )
 
-    return score_trace(case, emitted, final_text, tools_by_name)
+    return sanitize_case_score(score_trace(case, emitted, final_text, tools_by_name), (api_key,))
 
 
 def run_live_case_anthropic(
@@ -605,13 +861,24 @@ def run_live_case_anthropic(
             )
         messages.append({"role": "user", "content": tool_results})
 
-    return score_trace(case, emitted, final_text, tools_by_name)
+    return sanitize_case_score(score_trace(case, emitted, final_text, tools_by_name), (api_key,))
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cases", type=Path, default=DEFAULT_CASES_PATH)
-    parser.add_argument("--ox-bin", default=None, help="Path to built ox binary")
+    parser.add_argument("--ox-bin", default=None, help="Path to pre-built ox binary")
+    parser.add_argument(
+        "--schema-json",
+        type=Path,
+        default=None,
+        help="Path to pre-generated ox --print-mcp-schemas JSON file",
+    )
+    parser.add_argument(
+        "--offline-build",
+        action="store_true",
+        help="Allow building ox with --offline --locked in a temporary target dir if not pre-built",
+    )
     parser.add_argument(
         "--validate-only",
         action="store_true",
@@ -632,7 +899,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json-out", type=Path, default=None)
     args = parser.parse_args(argv)
 
-    catalog = load_live_mcp_catalog(args.ox_bin)
+    catalog = load_live_mcp_catalog(
+        args.ox_bin,
+        args.schema_json,
+        allow_offline_build=args.offline_build,
+    )
     tools_by_name = index_tools(catalog)
     all_cases = load_cases(args.cases)
     validation_errors = validate_cases(all_cases, tools_by_name)
@@ -652,6 +923,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     scores: list[CaseScore] = []
+    active_secrets: tuple[str, ...] = ()
     if not args.live or args.validate_only:
         for case in selected:
             calls, text = reference_trace_for_case(case)
@@ -667,6 +939,7 @@ def main(argv: list[str] | None = None) -> int:
             if not api_key:
                 print("Set OPENAI_API_KEY or OX_EVAL_API_KEY for --live --provider openai", file=sys.stderr)
                 return 2
+            active_secrets = (api_key,)
             for case in selected:
                 scores.append(
                     run_live_case_openai(
@@ -685,6 +958,7 @@ def main(argv: list[str] | None = None) -> int:
             if not api_key:
                 print("Set ANTHROPIC_API_KEY or OX_EVAL_API_KEY for --live --provider anthropic", file=sys.stderr)
                 return 2
+            active_secrets = (api_key,)
             for case in selected:
                 scores.append(
                     run_live_case_anthropic(
@@ -699,16 +973,19 @@ def main(argv: list[str] | None = None) -> int:
                 )
         mode = f"live-{args.provider}:{args.model}"
 
+    scores = [sanitize_case_score(s, active_secrets) for s in scores]
     passed = sum(1 for s in scores if s.passed)
     for s in scores:
         badge = "PASS" if s.passed else "FAIL"
         print(f"[{badge}] {s.case_id} ({s.category})")
         for reason in s.reasons:
             print(f"    - {reason}")
-    print(f"\nSummary ({mode}): {passed}/{len(scores)} cases passed against {len(tools_by_name)} live ox_workers schemas.")
+    print(
+        f"\nSummary ({mode}): {passed}/{len(scores)} cases passed against {len(tools_by_name)} live ox_workers schemas."
+    )
 
     if args.json_out:
-        args.json_out.write_text(
+        report_json = redact_secrets(
             json.dumps(
                 {
                     "mode": mode,
@@ -718,10 +995,10 @@ def main(argv: list[str] | None = None) -> int:
                     "results": [dataclasses.asdict(s) for s in scores],
                 },
                 indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
+            ),
+            active_secrets,
         )
+        args.json_out.write_text(report_json + "\n", encoding="utf-8")
 
     return 0 if passed == len(scores) else 1
 

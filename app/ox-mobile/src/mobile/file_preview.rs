@@ -35,11 +35,7 @@ impl Mobile {
             return false;
         };
         let owner = self.owner();
-        let can_stage = match owner {
-            Some(id) => store.can_compose(Some(id)) || store.can_queue(id),
-            None => store.can_compose(None),
-        };
-        can_stage
+        store.can_stage_draft_attachment(owner)
             && (store.replica_can_attach_image(owner) || store.replica_can_attach_file(owner))
             && crate::image_attachments::remaining(store.draft_images(owner)) > 0
     }

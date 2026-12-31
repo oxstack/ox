@@ -53,12 +53,12 @@ pub(crate) enum Step {
 pub(crate) fn next(layers: Layers, leaves_screen: bool, held: bool) -> Option<Step> {
     let step = [
         (layers.cabinet, Step::Cabinet),
-        (layers.secret_request, Step::SecretRequest),
         (layers.session_actions, Step::SessionActions),
         (layers.access_picker, Step::AccessPicker),
         (layers.file_preview, Step::FilePreview),
         (layers.conversation_tools, Step::ConversationTools),
         (layers.composer, Step::Composer),
+        (layers.secret_request, Step::SecretRequest),
         (layers.home_actions, Step::HomeActions),
         (layers.hook_approval, Step::HookApproval),
         (layers.project_settings, Step::ProjectSettings),
@@ -163,11 +163,17 @@ mod tests {
     }
 
     #[test]
-    fn a_secret_request_sheet_closes_before_leaving_the_conversation() {
+    fn a_secret_request_sheet_closes_after_topmost_overlays_and_before_leaving_the_conversation() {
         let mut layers = Layers {
             secret_request: true,
+            session_actions: true,
+            file_preview: true,
             ..Layers::default()
         };
+        assert_eq!(next(layers, true, false), Some(Step::SessionActions));
+        layers.session_actions = false;
+        assert_eq!(next(layers, true, false), Some(Step::FilePreview));
+        layers.file_preview = false;
         assert_eq!(next(layers, true, false), Some(Step::SecretRequest));
         layers.secret_request = false;
         assert_eq!(next(layers, true, false), Some(Step::Screen));

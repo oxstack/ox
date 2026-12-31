@@ -5,11 +5,16 @@
 //! directories (`RuntimeConfig::codex_home` and the operator's `~/.config/ox`
 //! directory). Repository-level `codeox.toml` files inside cloned projects or
 //! worktrees are NEVER consulted for `[acp.<name>]`.
+#[cfg(not(feature = "shared-acp-spec"))]
 #[path = "acp_profile_spec.rs"]
 pub mod acp_profile_spec;
+#[cfg(not(feature = "shared-acp-spec"))]
 pub use acp_profile_spec::{AcpProfile, validate_profile_name};
+#[cfg(feature = "shared-acp-spec")]
+pub use ox_desk_core::links::acp::{AcpProfile, validate_profile_name};
+use std::collections::BTreeMap;
+#[cfg(any(test, feature = "shared-acp-spec"))]
 use std::{
-    collections::BTreeMap,
     fs::OpenOptions,
     io::{self, Read},
     os::unix::fs::OpenOptionsExt,
@@ -17,6 +22,7 @@ use std::{
 };
 use toml_edit::{Document, Item};
 
+#[cfg(any(test, feature = "shared-acp-spec"))]
 const MAX_CONFIG_BYTES: usize = 4 * 1024 * 1024;
 
 /// Parse and validate `[acp.<name>]` tables from an already-parsed user-level
@@ -116,6 +122,7 @@ pub fn parse_from_document<S>(
     Ok(profiles)
 }
 
+#[cfg(any(test, feature = "shared-acp-spec"))]
 fn read_trusted_toml(path: &Path) -> Result<Option<Document<String>>, String> {
     let file = match OpenOptions::new()
         .read(true)
@@ -148,7 +155,7 @@ fn read_trusted_toml(path: &Path) -> Result<Option<Document<String>>, String> {
 /// Load `[acp.<name>]` profiles strictly from the operator's trusted user-level
 /// configuration directories (`user_ox_config_dir` first, then `codex_home`
 /// overriding matching names). Never pass a repository or checkout directory.
-#[allow(dead_code)]
+#[cfg(any(test, feature = "shared-acp-spec"))]
 pub fn load_trusted_user_profiles(
     codex_home: Option<&Path>,
     user_ox_config_dir: Option<&Path>,

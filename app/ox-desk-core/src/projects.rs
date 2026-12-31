@@ -286,6 +286,14 @@ pub fn parse_route(text: &str) -> Result<crate::runtime::Route, String> {
         Some((r, a)) => (r.trim(), Some(a.trim().to_owned())),
         None => (text.trim(), None),
     };
+    if runtime == "acp" {
+        let name = alias
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| format!("{text:?} names no ACP profile. Use acp:PROFILE."))?;
+        crate::links::acp::validate_profile_name(name)?;
+        return Ok(crate::runtime::Route::acp_profile(name));
+    }
     let runtime = match runtime {
         "codex" => Runtime::Codex,
         "claude" => Runtime::Claude,
@@ -323,6 +331,15 @@ pub fn parse_thread_route(text: &str) -> Result<crate::runtime::Route, String> {
         Some((r, a)) => (r.trim(), Some(a.trim())),
         None => (text.trim(), None),
     };
+    if runtime == "acp" {
+        let name = alias
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| format!("{text:?} names no ACP profile. Use acp:PROFILE."))?;
+        crate::links::acp::validate_profile_name(name)?;
+        let route = crate::runtime::Route::acp_profile(name);
+        validate_thread_route(&route)?;
+        return Ok(route);
+    }
     let runtime = match runtime {
         "codex" | "claude" => return parse_route(text),
         "antigravity" | "agy" => Runtime::Antigravity,
@@ -352,6 +369,7 @@ pub fn validate_thread_route(route: &crate::runtime::Route) -> Result<(), String
         (Billing::Subscription, Runtime::Oxa) => {
             Err("Oxa requires an OX API model. Use oxa:ALIAS.".into())
         }
+        (Billing::Api(_), Runtime::Antigravity) if route.is_acp_profile() => Ok(()),
         (Billing::Api(_), Runtime::Antigravity) => {
             Err("Antigravity uses its own Google account and takes no API model.".into())
         }
@@ -369,6 +387,9 @@ pub fn validate_thread_route(route: &crate::runtime::Route) -> Result<(), String
 
 /// A route as `parse_route` reads it.
 pub fn route_text(route: &crate::runtime::Route) -> String {
+    if let Some(acp) = route.acp_profile_name() {
+        return format!("acp:{acp}");
+    }
     let runtime = if route.runtime == crate::runtime::Runtime::Oxa {
         "oxa"
     } else {

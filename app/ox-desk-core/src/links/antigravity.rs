@@ -92,6 +92,18 @@ impl Link {
         Self::from_command(command, deliver)
     }
 
+    pub fn spawn_acp_profile(
+        profile: &acp::AcpProfile,
+        name: &str,
+        path: &OsStr,
+        project: &Path,
+        extra_strip: &[String],
+        deliver: impl Fn(Event) + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        let spec = profile.to_process_spec(name, path, project, extra_strip)?;
+        Ok(Self(AcpSession::spawn(&spec, deliver)?))
+    }
+
     fn from_command(
         command: Command,
         deliver: impl Fn(Event) + Send + Sync + 'static,

@@ -329,7 +329,10 @@ impl SecretFieldState {
         self.revealed = false;
         self.input.update(cx, |f, cx| {
             f.set_value("", window, cx);
-            f.set_masked(true, window, cx);
+            // Replace `InputState` to wipe retained undo/redo edit history and rope buffers.
+            *f = InputState::new(window, cx)
+                .placeholder("Enter secret value")
+                .masked(true);
         });
     }
 }
@@ -5417,6 +5420,7 @@ impl Mobile {
         let current_secret = self
             .visible_approval()
             .filter(|ask| ask.secret_prompt().is_some())
+            .filter(|ask| self.dismissed_secret_ask.as_ref() != Some(&ask.id))
             .and_then(|ask| self.reviewed_ask(&ask.id));
         if self.dismissed_secret_ask.as_ref().is_some_and(|dismissed| {
             current_secret
@@ -15594,7 +15598,7 @@ impl Mobile {
             .visible_approval()
             .filter(|ask| ask.secret_prompt().is_some())
             .map(|ask| ask.id.clone());
-        if let Some(field) = self.secret_field.as_mut() {
+        if let Some(mut field) = self.secret_field.take() {
             field.clear(window, cx);
         }
         self.dismissed_secret_ask = ask_id;
@@ -15735,9 +15739,10 @@ impl Mobile {
                                 .items_center()
                                 .gap_2()
                                 .child(button("reopen-secret-ask", "Enter secret").on_click(
-                                    cx.listener(|app, _, _, cx| {
+                                    cx.listener(|app, _, window, cx| {
                                         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                                         app.dismissed_secret_ask = None;
+                                        app.refresh_conversation(window, cx);
                                         cx.notify();
                                     }),
                                 ))
@@ -15883,7 +15888,9 @@ impl Mobile {
 
         let provide_review = review.clone();
         let decline_review = review.clone();
-        let provide_base = button("provide-secret", "Provide securely").w_full();
+        let provide_base = button("provide-secret", "Provide securely")
+            .w_full()
+            .h(px(arcade::PRIMARY_HEIGHT));
         let provide_btn = if ready && !answering && provide_review.is_some() {
             arcade::primary_keycap(provide_base, palette)
         } else {
@@ -15897,6 +15904,7 @@ impl Mobile {
 
         let decline_btn = button("decline-secret", "Decline")
             .w_full()
+            .h(px(arcade::PRIMARY_HEIGHT))
             .disabled(decline_review.is_none() || answering)
             .on_click(cx.listener(move |app, _, window, cx| {
                 if let Some(ref rev) = decline_review {
@@ -15914,6 +15922,7 @@ impl Mobile {
             .child(pane);
         let actions =
             column()
+                .flex_shrink_0()
                 .gap_2()
                 .child(provide_btn)
                 .child(decline_btn)
@@ -15939,12 +15948,18 @@ impl Mobile {
                         .overflow_y_scroll(),
                 )
                 .into_any_element()
+        } else if room.short {
+            sheet
+                .max_h(relative(1.))
+                .overflow_y_scroll()
+                .child(detail)
+                .child(actions)
+                .into_any_element()
         } else {
             sheet
-                .max_h(relative(if room.short { 1. } else { 0.60 }))
-                .overflow_y_scroll()
-                .child(detail.when(!room.short, |detail| detail.max_h(detail_cap)))
-                .child(actions)
+                .max_h(relative(0.60))
+                .child(detail.max_h(detail_cap))
+                .child(actions.id("approval-answers"))
                 .into_any_element()
         }
     }

@@ -329,11 +329,10 @@ pub(crate) fn attach_preview_png_to_store(
         png_bytes,
         crate::image_attachments::MAX_BYTES,
     )?;
-    let can_stage = match owner {
-        Some(id) => store.can_compose(Some(id)) || store.can_queue(id),
-        None => store.can_compose(None),
-    };
-    if !can_stage {
+    if !store.can_stage_draft_attachment(owner) {
+        if owner.is_some_and(|id| !store.can_compose(Some(id)) && !store.has_queue_capacity(id)) {
+            return Err("Queue full. Remove a follow-up first.");
+        }
         return Err("Wait for the composer to be ready before attaching a screenshot.");
     }
     let inline_images = store.replica_can_attach_image(owner);

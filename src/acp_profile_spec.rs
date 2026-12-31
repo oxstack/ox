@@ -51,7 +51,6 @@ fn has_control_char(value: &str) -> bool {
 }
 
 impl AcpProfile {
-    #[allow(dead_code)]
     pub fn display_label<'a>(&'a self, name: &'a str) -> &'a str {
         self.label
             .as_deref()
@@ -62,6 +61,7 @@ impl AcpProfile {
 
     pub fn validate(&self, name: &str) -> Result<(), String> {
         validate_profile_name(name)?;
+        debug_assert!(!self.display_label(name).is_empty());
         if let Some(label) = &self.label
             && (label.trim().is_empty() || label.len() > MAX_LABEL_LEN || has_control_char(label))
         {

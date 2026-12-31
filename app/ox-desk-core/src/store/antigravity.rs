@@ -45,6 +45,8 @@ pub struct Project {
     index: PathBuf,
     /// The operator's stock-client options file, or `None` for none.
     stock_clients: Option<PathBuf>,
+    /// User-configured `[acp.<name>]` profile when serving a generic ACP route.
+    acp_profile: Option<(String, crate::links::acp::AcpProfile)>,
     deliver: Arc<dyn Fn(LinkEvent) + Send + Sync>,
     sessions: HashMap<i64, Session>,
     history_loads: HashMap<String, u64>,
@@ -359,6 +361,38 @@ impl Store {
                 ox,
                 index,
                 stock_clients,
+                acp_profile: None,
+                deliver: Arc::new(deliver),
+                sessions: HashMap::new(),
+                history_loads: HashMap::new(),
+                permissions: HashMap::new(),
+                image_capability: None,
+                image_results: HashMap::new(),
+                answered_models: HashMap::new(),
+            })),
+        );
+        store.state = Connection::Ready;
+        store.antigravity_list()?;
+        Ok(store)
+    }
+
+    pub fn open_acp_profile(
+        profile: Profile,
+        acp_name: String,
+        acp_profile: crate::links::acp::AcpProfile,
+        path: OsString,
+        ox: PathBuf,
+        index: PathBuf,
+        deliver: impl Fn(LinkEvent) + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        let mut store = Self::with_link(
+            profile,
+            Link::Antigravity(Box::new(Project {
+                path,
+                ox,
+                index,
+                stock_clients: None,
+                acp_profile: Some((acp_name, acp_profile)),
                 deliver: Arc::new(deliver),
                 sessions: HashMap::new(),
                 history_loads: HashMap::new(),
@@ -475,7 +509,7 @@ impl Store {
         let mut rows = saved_rows(&self.agy().index)?;
         rows.retain(|row| {
             row.cwd == self.profile.project
-                && row.model_provider == PROVIDER
+                && row.model_provider == self.profile.provider
                 && native_id(&row.id).is_some()
         });
         rows.sort_by_key(|row| std::cmp::Reverse(row.updated_at));
@@ -534,7 +568,7 @@ impl Store {
                 let row = &saved.row;
                 row.id == id
                     && row.cwd == self.profile.project
-                    && row.model_provider == PROVIDER
+                    && row.model_provider == self.profile.provider
                     && native_id(id).is_some()
             })
             .ok_or_else(|| {
@@ -570,19 +604,36 @@ impl Store {
             crate::ports::ox::managed_credential_env_keys(&self.agy().ox, &self.agy().path)
                 .map_err(io::Error::other)?;
         let deliver_tail = Arc::clone(&deliver);
-        let link = pipe::Link::spawn(
-            &self.agy().path,
-            &self.profile.project,
-            start_mode == Some(Access::Yolo),
-            &managed_keys,
-            self.agy().stock_clients.as_deref(),
-            move |event| {
-                deliver(LinkEvent::Antigravity(Event(EventKind::Pipe {
-                    generation,
-                    event,
-                })))
-            },
-        )?;
+        let custom_acp = self.agy().acp_profile.clone();
+        let link = if let Some((ref name, ref profile)) = custom_acp {
+            pipe::Link::spawn_acp_profile(
+                profile,
+                name,
+                &self.agy().path,
+                &self.profile.project,
+                &managed_keys,
+                move |event| {
+                    deliver(LinkEvent::Antigravity(Event(EventKind::Pipe {
+                        generation,
+                        event,
+                    })))
+                },
+            )?
+        } else {
+            pipe::Link::spawn(
+                &self.agy().path,
+                &self.profile.project,
+                start_mode == Some(Access::Yolo),
+                &managed_keys,
+                self.agy().stock_clients.as_deref(),
+                move |event| {
+                    deliver(LinkEvent::Antigravity(Event(EventKind::Pipe {
+                        generation,
+                        event,
+                    })))
+                },
+            )?
+        };
         let (session_instructions, session_attachment) =
             self.first_turn_session_instructions(worker_gateway.is_some());
         let (first_sender, first_attachment) = if first_prompt.is_some() {
@@ -592,7 +643,8 @@ impl Store {
         };
         let (owner, turn_floor) =
             saved.map_or((None, 0), |saved| (Some(saved.row.id), saved.turn_floor));
-        let local_history = if let Some(owner_id) = owner.as_ref()
+        let local_history = if custom_acp.is_none()
+            && let Some(owner_id) = owner.as_ref()
             && let Some(native) = native_id(owner_id)
             && history::has_transcript(native)
         {
@@ -1099,7 +1151,7 @@ impl Store {
             .map(|generation| self.agy().sessions[&generation].options.capabilities())
             .unwrap_or_else(|| {
                 let mut caps = Capabilities {
-                    provider: PROVIDER.into(),
+                    provider: self.profile.provider.clone(),
                     ..Capabilities::default()
                 };
                 if id.is_none() {
@@ -1915,7 +1967,7 @@ impl Store {
             }
             self.ended_threads.remove(&id);
             let row: ThreadRow = serde_json::from_value(json!({
-                "id":id, "cwd":self.profile.project, "modelProvider":PROVIDER,
+                "id":id, "cwd":self.profile.project, "modelProvider":self.profile.provider,
                 "preview":preview.chars().take(120).collect::<String>(),
                 "updatedAt":now_secs()
             }))
@@ -1938,7 +1990,7 @@ impl Store {
                 let request = crate::handoff::split_claude_turn(&input.text)
                     .map_or(input.text.as_str(), |(_, request)| request);
                 let row: ThreadRow = serde_json::from_value(json!({
-                    "id":id, "cwd":self.profile.project, "modelProvider":PROVIDER,
+                    "id":id, "cwd":self.profile.project, "modelProvider":self.profile.provider,
                     "preview":request.lines().find(|s| !s.trim().is_empty()).unwrap_or("").chars().take(120).collect::<String>(),
                     "updatedAt":now_secs()
                 })).map_err(io::Error::other)?;

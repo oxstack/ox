@@ -10,17 +10,19 @@
 
 ## Offline Verification (CI & Local Default)
 
-Offline checks never contact external model APIs. They invoke the local `ox --print-mcp-schemas` binary (building `ox` with `CARGO_BUILD_JOBS=4` only if no built binary is found) and verify every case and reference trace deterministically:
+Offline checks never contact external model APIs or Cargo registries. They load schemas from a fresh prebuilt `ox --print-mcp-schemas` binary (or `OX_EVAL_SCHEMA_JSON` / `OX_BIN`, falling back in `test_evals.py` strictly to an isolated `cargo build --offline --locked` temporary target directory) and verify every case and reference trace deterministically:
 
 ```sh
+cargo build --locked --bin ox
 python3 -m unittest evals/test_evals.py
 python3 evals/run_mcp_evals.py --validate-only
 ```
 
-To point at a specific prebuilt `ox` binary:
+To point at a specific prebuilt `ox` binary or pre-dumped schema JSON:
 
 ```sh
 OX_BIN=./target/debug/ox python3 -m unittest evals/test_evals.py
+OX_EVAL_SCHEMA_JSON=/tmp/ox-mcp-schemas.json python3 -m unittest evals/test_evals.py
 ```
 
 ## Manual Real-LLM Evaluation (`--live`)

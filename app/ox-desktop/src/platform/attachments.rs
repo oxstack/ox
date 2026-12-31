@@ -174,11 +174,10 @@ pub(crate) fn attach_png_screenshot_to_store(
     owner: Option<&str>,
     png_bytes: &[u8],
 ) -> Result<(), String> {
-    let can_stage = match owner {
-        Some(id) => store.can_compose(Some(id)) || store.can_queue(id),
-        None => store.can_compose(None),
-    };
-    if !can_stage {
+    if !store.can_stage_draft_attachment(owner) {
+        if owner.is_some_and(|id| !store.can_compose(Some(id)) && !store.has_queue_capacity(id)) {
+            return Err("Queue full. Remove a follow-up first.".into());
+        }
         return Err("Wait for the composer to be ready, then attach the screenshot.".into());
     }
     let inline_images = store.replica_can_attach_image(owner);
@@ -367,5 +366,98 @@ mod tests {
             "Check the header spacing against the mock"
         );
         assert_eq!(store.contexts(None).len(), 1);
+    }
+
+    #[test]
+    fn queue_only_draft_enforces_max_queue_depth_boundary_before_staging_screenshots() {
+        use ox_desk_core::{
+            host_protocol::{
+                Cursor, PROMPT_QUEUE_CAPABILITY, Scope, ScopeState, Server, SessionView, Timeline,
+            },
+            links::LinkEvent,
+            mentions::MAX_QUEUE_DEPTH,
+            runtime::Route,
+            store::{Profile, Store},
+        };
+
+        let route = Route::CODEX_SUBSCRIPTION;
+        let scope = Scope {
+            project: "/p".into(),
+            route: route.clone(),
+        };
+        let make_snapshot = |seq: u64, depth: usize| {
+            let entries: Vec<serde_json::Value> = (0..depth)
+                .map(|i| {
+                    serde_json::json!({
+                        "id": format!("q-{i}"),
+                        "text": format!("follow-up {i}"),
+                        "preview": format!("follow-up {i}"),
+                        "created_at": 1
+                    })
+                })
+                .collect();
+            Server::Snapshot {
+                cursor: Cursor {
+                    epoch: "e".into(),
+                    seq,
+                },
+                scopes: vec![ScopeState {
+                    scope: scope.clone(),
+                    connection: "ready".into(),
+                    capabilities: vec![],
+                    sessions: vec![SessionView {
+                        id: "lead".into(),
+                        title: "Lead".into(),
+                        parent: None,
+                        status: "running".into(),
+                        capabilities: vec![PROMPT_QUEUE_CAPABILITY.into(), "attach_image".into()],
+                        updated_at: 1,
+                        detail: serde_json::json!({}),
+                    }],
+                    asks: vec![],
+                    transcripts: [(
+                        "lead".into(),
+                        Timeline {
+                            items: vec![],
+                            detail: serde_json::json!({"ready": true, "active": "turn-1"}),
+                            hidden: 0,
+                            synced: Default::default(),
+                        },
+                    )]
+                    .into(),
+                    detail: serde_json::json!({"prompt_queue": {"lead": entries}}),
+                    synced: Default::default(),
+                }],
+            }
+        };
+
+        let mut store = Store::remote_client(
+            Profile {
+                project: "/p".into(),
+                route,
+                provider: "openai".into(),
+            },
+            |_, _| Ok("sent".into()),
+        );
+        let png = tiny_valid_png();
+
+        // At MAX_QUEUE_DEPTH - 1 (15 queued follow-ups) with no `send`/`steer` capability,
+        // the queue-only draft has capacity for one more follow-up -> screenshot stages cleanly!
+        store.apply(LinkEvent::Host(Box::new(make_snapshot(
+            1,
+            MAX_QUEUE_DEPTH - 1,
+        ))));
+        assert!(!store.can_compose(Some("lead")));
+        assert!(store.can_stage_draft_attachment(Some("lead")));
+        attach_png_screenshot_to_store(&mut store, Some("lead"), &png).unwrap();
+        assert_eq!(store.draft_images(Some("lead")).len(), 1);
+
+        // At MAX_QUEUE_DEPTH (16 queued follow-ups), `can_stage_draft_attachment` turns false
+        // and staging rejects with `"Queue full. Remove a follow-up first."`!
+        store.apply(LinkEvent::Host(Box::new(make_snapshot(2, MAX_QUEUE_DEPTH))));
+        assert!(!store.can_stage_draft_attachment(Some("lead")));
+        let err = attach_png_screenshot_to_store(&mut store, Some("lead"), &png).unwrap_err();
+        assert_eq!(err, "Queue full. Remove a follow-up first.");
+        assert_eq!(store.draft_images(Some("lead")).len(), 1);
     }
 }

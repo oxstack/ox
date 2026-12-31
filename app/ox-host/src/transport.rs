@@ -334,21 +334,23 @@ pub(crate) fn attach(stream: UnixStream, id: u64, events: SyncSender<Message>) -
     thread::spawn(move || {
         let _ = read.set_read_timeout(Some(Duration::from_secs(10)));
         let mut input = BufReader::new(read);
-        let mut bytes = Vec::new();
+        let mut bytes = ox_desk_core::asks::ZeroizingBytes::default();
         loop {
-            bytes.clear();
-            if bytes.capacity() > 256 * 1024 {
-                bytes.shrink_to(64 * 1024);
+            bytes.clear_and_zeroize();
+            if bytes.0.capacity() > 256 * 1024 {
+                bytes.0.shrink_to(64 * 1024);
             }
             match Read::by_ref(&mut input)
                 .take((MAX_FRAME + 1) as u64)
-                .read_until(b'\n', &mut bytes)
+                .read_until(b'\n', &mut bytes.0)
             {
                 Ok(0) | Err(_) => break,
                 Ok(n) if n > MAX_FRAME || !bytes.ends_with(b"\n") => break,
                 _ => (),
             }
-            let Ok(frame) = serde_json::from_slice::<Client>(&bytes) else {
+            let parsed = serde_json::from_slice::<Client>(&bytes);
+            bytes.clear_and_zeroize();
+            let Ok(frame) = parsed else {
                 break;
             };
             if events.send(Message::Request(id, Box::new(frame))).is_err() {
@@ -356,6 +358,7 @@ pub(crate) fn attach(stream: UnixStream, id: u64, events: SyncSender<Message>) -
             }
             let _ = input.get_ref().set_read_timeout(None);
         }
+        bytes.clear_and_zeroize();
         let _ = events.send(Message::Disconnect(id));
     });
     Ok(())

@@ -490,13 +490,19 @@ impl Workbench {
             return;
         };
         let Some(store) = self.store.as_ref().filter(|store| {
-            (store.can_compose(Some(&owner)) || store.can_queue(&owner))
+            store.can_stage_draft_attachment(Some(&owner))
                 && (store.replica_can_attach_image(Some(&owner))
                     || store.replica_can_attach_file(Some(&owner)))
         }) else {
+            let msg = if self.store.as_ref().is_some_and(|store| {
+                !store.can_compose(Some(&owner)) && !store.has_queue_capacity(&owner)
+            }) {
+                "Queue full. Remove a follow-up first."
+            } else {
+                "Wait for the composer to be ready, then attach the screenshot."
+            };
             preview.viewport.update(cx, |viewport, cx| {
-                viewport.error =
-                    Some("Wait for the composer to be ready, then attach the screenshot.".into());
+                viewport.error = Some(msg.into());
                 cx.notify();
             });
             return;
@@ -873,41 +879,6 @@ impl Workbench {
                 }),
             )
         });
-        let toolbar_attach = {
-            let vp = preview.viewport.read(cx);
-            vp.screenshot_supported.then(|| {
-                let can_click = vp.frame.is_some()
-                    && !vp.capturing
-                    && !vp.evidence_paused
-                    && vp.stopping.is_none();
-                let label = if vp.capturing {
-                    "Attaching…"
-                } else {
-                    "Attach screenshot"
-                };
-                button(
-                    p,
-                    "browser-preview-toolbar-attach",
-                    label,
-                    false,
-                    can_click,
-                    cx.listener(|s, _, window, cx| {
-                        let Some(preview) = s.browser_preview.as_ref() else {
-                            return;
-                        };
-                        let vp_id = preview.viewport.entity_id();
-                        let jpeg = preview.viewport.read(cx).frame.as_ref().and_then(|frame| {
-                            let vp = preview.viewport.read(cx);
-                            (!vp.capturing && !vp.evidence_paused && vp.stopping.is_none())
-                                .then(|| frame.jpeg.clone())
-                        });
-                        if let Some(bytes) = jpeg {
-                            s.stage_browser_screenshot(vp_id, bytes, window, cx);
-                        }
-                    }),
-                )
-            })
-        };
         Some(
             col()
                 .id("browser-preview")
@@ -950,14 +921,7 @@ impl Workbench {
                         .gap_2()
                         .justify_between()
                         .child("Preview")
-                        .child(
-                            row()
-                                .flex_wrap()
-                                .gap_2()
-                                .children(toolbar_attach)
-                                .children(expand)
-                                .child(close),
-                        ),
+                        .child(row().flex_wrap().gap_2().children(expand).child(close)),
                 )
                 .child(preview.viewport.clone())
                 .into_any_element(),

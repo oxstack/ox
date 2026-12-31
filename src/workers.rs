@@ -2211,53 +2211,7 @@ impl Service {
             .into_iter()
             .filter(|tool| self.tools.allows(tool["name"].as_str().unwrap_or_default()))
             .collect();
-        let raw = input.query.trim().to_lowercase();
-        let words: Vec<&str> = raw
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .collect();
-        let match_all = words.is_empty() || matches!(raw.as_str(), "*" | "all");
-        let include_self = raw.contains("search_ox_tools");
-        let word_matches = |hay: &str, word: &str| -> bool {
-            hay.contains(word)
-                || (word.len() > 3 && word.ends_with('s') && hay.contains(&word[..word.len() - 1]))
-        };
-        let hay_for = |tool: &Value| -> String {
-            let name = tool["name"].as_str().unwrap_or_default();
-            let desc = tool["description"].as_str().unwrap_or_default();
-            let (toolkit, keywords) = tool_category_and_keywords(name);
-            format!("{name} {toolkit} {keywords} {desc}").to_lowercase()
-        };
-
-        let mut matched: Vec<Value> = allowed
-            .iter()
-            .filter(|tool| {
-                let name = tool["name"].as_str().unwrap_or_default();
-                if name == "search_ox_tools" && !include_self {
-                    return false;
-                }
-                if match_all {
-                    return true;
-                }
-                let hay = hay_for(tool);
-                words.iter().all(|w| word_matches(&hay, w))
-            })
-            .cloned()
-            .collect();
-        if matched.is_empty() && !match_all && words.len() > 1 {
-            matched = allowed
-                .iter()
-                .filter(|tool| {
-                    let name = tool["name"].as_str().unwrap_or_default();
-                    if name == "search_ox_tools" && !include_self {
-                        return false;
-                    }
-                    let hay = hay_for(tool);
-                    words.iter().any(|w| w.len() >= 3 && word_matches(&hay, w))
-                })
-                .cloned()
-                .collect();
-        }
+        let matched = filter_catalog_tools_by_query(&allowed, &input.query);
 
         let default_defer = self.default_defer_secondary();
         let (defer_secondary, _) = self
@@ -3041,31 +2995,112 @@ struct RequestSecret {
     ttl_seconds: Option<u64>,
 }
 
-/// Print the live `ox_workers` MCP tool catalog and metadata as deterministic JSON
-/// for offline evaluation and schema verification (`evals/`).
+const DEFAULT_EAGER_TOOLS: [&str; 9] = [
+    "start_ox_worker",
+    "ox_worker_status",
+    "list_ox_workers",
+    "answer_ox_worker",
+    "recall_ox_memory",
+    "save_ox_memory",
+    "list_ox_hosts",
+    "list_ox_models",
+    "search_ox_tools",
+];
+
+fn filter_catalog_tools_by_query(allowed: &[Value], query: &str) -> Vec<Value> {
+    let raw = query.trim().to_lowercase();
+    let words: Vec<&str> = raw
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let match_all = words.is_empty() || matches!(raw.as_str(), "*" | "all");
+    let include_self = raw.contains("search_ox_tools");
+    let word_matches = |hay: &str, word: &str| -> bool {
+        hay.contains(word)
+            || (word.len() > 3 && word.ends_with('s') && hay.contains(&word[..word.len() - 1]))
+    };
+    let hay_for = |tool: &Value| -> String {
+        let name = tool["name"].as_str().unwrap_or_default();
+        let desc = tool["description"].as_str().unwrap_or_default();
+        let (toolkit, keywords) = tool_category_and_keywords(name);
+        format!("{name} {toolkit} {keywords} {desc}").to_lowercase()
+    };
+
+    let mut matched: Vec<Value> = allowed
+        .iter()
+        .filter(|tool| {
+            let name = tool["name"].as_str().unwrap_or_default();
+            if name == "search_ox_tools" && !include_self {
+                return false;
+            }
+            if match_all {
+                return true;
+            }
+            let hay = hay_for(tool);
+            words.iter().all(|w| word_matches(&hay, w))
+        })
+        .cloned()
+        .collect();
+    if matched.is_empty() && !match_all && words.len() > 1 {
+        matched = allowed
+            .iter()
+            .filter(|tool| {
+                let name = tool["name"].as_str().unwrap_or_default();
+                if name == "search_ox_tools" && !include_self {
+                    return false;
+                }
+                let hay = hay_for(tool);
+                words.iter().any(|w| w.len() >= 3 && word_matches(&hay, w))
+            })
+            .cloned()
+            .collect();
+    }
+    matched
+}
+
+/// Print the live `ox_workers` MCP tool catalog (or evaluate `search_ox_tools` query
+/// matching via `--search <QUERY>`) as deterministic JSON for offline evaluation (`evals/`).
+pub(crate) fn print_mcp_schemas_cli(rest: &[std::ffi::OsString]) -> Result<u8, RelayError> {
+    match rest {
+        [] => print_mcp_schemas_json(),
+        [flag, query] if flag == "--search" => {
+            let query = query.to_string_lossy();
+            let all = all_catalog_tools();
+            let catalog = all["tools"].as_array().cloned().unwrap_or_default();
+            let matched = filter_catalog_tools_by_query(&catalog, &query);
+            let mut deferred_unlocked: Vec<String> = matched
+                .iter()
+                .filter_map(|t| t["name"].as_str())
+                .filter(|name| !DEFAULT_EAGER_TOOLS.contains(name))
+                .map(str::to_owned)
+                .collect();
+            deferred_unlocked.sort();
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "query": query,
+                    "deferred_unlocked": deferred_unlocked,
+                }))?
+            );
+            Ok(0)
+        }
+        _ => Err("Usage: ox --print-mcp-schemas [--search <QUERY>]".into()),
+    }
+}
+
 pub(crate) fn print_mcp_schemas_json() -> Result<u8, RelayError> {
     let all = all_catalog_tools();
     let tools = all["tools"].as_array().cloned().unwrap_or_default();
-    let default_eager = [
-        "start_ox_worker",
-        "ox_worker_status",
-        "list_ox_workers",
-        "answer_ox_worker",
-        "recall_ox_memory",
-        "save_ox_memory",
-        "list_ox_hosts",
-        "list_ox_models",
-        "search_ox_tools",
-    ];
     let enriched: Vec<Value> = tools
         .into_iter()
         .map(|mut tool| {
             let name = tool["name"].as_str().unwrap_or_default().to_owned();
             let (toolkit, keywords) = tool_category_and_keywords(&name);
-            let eager = default_eager.contains(&name.as_str());
+            let keyword_list: Vec<&str> = keywords.split_whitespace().collect();
+            let eager = DEFAULT_EAGER_TOOLS.contains(&name.as_str());
             if let Some(obj) = tool.as_object_mut() {
                 obj.insert("toolkit".into(), json!(toolkit));
-                obj.insert("keywords".into(), json!(keywords));
+                obj.insert("keywords".into(), json!(keyword_list));
                 obj.insert("eager_when_deferred".into(), json!(eager));
             }
             tool

@@ -2019,6 +2019,12 @@ use std::io;
 const MAX_FRAME: u64 = 64 * 1024 * 1024;
 
 pub fn write_frame(out: &mut impl std::io::Write, request: &Client) -> io::Result<()> {
+    if matches!(request, Client::SubmitSecret { .. }) {
+        let mut buf = crate::asks::ZeroizingBytes(serde_json::to_vec(request)?);
+        buf.0.push(b'\n');
+        out.write_all(&buf)?;
+        return out.flush();
+    }
     serde_json::to_writer(&mut *out, request)?;
     out.write_all(b"\n")?;
     out.flush()

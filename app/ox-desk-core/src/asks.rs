@@ -101,15 +101,15 @@ impl SecretString {
 
     /// Overwrite the in-memory UTF-8 byte buffer with zeros before clearing it.
     pub fn zeroize(&mut self) {
-        // SAFETY: zero bytes are valid UTF-8 (`\0`), and we hold unique `&mut self` access.
-        unsafe {
-            let bytes = self.0.as_bytes_mut();
-            for byte in bytes.iter_mut() {
-                std::ptr::write_volatile(byte, 0);
-            }
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-        self.0.clear();
+        // SAFETY: clearing and writing zero bytes preserves valid UTF-8 invariants.
+        let bytes = unsafe { self.0.as_mut_vec() };
+        zeroize_byte_vec(bytes);
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        self.zeroize();
     }
 }
 
@@ -119,9 +119,47 @@ impl std::fmt::Debug for SecretString {
     }
 }
 
-impl Drop for SecretString {
+/// Overwrite every allocated byte of `bytes` with volatile zeros and clear its length.
+pub fn zeroize_byte_vec(bytes: &mut Vec<u8>) {
+    bytes.clear();
+    let cap = bytes.capacity();
+    let ptr = bytes.as_mut_ptr();
+    for idx in 0..cap {
+        // SAFETY: `ptr` spans the vector's owned heap allocation `0..cap`.
+        unsafe {
+            std::ptr::write_volatile(ptr.add(idx), 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Byte buffer whose backing allocation is volatile-zeroed whenever cleared or dropped.
+#[derive(Default)]
+pub struct ZeroizingBytes(pub Vec<u8>);
+
+impl ZeroizingBytes {
+    pub fn clear_and_zeroize(&mut self) {
+        zeroize_byte_vec(&mut self.0);
+    }
+}
+
+impl std::ops::Deref for ZeroizingBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ZeroizingBytes {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizingBytes {
     fn drop(&mut self) {
-        self.zeroize();
+        zeroize_byte_vec(&mut self.0);
     }
 }
 
