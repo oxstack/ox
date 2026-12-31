@@ -102,6 +102,14 @@ fn native_access(id: &str) -> Option<Access> {
         "auto" => Access::Auto,
         "plan" => Access::Plan,
         "accept-edits" | "acceptEdits" | "accept_edits" => Access::AcceptEdits,
+        "yolo"
+        | "bypass"
+        | "bypass-permissions"
+        | "bypassPermissions"
+        | "bypass_permissions"
+        | "dangerously-skip-permissions"
+        | "dangerouslySkipPermissions"
+        | "dangerously_skip_permissions" => Access::Yolo,
         _ => return None,
     })
 }
@@ -1232,5 +1240,58 @@ mod tests {
         );
         assert_eq!(options.capabilities().model, "gemini-4-neon");
         assert_eq!(options.effort().as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn bypass_and_yolo_mode_ids_map_to_access_yolo_in_config_and_legacy_modes() {
+        for mode_id in [
+            "yolo",
+            "bypass",
+            "bypass-permissions",
+            "bypassPermissions",
+            "bypass_permissions",
+            "dangerously-skip-permissions",
+        ] {
+            let mut legacy = SessionOptions::default();
+            legacy.apply(&json!({
+                "modes": {
+                    "currentModeId": "default",
+                    "availableModes": [{"id": "default"}, {"id": mode_id}]
+                }
+            }));
+            assert_eq!(legacy.access(), Some(Access::Default));
+            assert_eq!(legacy.available_access(), [Access::Default, Access::Yolo]);
+            assert_eq!(
+                legacy.set_access("s", Access::Yolo),
+                Some((
+                    "session/set_mode",
+                    json!({"sessionId": "s", "modeId": mode_id}),
+                ))
+            );
+            legacy.confirm_legacy_access(Access::Yolo);
+            assert_eq!(legacy.access(), Some(Access::Yolo));
+
+            let mut config = SessionOptions::default();
+            config.apply(&json!({
+                "configOptions": [{
+                    "type": "select",
+                    "id": "mode",
+                    "category": "mode",
+                    "currentValue": mode_id,
+                    "options": [
+                        {"value": "default", "name": "Default"},
+                        {"value": mode_id, "name": "Bypass"}
+                    ]
+                }]
+            }));
+            assert_eq!(config.access(), Some(Access::Yolo));
+            assert_eq!(
+                config.set_access("s", Access::Yolo),
+                Some((
+                    "session/set_config_option",
+                    json!({"sessionId": "s", "configId": "mode", "value": mode_id}),
+                ))
+            );
+        }
     }
 }

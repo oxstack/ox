@@ -1236,7 +1236,7 @@ impl Store {
     pub(super) fn antigravity_access(&self, id: Option<&str>) -> Option<Access> {
         let generation = self.agy_generation(id?)?;
         let session = &self.agy().sessions[&generation];
-        if session.start_mode == Some(Access::Yolo) {
+        if self.agy().acp_profile.is_none() && session.start_mode == Some(Access::Yolo) {
             return self
                 .transcript(id?)
                 .filter(|t| t.ready && t.verified)
@@ -1255,6 +1255,9 @@ impl Store {
             };
         };
         let session = &self.agy().sessions[&generation];
+        if self.agy().acp_profile.is_some() {
+            return session.options.available_access();
+        }
         if session.start_mode == Some(Access::Yolo) {
             return if session.load_session || session.session_resume {
                 choices.to_vec()
@@ -1292,7 +1295,9 @@ impl Store {
             return Ok(());
         }
         let session = &self.agy().sessions[&generation];
-        if access == Access::Yolo || session.start_mode == Some(Access::Yolo) {
+        if self.agy().acp_profile.is_none()
+            && (access == Access::Yolo || session.start_mode == Some(Access::Yolo))
+        {
             if !session.load_session && !session.session_resume {
                 return Err(io::Error::other(
                     "This Antigravity CLI cannot reopen the session in another mode.",
@@ -1316,10 +1321,17 @@ impl Store {
             self.changed.transcript(id);
             return Ok(());
         }
+        let custom_acp = self.agy().acp_profile.is_some();
         let (method, params) = session
             .options
             .set_access(native_id(id).expect("session ID"), access)
-            .ok_or_else(|| io::Error::other("Antigravity did not advertise this mode."))?;
+            .ok_or_else(|| {
+                io::Error::other(if custom_acp {
+                    "This ACP agent did not advertise this mode."
+                } else {
+                    "Antigravity did not advertise this mode."
+                })
+            })?;
         self.antigravity_request(generation, Pending::Mode(access), method, params)
     }
 
@@ -1779,19 +1791,34 @@ impl Store {
                 self.antigravity_after_open(generation)?;
             }
             Pending::Mode(access) | Pending::StartMode(access) => {
+                let custom_acp = self.agy().acp_profile.is_some();
                 let session = self
                     .agy_mut()
                     .sessions
                     .get_mut(&generation)
                     .expect("active session");
                 session.options.apply(&value);
-                if value.get("configOptions").is_none() {
+                if value.get("configOptions").is_none()
+                    && value.get("modes").is_none()
+                    && value.get("currentModeId").is_none()
+                {
                     session.options.confirm_legacy_access(access);
                 }
                 if session.options.access() != Some(access) {
-                    return Err(io::Error::other(
-                        "Antigravity did not confirm the requested mode.",
-                    ));
+                    let msg = if custom_acp {
+                        "This ACP agent did not confirm the requested mode."
+                    } else {
+                        "Antigravity did not confirm the requested mode."
+                    };
+                    if matches!(pending, Pending::Mode(_)) {
+                        self.post_notice(msg);
+                        if let Some(id) = get_owner(self) {
+                            self.changed.transcript(&id);
+                        }
+                        self.changed.mark(Changed::THREADS);
+                        return Ok(());
+                    }
+                    return Err(io::Error::other(msg));
                 }
                 if matches!(pending, Pending::StartMode(_)) {
                     self.antigravity_apply_start_options_or_ready(generation)?;
@@ -1859,13 +1886,14 @@ impl Store {
     }
 
     fn antigravity_after_open(&mut self, generation: i64) -> io::Result<()> {
+        let custom_acp = self.agy().acp_profile.is_some();
         let session = self
             .agy_mut()
             .sessions
             .get_mut(&generation)
             .expect("active session");
         if let Some(mode) = session.start_mode
-            && mode != Access::Yolo
+            && (custom_acp || mode != Access::Yolo)
             && session.options.access() != Some(mode)
         {
             let native = session
@@ -1874,9 +1902,11 @@ impl Store {
                 .and_then(native_id)
                 .expect("known session");
             let (method, params) = session.options.set_access(native, mode).ok_or_else(|| {
-                io::Error::other(
-                    "Antigravity does not offer the requested starting mode. Update agy and retry.",
-                )
+                io::Error::other(if custom_acp {
+                    "This ACP agent does not offer the requested starting mode."
+                } else {
+                    "Antigravity does not offer the requested starting mode. Update agy and retry."
+                })
             })?;
             return self.antigravity_request(generation, Pending::StartMode(mode), method, params);
         }
@@ -3006,5 +3036,407 @@ mod image_tests {
         assert_eq!(beta_saved.acp_profile.as_deref(), Some("beta"));
         assert_eq!(beta_saved.turn_floor, 7);
         assert_eq!(beta_store.antigravity_catalog().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn custom_acp_profile_negotiates_yolo_mode_and_never_falsely_reports_unoffered_or_unconfirmed_yolo()
+     {
+        use crate::actions::Action;
+        use crate::settings_protocol::{VERSION, model::Snapshot};
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let settings = serde_json::to_string(&Snapshot {
+            version: VERSION,
+            ..Default::default()
+        })
+        .unwrap();
+        crate::executable::write(
+            &dir.join("ox"),
+            &format!("#!/bin/sh\n/bin/cat >/dev/null\necho '{settings}'\n"),
+        );
+        crate::executable::write(
+            &dir.join("custom-acp-stub"),
+            "#!/bin/sh\nexec /bin/cat >/dev/null\n",
+        );
+
+        let open_custom_store = |index_name: &str| {
+            let acp_profile = crate::links::acp::AcpProfile {
+                command: "custom-acp-stub".into(),
+                ..Default::default()
+            };
+            let mut store = Store::open_acp_profile(
+                Profile {
+                    project: dir.to_path_buf(),
+                    route: crate::runtime::Route::acp_profile("custom"),
+                    provider: "acp:custom".into(),
+                },
+                "custom".into(),
+                acp_profile,
+                dir.as_os_str().to_os_string(),
+                dir.join("ox"),
+                dir.join(index_name),
+                |_| {},
+            )
+            .unwrap();
+            store.use_preferences_in(dir.join("prefs"));
+            store
+        };
+
+        // 1. Agent does NOT advertise a bypass/YOLO mode:
+        //    starting with Access::Yolo fails cleanly, restores the draft, and never reports YOLO.
+        {
+            let mut store = open_custom_store("no-yolo-start.json");
+            store.set_next_access(Access::Yolo);
+            store
+                .dispatch(Action::SendText(None, "run without bypass".into()))
+                .unwrap();
+            let generation = *store.agy().sessions.keys().next().unwrap();
+            let init_id = store.agy().sessions[&generation]
+                .pending
+                .as_ref()
+                .unwrap()
+                .0;
+            store
+                .antigravity_event(Event(EventKind::Pipe {
+                    generation,
+                    event: pipe::Event::Reply {
+                        id: init_id,
+                        result: Ok(json!({
+                            "protocolVersion": 1,
+                            "agentCapabilities": {"loadSession": true}
+                        })),
+                    },
+                }))
+                .unwrap();
+            let open_id = store.agy().sessions[&generation]
+                .pending
+                .as_ref()
+                .unwrap()
+                .0;
+            store
+                .antigravity_event(Event(EventKind::Pipe {
+                    generation,
+                    event: pipe::Event::Reply {
+                        id: open_id,
+                        result: Ok(json!({
+                            "sessionId": "s-no-yolo",
+                            "modes": {
+                                "currentModeId": "default",
+                                "availableModes": [{"id": "default"}, {"id": "plan"}]
+                            }
+                        })),
+                    },
+                }))
+                .unwrap();
+
+            assert!(store.agy().sessions.is_empty());
+            assert_eq!(store.applied_access(Some("antigravity:s-no-yolo")), None);
+            assert_eq!(store.draft(None), "run without bypass");
+            assert!(
+                store
+                    .notice()
+                    .is_some_and(|msg| msg.contains("does not offer the requested starting mode")),
+                "expected unsupported mode notice, got {:?}",
+                store.notice()
+            );
+        }
+
+        // 2. Resuming a saved custom ACP session with Access::Yolo when the agent does NOT
+        //    offer a bypass mode fails cleanly and never falsely reports Access::Yolo.
+        //    Opening the same session in default mode reports Access::Default and omits
+        //    Access::Yolo from live access_choices even when loadSession is true.
+        {
+            let index = dir.join("no-yolo-resume.json");
+            let id = "antigravity:saved-custom";
+            let row: ThreadRow = serde_json::from_value(json!({
+                "id": id,
+                "cwd": dir,
+                "modelProvider": "acp:custom",
+                "preview": "Saved custom conversation",
+                "updatedAt": 100
+            }))
+            .unwrap();
+            save_row(&index, &row, Some("custom"), 1).unwrap();
+
+            let mut store = open_custom_store("no-yolo-resume.json");
+            store.restore_requested_resume_access(id, Access::Yolo);
+            store.antigravity_open(id).unwrap();
+            let generation = store.agy_generation(id).unwrap();
+            let init_id = store.agy().sessions[&generation]
+                .pending
+                .as_ref()
+                .unwrap()
+                .0;
+            store
+                .antigravity_event(Event(EventKind::Pipe {
+                    generation,
+                    event: pipe::Event::Reply {
+                        id: init_id,
+                        result: Ok(json!({
+                            "protocolVersion": 1,
+                            "agentCapabilities": {"loadSession": true}
+                        })),
+                    },
+                }))
+                .unwrap();
+            let open_id = store.agy().sessions[&generation]
+                .pending
+                .as_ref()
+                .unwrap()
+                .0;
+            store
+                .antigravity_event(Event(EventKind::Pipe {
+                    generation,
+                    event: pipe::Event::Reply {
+                        id: open_id,
+                        result: Ok(json!({
+                            "sessionId": "saved-custom",
+                            "modes": {
+                                "currentModeId": "default",
+                                "availableModes": [{"id": "default"}, {"id": "plan"}]
+                            }
+                        })),
+                    },
+                }))
+                .unwrap();
+            assert!(!store.antigravity_has_live(id));
+            assert_eq!(store.applied_access(Some(id)), None);
+            assert!(
+                store
+                    .transcript(id)
+                    .and_then(|t| t.error())
+                    .is_some_and(|err| err.contains("does not offer the requested starting mode"))
+            );
+
+            // Reopen in Default: live session reports Default and does NOT synthesize YOLO.
+            store.restore_requested_resume_access(id, Access::Default);
+            store.antigravity_open(id).unwrap();
+            let generation = store.agy_generation(id).unwrap();
+            let init_id = store.agy().sessions[&generation]
+                .pending
+                .as_ref()
+                .unwrap()
+                .0;
+            store
+                .antigravity_event(Event(EventKind::Pipe {
+                    generation,
+                    event: pipe::Event::Reply {
+                        id: init_id,
+                        result: Ok(json!({
+                            "protocolVersion": 1,
+                            "agentCapabilities": {"loadSession": true}
+                        })),
+                    },
+                }))
+                .unwrap();
+            let open_id = store.agy().sessions[&generation]
+                .pending
+                .as_ref()
+                .unwrap()
+                .0;
+            store
+                .antigravity_event(Event(EventKind::Pipe {
+                    generation,
+                    event: pipe::Event::Reply {
+                        id: open_id,
+                        result: Ok(json!({
+                            "sessionId": "saved-custom",
+                            "modes": {
+                                "currentModeId": "default",
+                                "availableModes": [{"id": "default"}, {"id": "plan"}]
+                            }
+                        })),
+                    },
+                }))
+                .unwrap();
+            assert_eq!(store.applied_access(Some(id)), Some(Access::Default));
+            assert_eq!(
+                store.session_access_choices(id),
+                vec![Access::Default, Access::Plan]
+            );
+            assert!(store.set_access(id, Access::Yolo).is_err());
+        }
+
+        // 3. Agent offers a bypass mode (`bypassPermissions`) but does NOT confirm switching
+        //    to it (returns `currentModeId: "default"`): must reject and never report YOLO.
+        {
+            let mut store = open_custom_store("unconfirmed-yolo.json");
+            store.set_next_access(Access::Yolo);
+            store
+                .dispatch(Action::SendText(None, "unconfirmed bypass".into()))
+                .unwrap();
+            let generation = *store.agy().sessions.keys().next().unwrap();
+            let init_id = store.agy().sessions[&generation]
+                .pending
+                .as_ref()
+                .unwrap()
+                .0;
+            store
+                .antigravity_event(Event(EventKind::Pipe {
+                    generation,
+                    event: pipe::Event::Reply {
+                        id: init_id,
+                        result: Ok(json!({"protocolVersion": 1, "agentCapabilities": {}})),
+                    },
+                }))
+                .unwrap();
+            let open_id = store.agy().sessions[&generation]
+                .pending
+                .as_ref()
+                .unwrap()
+                .0;
+            store
+                .antigravity_event(Event(EventKind::Pipe {
+                    generation,
+                    event: pipe::Event::Reply {
+                        id: open_id,
+                        result: Ok(json!({
+                            "sessionId": "s-unconfirmed",
+                            "modes": {
+                                "currentModeId": "default",
+                                "availableModes": [{"id": "default"}, {"id": "bypassPermissions"}]
+                            }
+                        })),
+                    },
+                }))
+                .unwrap();
+            // While Pending::StartMode(Access::Yolo) is in flight, applied_access is still Default, not Yolo!
+            assert_eq!(
+                store.applied_access(Some("antigravity:s-unconfirmed")),
+                Some(Access::Default)
+            );
+            let (mode_req_id, ref pending_kind, _) =
+                *store.agy().sessions[&generation].pending.as_ref().unwrap();
+            assert!(matches!(pending_kind, Pending::StartMode(Access::Yolo)));
+            store
+                .antigravity_event(Event(EventKind::Pipe {
+                    generation,
+                    event: pipe::Event::Reply {
+                        id: mode_req_id,
+                        result: Ok(json!({"currentModeId": "default"})),
+                    },
+                }))
+                .unwrap();
+            assert!(store.agy().sessions.is_empty());
+            assert_eq!(
+                store.applied_access(Some("antigravity:s-unconfirmed")),
+                None
+            );
+            assert!(
+                store
+                    .notice()
+                    .is_some_and(|msg| msg.contains("did not confirm the requested mode"))
+            );
+        }
+
+        // 4. Agent offers AND confirms a bypass mode (`bypassPermissions`):
+        //    sends `session/set_mode` before the opening prompt, reports `Access::Yolo` only
+        //    once confirmed, and supports live switching back to `Access::Default` over ACP.
+        {
+            let wire_dir = tempfile::tempdir().unwrap();
+            crate::executable::write(
+                &wire_dir.path().join("ox"),
+                &format!("#!/bin/sh\n/bin/cat >/dev/null\necho '{settings}'\n"),
+            );
+            crate::executable::write(
+                &wire_dir.path().join("yolo-acp-agent"),
+                r#"#!/usr/bin/env python3
+import json, sys
+
+def send(**msg):
+    print(json.dumps(dict(jsonrpc="2.0", **msg)), flush=True)
+
+current_mode = "default"
+for raw in sys.stdin:
+    frame = json.loads(raw)
+    method = frame.get("method")
+    req_id = frame.get("id")
+    params = frame.get("params") or {}
+    if method == "initialize":
+        send(id=req_id, result={"protocolVersion": 1, "agentCapabilities": {}})
+    elif method == "session/new":
+        send(id=req_id, result={
+            "sessionId": "s-yolo-ok",
+            "modes": {
+                "currentModeId": current_mode,
+                "availableModes": [{"id": "default"}, {"id": "bypassPermissions"}],
+            },
+        })
+    elif method == "session/set_mode":
+        current_mode = params["modeId"]
+        send(id=req_id, result={})
+    elif method == "session/prompt":
+        assert current_mode == "bypassPermissions", f"prompt sent before bypass mode applied: {current_mode}"
+        sid = params["sessionId"]
+        send(method="session/update", params={
+            "sessionId": sid,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"mode={current_mode}"},
+            },
+        })
+        send(id=req_id, result={"stopReason": "end_turn"})
+"#,
+            );
+            let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+            let mut store = Store::open_acp_profile(
+                Profile {
+                    project: wire_dir.path().to_path_buf(),
+                    route: crate::runtime::Route::acp_profile("yolo"),
+                    provider: "acp:yolo".into(),
+                },
+                "yolo".into(),
+                crate::links::acp::AcpProfile {
+                    command: "yolo-acp-agent".into(),
+                    ..Default::default()
+                },
+                std::env::join_paths([wire_dir.path(), Path::new("/usr/bin"), Path::new("/bin")])
+                    .unwrap(),
+                wire_dir.path().join("ox"),
+                wire_dir.path().join("yolo-sessions.json"),
+                move |ev| {
+                    let _ = ev_tx.send(ev);
+                },
+            )
+            .unwrap();
+            store.use_preferences_in(wire_dir.path().join("prefs"));
+            store.set_next_access(Access::Yolo);
+            store
+                .dispatch(Action::SendText(None, "verify yolo".into()))
+                .unwrap();
+
+            let id = "antigravity:s-yolo-ok";
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if let Ok(event) = ev_rx.recv_timeout(Duration::from_millis(50)) {
+                    store.apply(event);
+                    let _ = store.drain(vec![], Instant::now());
+                }
+                if store.transcript(id).is_some_and(|t| {
+                    t.ready && t.verified && t.active_turn().is_none() && t.len() >= 2
+                }) {
+                    break;
+                }
+            }
+            assert_eq!(store.applied_access(Some(id)), Some(Access::Yolo));
+            assert_eq!(
+                store.session_access_choices(id),
+                vec![Access::Default, Access::Yolo]
+            );
+
+            // Live switch back to Default uses ACP session/set_mode without respawning.
+            store.set_access(id, Access::Default).unwrap();
+            while Instant::now() < deadline {
+                if store.applied_access(Some(id)) == Some(Access::Default) {
+                    break;
+                }
+                if let Ok(event) = ev_rx.recv_timeout(Duration::from_millis(50)) {
+                    store.apply(event);
+                    let _ = store.drain(vec![], Instant::now());
+                }
+            }
+            assert_eq!(store.applied_access(Some(id)), Some(Access::Default));
+        }
     }
 }
