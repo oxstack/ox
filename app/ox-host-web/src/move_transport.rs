@@ -117,25 +117,33 @@ pub(crate) async fn reserve(
         .slots
         .try_acquire_owned()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-    let result: io::Result<Value> = tokio::task::spawn_blocking(move || {
+    let result: io::Result<(Value, bool)> = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let returned = receiver(Incoming::Reserve(reservation.clone()))?;
         let plan = returned
             .as_str()
             .ok_or_else(|| io::Error::other("The destination did not produce a move plan."))?;
-        app.state
-            .lock()
-            .unwrap()
-            .reserve_move_plan(&device, &reservation.binding(plan))?;
-        Ok(returned)
+        let mut state = app.state.lock().unwrap();
+        state.reserve_move_plan(&device, &reservation.binding(plan))?;
+        let allow_memory = state
+            .worker_grant(&device)
+            .is_some_and(|g| g.may_sync_memory && g.source == reservation.source);
+        Ok((returned, allow_memory))
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(match result {
-        Ok(receipt) => json!({
-            "receipt": receipt,
-            "capabilities": [crate::move_manifest::PORTABLE_MOVE_CAPABILITY],
-        }),
+        Ok((receipt, allow_memory)) => {
+            let mut capabilities = vec![crate::move_manifest::PORTABLE_MOVE_CAPABILITY];
+            if allow_memory {
+                capabilities.push(crate::move_manifest::PORTABLE_MOVE_MEMORY_CAPABILITY);
+            }
+            json!({
+                "receipt": receipt,
+                "capabilities": capabilities,
+                "allow_memory_transfer": allow_memory,
+            })
+        }
         Err(error) => json!({"error": error.to_string()}),
     }))
 }

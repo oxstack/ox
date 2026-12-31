@@ -249,6 +249,32 @@ impl State {
             .map(|_| ())
     }
 
+    /// Check whether the authenticated incoming link bound to `transfer` from `source`
+    /// currently holds `may_sync_memory`.
+    pub(crate) fn move_transfer_may_sync_memory(
+        &self,
+        transfer: &str,
+        source: &str,
+    ) -> io::Result<Option<bool>> {
+        if let Some(adm) = self.move_admission(transfer)? {
+            return Ok(Some(
+                !adm.revoked
+                    && self
+                        .worker_grant(&adm.device)
+                        .is_some_and(|g| g.may_sync_memory && g.source == source),
+            ));
+        }
+        if let Some(res) = self.move_reservation(transfer)? {
+            return Ok(Some(
+                !res.revoked
+                    && self
+                        .worker_grant(&res.device)
+                        .is_some_and(|g| g.may_sync_memory && g.source == source),
+            ));
+        }
+        Ok(None)
+    }
+
     pub(super) fn expected_move_plan(
         &self,
         device: &str,

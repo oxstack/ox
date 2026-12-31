@@ -6,10 +6,11 @@ use crate::move_bundle::capture_portable_workspace_snapshot;
 use ox_desk_core::{
     handoff::portable_objective_and_excerpt,
     host_protocol::Timeline,
+    mentions::QueuedPrompt,
     portable_task::{
-        PORTABLE_TASK_SCHEMA_VERSION, PortablePreflightRequest, PortableTaskBundle,
-        PortableTaskDestination, PortableTaskPreflight, PortableTaskSummary, PortableWorkerSummary,
-        evaluate_portable_preflight, select_portable_memories,
+        PORTABLE_TASK_SCHEMA_VERSION, PortablePreflightOptions, PortablePreflightRequest,
+        PortableTaskBundle, PortableTaskDestination, PortableTaskPreflight, PortableTaskSummary,
+        PortableWorkerSummary, evaluate_portable_preflight_with_options, select_portable_memories,
     },
     runtime::Route,
 };
@@ -23,6 +24,8 @@ struct PreflightJob {
     title: String,
     timeline: Timeline,
     queued_prompts: Vec<String>,
+    queued_prompt_items: Vec<QueuedPrompt>,
+    non_transferable_queue_reason: Option<String>,
     workers: Vec<PortableWorkerSummary>,
     verification_summary: Option<String>,
     host_info: wire::HostInfo,
@@ -77,14 +80,22 @@ impl Engine {
             ("Session".into(), Timeline::default(), None)
         };
 
-        let queued_prompts = self
+        let non_transferable_queue_reason = self
+            .non_transferable_queue_reason(&scope, thread)
+            .map(str::to_owned);
+        let raw_queue = self
             .ledger
             .restore_queues(&scope)
             .0
             .remove(thread)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let queued_prompts: Vec<String> = raw_queue
+            .iter()
+            .map(|q| ox_desk_core::mentions::attributed(&q.text, &q.contexts))
+            .collect();
+        let queued_prompt_items: Vec<QueuedPrompt> = raw_queue
             .into_iter()
-            .map(|q| q.text)
+            .filter(|q| q.attachments.is_empty() && q.valid())
             .collect();
 
         let workers = self.collect_portable_workers(&scope, thread);
@@ -106,6 +117,8 @@ impl Engine {
             title,
             timeline,
             queued_prompts,
+            queued_prompt_items,
+            non_transferable_queue_reason,
             workers,
             verification_summary,
             host_info: self.host_info(),
@@ -269,7 +282,7 @@ fn compute_portable_preflight(
     let raw_memories = MemoryStore::open(ox_memory::store_path_for(&job.host_dir))
         .list_for_project_id(&project_id, &job.host_id, Sensitivity::LocalOnly)
         .unwrap_or_default();
-    let (memories, withheld_sensitive_memories, stale_memories, required_caps) =
+    let (selected_memories, withheld_sensitive_memories, stale_memories, required_caps) =
         select_portable_memories(
             &raw_memories,
             &project_id,
@@ -278,16 +291,29 @@ fn compute_portable_preflight(
             &target_route,
             &freshness,
         );
+    let memory_transfer_disabled = chosen_dest.is_some_and(|d| !d.may_sync_memory);
+    let (memories, withheld_unshared_memories) = if memory_transfer_disabled {
+        let omitted = selected_memories.len();
+        (Vec::new(), omitted)
+    } else {
+        (selected_memories, 0)
+    };
 
     let has_checkpoint_or_patch =
         workspace.checkpoint_ref.is_some() || workspace.patch_excerpt.is_some();
-    let (checks, can_continue) = evaluate_portable_preflight(
+    let (checks, can_continue) = evaluate_portable_preflight_with_options(
         chosen_dest,
         &target_route,
         workspace.dirty_files,
         has_checkpoint_or_patch,
         withheld_sensitive_memories,
         &required_caps,
+        &PortablePreflightOptions {
+            queued_prompt_count: job.queued_prompts.len(),
+            non_transferable_queue_reason: job.non_transferable_queue_reason.clone(),
+            unshared_memories_omitted: withheld_unshared_memories,
+            check_memory_sharing_grant: chosen_dest.is_some(),
+        },
     );
 
     let active_workers = job
@@ -315,6 +341,8 @@ fn compute_portable_preflight(
         verification_summary: job.verification_summary.clone(),
         included_memories: memories.len(),
         withheld_sensitive_memories,
+        withheld_unshared_memories,
+        memory_transfer_disabled,
     };
 
     let bundle = request.include_export_bundle.then(|| {
@@ -338,11 +366,14 @@ fn compute_portable_preflight(
             omitted_items,
             context_chips: request.context_chips,
             queued_prompts: job.queued_prompts.clone(),
+            queued_prompt_items: job.queued_prompt_items.clone(),
             workspace,
             workers: job.workers.clone(),
             verification_summary: job.verification_summary.clone(),
             memories,
             withheld_sensitive_memories,
+            withheld_unshared_memories,
+            memory_transfer_disabled,
         })
     });
 
@@ -413,7 +444,9 @@ fn parse_portable_destinations_from_inventory_rows(
         let online = status == "online" && !paused;
         let has_project = row["has_project"] == true;
         let peer_supports_moves = row["supports_session_moves"].as_bool().unwrap_or(false);
+        let supports_portable_task = row["supports_portable_task"].as_bool().unwrap_or(false);
         let may_accept_moves = row["grant"]["may_accept_moves"].as_bool().unwrap_or(false);
+        let may_sync_memory = row["grant"]["may_sync_memory"].as_bool().unwrap_or(false);
         let routes_known = row["routes_known"].as_bool().unwrap_or(false);
         let routes: Vec<Route> = serde_json::from_value(row["routes"].clone()).unwrap_or_default();
         let supports_move = online
@@ -491,6 +524,8 @@ fn parse_portable_destinations_from_inventory_rows(
             name,
             online,
             supports_move,
+            supports_portable_task,
+            may_sync_memory,
             has_project,
             os,
             routes,
@@ -507,6 +542,7 @@ fn parse_portable_destinations_from_inventory_rows(
 mod tests {
     use super::*;
     use ox_desk_core::host_protocol::TimelineItem;
+    use ox_desk_core::portable_task::evaluate_portable_preflight;
     use ox_memory::{Kind, NewMemory, Scope as MemScope};
 
     #[test]
@@ -569,6 +605,12 @@ mod tests {
                 ..Default::default()
             },
             queued_prompts: vec!["Run Android NDK checks next".into()],
+            queued_prompt_items: vec![QueuedPrompt {
+                id: "q1".into(),
+                text: "Run Android NDK checks next".into(),
+                ..Default::default()
+            }],
+            non_transferable_queue_reason: None,
             workers: vec![],
             verification_summary: Some("Last turn: completed".into()),
             host_info: wire::HostInfo {
@@ -695,5 +737,116 @@ mod tests {
             &std::collections::BTreeSet::new(),
         );
         assert!(ready_2);
+    }
+
+    #[test]
+    fn preflight_respects_may_sync_memory_false_and_capability_aware_queue_transfer() {
+        use ox_desk_core::portable_task::PreflightStatus;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let host_dir = root.join("host");
+        let project_dir = root.join("project");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(project_dir.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        let store = MemoryStore::open(ox_memory::store_path_for(&host_dir));
+        let proj_id = canonical_project_id(&project_dir);
+        store
+            .upsert(NewMemory {
+                id: None,
+                scope: MemScope::Project(proj_id),
+                kind: Kind::Preference,
+                sensitivity: Sensitivity::Private,
+                text: "Prefer cargo clippy --locked.".into(),
+                tags: vec!["rust".into()],
+                pin: true,
+                source_host: "host-a".into(),
+            })
+            .unwrap();
+
+        let rows = vec![
+            json!({
+                "parent_host": false,
+                "status": "online",
+                "host": {"id": "dest-no-mem", "name": "Studio NoMem", "resources": {"os": "linux"}},
+                "grant": {"may_accept_moves": true, "may_sync_memory": false},
+                "supports_session_moves": true,
+                "supports_portable_task": true,
+                "routes_known": true,
+                "routes": [Route::CODEX_SUBSCRIPTION],
+                "has_project": true,
+            }),
+            json!({
+                "parent_host": false,
+                "status": "online",
+                "host": {"id": "dest-legacy", "name": "Legacy Box", "resources": {"os": "linux"}},
+                "grant": {"may_accept_moves": true, "may_sync_memory": true},
+                "supports_session_moves": true,
+                "supports_portable_task": false,
+                "routes_known": true,
+                "routes": [Route::CODEX_SUBSCRIPTION],
+                "has_project": true,
+            }),
+        ];
+        let dests =
+            parse_portable_destinations_from_inventory_rows(&rows, &Route::CODEX_SUBSCRIPTION);
+        assert_eq!(dests.len(), 2);
+        assert!(dests[0].supports_portable_task && !dests[0].may_sync_memory);
+        assert!(!dests[1].supports_portable_task && dests[1].may_sync_memory);
+
+        // 1. Modern destination with `may_accept_moves = true` and `may_sync_memory = false`
+        //    and 1 transferable queued prompt: move IS allowed (`can_continue == true`),
+        //    queued prompt is Ready, and memory omission is surfaced as a Warning!
+        let (checks_no_mem, can_continue_no_mem) = evaluate_portable_preflight_with_options(
+            Some(&dests[0]),
+            &Route::CODEX_SUBSCRIPTION,
+            0,
+            true,
+            0,
+            &std::collections::BTreeSet::new(),
+            &PortablePreflightOptions {
+                queued_prompt_count: 1,
+                non_transferable_queue_reason: None,
+                unshared_memories_omitted: 1,
+                check_memory_sharing_grant: true,
+            },
+        );
+        assert!(can_continue_no_mem);
+        assert!(checks_no_mem.iter().any(|c| {
+            c.kind == "queue"
+                && c.status == PreflightStatus::Ready
+                && c.label.contains("1 queued follow-up ready to transfer")
+        }));
+        assert!(checks_no_mem.iter().any(|c| {
+            c.kind == "memory"
+                && c.status == PreflightStatus::Warning
+                && c.label.contains("memory sharing off")
+                && c.label.contains("1 shared memory omitted")
+        }));
+
+        // 2. Legacy destination (`supports_portable_task == false`) with 1 queued prompt:
+        //    preflight blocks until queued follow-ups are sent or cleared!
+        let (checks_legacy_q, can_continue_legacy_q) = evaluate_portable_preflight_with_options(
+            Some(&dests[1]),
+            &Route::CODEX_SUBSCRIPTION,
+            0,
+            true,
+            0,
+            &std::collections::BTreeSet::new(),
+            &PortablePreflightOptions {
+                queued_prompt_count: 1,
+                non_transferable_queue_reason: None,
+                unshared_memories_omitted: 0,
+                check_memory_sharing_grant: true,
+            },
+        );
+        assert!(!can_continue_legacy_q);
+        assert!(checks_legacy_q.iter().any(|c| {
+            c.kind == "queue"
+                && c.status == PreflightStatus::Blocked
+                && c.label.contains("unsupported")
+        }));
     }
 }

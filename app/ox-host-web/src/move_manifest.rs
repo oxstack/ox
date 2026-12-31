@@ -7,6 +7,34 @@ pub const TRANSCRIPT: &str = "transcript.archive";
 pub const CHECKOUT: &str = "checkout.bundle";
 pub const PORTABLE_TASK: &str = "portable-task-v1.json";
 pub const PORTABLE_MOVE_CAPABILITY: &str = "portable_task_v1";
+pub const PORTABLE_MOVE_MEMORY_CAPABILITY: &str = "portable_task_memory_v1";
+
+/// Default maximum serialized byte size for `portable-task-v1.json` (8 MiB).
+/// Override with `OX_MAX_PORTABLE_SIDECAR_BYTES` (`0` = unlimited).
+pub const MAX_PORTABLE_TASK_SIDECAR_BYTES: u64 = 8 * 1024 * 1024;
+
+pub fn max_portable_task_sidecar_bytes() -> Option<u64> {
+    match std::env::var("OX_MAX_PORTABLE_SIDECAR_BYTES")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+    {
+        Some(0) => None,
+        Some(limit) => Some(limit),
+        None => Some(MAX_PORTABLE_TASK_SIDECAR_BYTES),
+    }
+}
+
+pub fn check_portable_task_sidecar_size(bytes: u64) -> std::io::Result<()> {
+    if let Some(limit) = max_portable_task_sidecar_bytes()
+        && bytes > limit
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Portable task bundle exceeds size limit.",
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

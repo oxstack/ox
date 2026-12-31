@@ -14,7 +14,7 @@ use ox_desk_core::{
 };
 use ox_host_service::checkout::project_location;
 use ox_host_web::{
-    move_manifest::{Manifest, PORTABLE_MOVE_CAPABILITY},
+    move_manifest::{Manifest, PORTABLE_MOVE_CAPABILITY, PORTABLE_MOVE_MEMORY_CAPABILITY},
     move_transport::{Cancellation, Offer, Reservation, Sender},
     paired_hosts::SavedHost,
 };
@@ -73,8 +73,14 @@ struct Request {
     turn: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PortableNegotiation {
+    pub(crate) sidecar: bool,
+    pub(crate) memory: bool,
+}
+
 pub(crate) enum Outcome {
-    Reserved(Uuid, io::Result<(Plan, bool)>),
+    Reserved(Uuid, io::Result<(Plan, PortableNegotiation)>),
     Prepared(Plan, io::Result<(ArchivePin, Prepared)>),
     Activated(Plan, io::Result<Activated>),
     Cancelled(Cancelled, io::Result<()>),
@@ -151,14 +157,24 @@ impl Outgoing {
             .map_or("Connected host", |host| host.name.as_str());
         let origin = destination.as_ref().map(|host| host.origin.as_str());
         let portable_transferred = ledger.portable_transfer(plan.id).unwrap_or(false);
-        let fallback_note = (status == Status::Confirmed
-            && ledger.portable_transfer(plan.id) == Some(false)
-            && error.is_none())
-        .then(|| {
-            format!(
-                "Moved transcript and Git checkout to {name} (legacy host release: portable task sidecar was omitted)."
-            )
-        });
+        let portable_memory_transferred = ledger
+            .portable_memory_transfer(plan.id)
+            .unwrap_or(portable_transferred);
+        let fallback_note = if status == Status::Confirmed && error.is_none() {
+            if ledger.portable_transfer(plan.id) == Some(false) {
+                Some(format!(
+                    "Moved transcript and Git checkout to {name} (legacy host release: portable task sidecar was omitted)."
+                ))
+            } else if portable_transferred && !portable_memory_transferred {
+                Some(format!(
+                    "Moved session and portable task context to {name} (shared memories omitted: memory sharing is disabled on destination link)."
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let message = error.cloned().or(fallback_note);
         let receipt = stage.filter(|_| status == Status::Confirmed).map(|stage| {
             json!({
@@ -167,6 +183,14 @@ impl Outgoing {
                 "thread": stage.native,
                 "scope": plan.target_scope,
                 "portable_task_transferred": portable_transferred,
+                "portable_memory_transferred": portable_memory_transferred,
+                "portable_task": {
+                    "transferred": portable_transferred,
+                    "memories_transferred": portable_memory_transferred,
+                    "memory_transfer_omitted": portable_transferred && !portable_memory_transferred,
+                    "memory_omission_reason": (portable_transferred && !portable_memory_transferred)
+                        .then_some("Memory sharing (may_sync_memory) is disabled for this host link."),
+                },
             })
         });
         Ok(Some(
@@ -177,6 +201,26 @@ impl Outgoing {
 }
 
 impl Engine {
+    pub(super) fn has_reserving_move(&self, scope: &Scope, thread: &str) -> bool {
+        self.move_send
+            .reserving
+            .values()
+            .any(|request| &request.scope == scope && request.thread == thread)
+    }
+
+    pub(super) fn has_reserving_move_blocking(
+        &self,
+        scope: &Scope,
+        thread: &str,
+        next_turn_effect: bool,
+    ) -> bool {
+        self.move_send.reserving.values().any(|request| {
+            &request.scope == scope
+                && request.thread == thread
+                && (next_turn_effect || request.turn.is_none())
+        })
+    }
+
     fn publish_move_progress(&mut self, scope: &Scope, native: &str) -> io::Result<()> {
         let Some(progress) =
             self.move_send
@@ -262,7 +306,10 @@ impl Engine {
             }
             return Err(io::Error::other("The request ID belongs to another move."));
         }
-        self.check_move_queue(&scope, &action.thread)?;
+        // Reject only non-transferable queues (in-flight sends or local/binary attachments)
+        // before reservation negotiation; transferable follow-ups wait until `move-reserve`
+        // reveals whether the destination negotiates `portable_task_v1`.
+        self.check_move_queue_for_peer(&scope, &action.thread, true)?;
         if self
             .move_send
             .reserving
@@ -429,14 +476,30 @@ impl Engine {
                 let Some(request) = self.move_send.reserving.remove(&id) else {
                     return Ok(());
                 };
-                let result = result.and_then(|(plan, supports_portable)| {
-                    match request.turn {
-                        Some(turn) => self.queue_move_for_turn(&plan, turn)?,
-                        None => self.prepare_source_move(&plan, false)?,
+                let result = result.and_then(|(plan, negotiated)| {
+                    let prep = match request.turn {
+                        Some(turn) => {
+                            self.queue_move_for_turn_for_peer(&plan, turn, negotiated.sidecar)
+                        }
+                        None => self.prepare_source_move_for_peer(&plan, false, negotiated.sidecar),
                     };
-                    self.source_moves
-                        .ledger
-                        .set_portable_transfer(plan.id, supports_portable)?;
+                    if let Err(err) = prep {
+                        // Best-effort cleanup of the unused destination reservation so a
+                        // subsequent move attempt can reuse or replace the session cleanly.
+                        let links = self.host_dir.clone();
+                        let cancelled = Cancelled { plan };
+                        thread::spawn(move || {
+                            if let Ok(dest) = linked_host(&links, cancelled.plan.target_host) {
+                                let _ = deliver_cancellation(&dest, &cancelled);
+                            }
+                        });
+                        return Err(err);
+                    }
+                    self.source_moves.ledger.set_portable_negotiation(
+                        plan.id,
+                        negotiated.sidecar,
+                        negotiated.memory,
+                    )?;
                     self.publish_move_progress(&plan.source.scope, &plan.source.native)
                 });
                 let frame = match result {
@@ -574,17 +637,30 @@ impl Engine {
                         .pr_watches
                         .get(&plan.source.scope, &plan.source.native)
                         .map(|pr| pr.summary_line());
-                    let extras = MoveSidecarExtras {
-                        host_dir: self.host_dir.clone(),
-                        context_chips,
-                        workers,
-                        pr_watch_summary,
-                    };
                     let supports_portable = self
                         .source_moves
                         .ledger
                         .portable_transfer(plan.id)
                         .unwrap_or(false);
+                    let allow_memory_transfer = supports_portable
+                        && self
+                            .source_moves
+                            .ledger
+                            .portable_memory_transfer(plan.id)
+                            .unwrap_or(false);
+                    let queued_prompts = self
+                        .ledger
+                        .restore_queues(&plan.source.scope)
+                        .0
+                        .remove(&plan.source.native);
+                    let extras = MoveSidecarExtras {
+                        host_dir: self.host_dir.clone(),
+                        context_chips,
+                        workers,
+                        pr_watch_summary,
+                        queued_prompts,
+                        allow_memory_transfer,
+                    };
                     Work::Prepare(presentation, timeline.clone(), extras, supports_portable)
                 }
                 Status::Committed => Work::Activate(self.committed_move(&plan)?),
@@ -820,7 +896,7 @@ pub(super) fn reserve(
     destination: &SavedHost,
     operation: Uuid,
     proposal: Proposal,
-) -> io::Result<(Plan, bool)> {
+) -> io::Result<(Plan, PortableNegotiation)> {
     let sender = Sender { destination };
     let reserve = Reservation {
         source: proposal.source.host.to_string(),
@@ -832,6 +908,10 @@ pub(super) fn reserve(
     let supports_portable = capabilities
         .iter()
         .any(|cap| cap == PORTABLE_MOVE_CAPABILITY);
+    let supports_memory = supports_portable
+        && capabilities
+            .iter()
+            .any(|cap| cap == PORTABLE_MOVE_MEMORY_CAPABILITY);
     let raw = receipt
         .as_str()
         .ok_or_else(|| io::Error::other("The destination did not return a session move plan."))?;
@@ -846,7 +926,13 @@ pub(super) fn reserve(
             "The destination approved a different session move.",
         ));
     }
-    Ok((plan, supports_portable))
+    Ok((
+        plan,
+        PortableNegotiation {
+            sidecar: supports_portable,
+            memory: supports_memory,
+        },
+    ))
 }
 
 #[allow(dead_code)]

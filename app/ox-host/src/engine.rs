@@ -909,7 +909,9 @@ impl Engine {
             last_mode_policy: HostPolicy::read(host_dir).ok(),
             schema_reader: Default::default(),
         };
-        let engine = engine.recover_move_targets()?;
+        let engine = engine
+            .recover_move_targets()?
+            .reconcile_committed_move_queues()?;
         Ok(engine)
     }
     pub(crate) fn move_receiver(&self) -> ox_host_web::move_transport::Receiver {
@@ -5681,6 +5683,7 @@ impl Engine {
                     .is_some_and(|p| p.id == pid)
                 && self.running[scope].store.settled_cleanly(&thread, &turn)
                 && self.source_moves.ledger.can_start_turn(scope, &thread)
+                && !self.has_reserving_move(scope, &thread)
             {
                 let key = format!("follow-up-{}", uuid::Uuid::new_v4());
                 if let Err(error) = self.act(
@@ -10733,22 +10736,88 @@ mod tests {
         }
 
         #[test]
-        fn prompt_queue_blocks_immediate_and_after_turn_moves_even_after_preflight() {
+        fn prompt_queue_blocks_non_transferable_and_legacy_moves_while_allowing_portable_moves() {
+            use super::move_send::{Outcome, PortableNegotiation};
+            use crate::move_ledger::Status;
             use ox_desk_core::actions::MoveSession;
-            for after_turn in [false, true] {
+
+            // 1. In-flight / uncertain follow-ups (`sending.is_some()`) and attachment-bearing
+            //    queued prompts are ALWAYS rejected synchronously in `start_move` before reservation.
+            for with_attachment in [false, true] {
                 let root = tempfile::tempdir().unwrap();
                 let state = root.path().canonicalize().unwrap();
                 let (tx, _mailbox) = std::sync::mpsc::sync_channel(32);
                 let (scope, _) = scopes(&state);
                 let mut engine = Engine::open(config(&state), &state, tx).unwrap();
                 let plan = move_plan(&engine, &scope, "lead");
-                let Action::QueuePrompt(_, prompt) = queued("lead") else {
+                let Action::QueuePrompt(_, mut prompt) = queued("lead") else {
                     unreachable!()
                 };
-                let sending = (!after_turn).then(|| prompt.id.clone());
+                let sending = if with_attachment {
+                    prompt
+                        .attachments
+                        .push(ox_desk_core::mentions::ImageInput::File(
+                            state.join("shot.png"),
+                        ));
+                    None
+                } else {
+                    Some(prompt.id.clone())
+                };
                 engine
                     .ledger
                     .save_queue(&scope, "lead", &[prompt], sending)
+                    .unwrap();
+                let timeline = Timeline {
+                    detail: json!({"active": null, "ready": true}),
+                    ..Default::default()
+                };
+                let (mut source, _) = live_with(
+                    &scope,
+                    vec![view(&scope, "lead", "idle", "default")],
+                    vec![("lead", timeline)],
+                    vec![],
+                );
+                engine.restore_prompt_queues(&scope, &mut source.store);
+                engine.running.insert(scope.clone(), source);
+                let action = MoveSession {
+                    thread: "lead".into(),
+                    destination: plan.target_host.to_string(),
+                    operation: plan.id.to_string(),
+                    after_turn: false,
+                };
+                let error = engine
+                    .start_move(1, "move".into(), scope.clone(), action)
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains("follow-up"),
+                    "unexpected error: {error}"
+                );
+                assert_eq!(engine.source_move_status(plan.id).unwrap(), None);
+            }
+
+            // 2. Transferable queued prompts against a LEGACY peer (`sidecar == false`) vs a
+            //    `portable_task_v1`-capable peer (`sidecar == true`), for both immediate and
+            //    after-current-turn moves through `start_move` + `Outcome::Reserved`:
+            for after_turn in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let state = root.path().canonicalize().unwrap();
+                let (tx, _mailbox) = std::sync::mpsc::sync_channel(32);
+                let (scope, _) = scopes(&state);
+                let mut engine = Engine::open(config(&state), &state, tx).unwrap();
+                let frames = subscriber(&mut engine, 1, &scope);
+                let plan_legacy = move_plan(&engine, &scope, "lead");
+                let Action::QueuePrompt(_, mut prompt) = queued("lead") else {
+                    unreachable!()
+                };
+                prompt
+                    .contexts
+                    .push(ox_desk_core::mentions::ComposerContext::MessageQuote {
+                        role: "assistant".into(),
+                        excerpt: "Check migration contract".into(),
+                    });
+                engine
+                    .ledger
+                    .save_queue(&scope, "lead", std::slice::from_ref(&prompt), None)
                     .unwrap();
                 let active = after_turn.then_some("t1");
                 let status = if after_turn { "running" } else { "idle" };
@@ -10764,30 +10833,134 @@ mod tests {
                 );
                 engine.restore_prompt_queues(&scope, &mut source.store);
                 engine.running.insert(scope.clone(), source);
-                let action = MoveSession {
+
+                // Legacy peer rejects cleanly after capability negotiation and leaves queue intact & unfenced:
+                let legacy_action = MoveSession {
                     thread: "lead".into(),
-                    destination: plan.target_host.to_string(),
-                    operation: plan.id.to_string(),
+                    destination: plan_legacy.target_host.to_string(),
+                    operation: plan_legacy.id.to_string(),
                     after_turn,
                 };
-                let error = engine
-                    .start_move(1, "move".into(), scope.clone(), action)
-                    .unwrap_err();
+                engine
+                    .start_move(1, "move-legacy".into(), scope.clone(), legacy_action)
+                    .unwrap();
+                // While reservation is in-flight, queue dispatch & edits are fenced!
+                assert!(engine.has_reserving_move(&scope, "lead"));
                 assert!(
-                    error
-                        .to_string()
+                    engine
+                        .check_source_move_action(
+                            &scope,
+                            &Action::PromoteQueuedPrompt("lead".into(), prompt.id.clone()),
+                        )
+                        .is_err()
+                );
+                engine
+                    .move_outcome(Outcome::Reserved(
+                        plan_legacy.id,
+                        Ok((
+                            plan_legacy.clone(),
+                            PortableNegotiation {
+                                sidecar: false,
+                                memory: false,
+                            },
+                        )),
+                    ))
+                    .unwrap();
+                let legacy_replies: Vec<Value> = frames
+                    .try_iter()
+                    .map(|p| serde_json::from_slice::<Value>(&p).unwrap())
+                    .filter(|v| v["id"] == "move-legacy")
+                    .collect();
+                assert_eq!(legacy_replies.len(), 1);
+                assert_eq!(legacy_replies[0]["type"], "error");
+                assert!(
+                    legacy_replies[0]["message"]
+                        .as_str()
+                        .unwrap()
                         .contains("Send or clear queued follow-ups")
                 );
-                // A follow-up can also arrive while the destination checks the move.
-                let result = match active {
-                    Some(turn) => engine.queue_move_for_turn(&plan, turn.into()),
-                    None => engine.prepare_source_move(&plan, false),
-                };
-                assert_eq!(result.unwrap_err().to_string(), error.to_string());
-                assert_eq!(engine.source_move_status(plan.id).unwrap(), None);
+                assert_eq!(engine.source_move_status(plan_legacy.id).unwrap(), None);
+                // Queue is preserved intact and unfenced once legacy move is rejected!
                 assert_eq!(
-                    Ledger::open(&state).unwrap().restore_queues(&scope).0["lead"][0].id,
-                    "q"
+                    Ledger::open(&state).unwrap().restore_queues(&scope).0["lead"],
+                    vec![prompt.clone()]
+                );
+                assert!(
+                    engine
+                        .check_source_move_action(
+                            &scope,
+                            &Action::EditQueuedPrompt(
+                                "lead".into(),
+                                prompt.id.clone(),
+                                "edited ok".into(),
+                            ),
+                        )
+                        .is_ok()
+                );
+
+                // Capable peer (`portable_task_v1`) accepts the move with queued prompts, fences
+                // queue mutations/promotions while in flight, and restores the queue if cancelled!
+                let plan_portable = move_plan(&engine, &scope, "lead");
+                let portable_action = MoveSession {
+                    thread: "lead".into(),
+                    destination: plan_portable.target_host.to_string(),
+                    operation: plan_portable.id.to_string(),
+                    after_turn,
+                };
+                engine
+                    .start_move(1, "move-portable".into(), scope.clone(), portable_action)
+                    .unwrap();
+                engine
+                    .move_outcome(Outcome::Reserved(
+                        plan_portable.id,
+                        Ok((
+                            plan_portable.clone(),
+                            PortableNegotiation {
+                                sidecar: true,
+                                memory: true,
+                            },
+                        )),
+                    ))
+                    .unwrap();
+                let expected_phase = if after_turn {
+                    Status::Queued
+                } else {
+                    Status::Preparing
+                };
+                assert_eq!(
+                    engine.source_move_status(plan_portable.id).unwrap(),
+                    Some(expected_phase)
+                );
+                // Queue promotion and editing MUST stay fenced during `Status::Queued` / `Status::Preparing`!
+                for blocked_op in [
+                    Action::PromoteQueuedPrompt("lead".into(), prompt.id.clone()),
+                    Action::EditQueuedPrompt("lead".into(), prompt.id.clone(), "race".into()),
+                    Action::RemoveQueuedPrompt("lead".into(), prompt.id.clone()),
+                    queued("lead"),
+                ] {
+                    assert!(
+                        engine
+                            .check_source_move_action(&scope, &blocked_op)
+                            .is_err(),
+                        "expected queue op to be fenced during active move: {blocked_op:?}"
+                    );
+                }
+                // Cancelling before fence restores & unfences the source queue intact!
+                engine
+                    .move_command(&scope, &Action::CancelMove(plan_portable.id.to_string()))
+                    .unwrap();
+                assert_eq!(
+                    engine.source_move_status(plan_portable.id).unwrap(),
+                    Some(Status::Cancelled)
+                );
+                assert_eq!(
+                    Ledger::open(&state).unwrap().restore_queues(&scope).0["lead"],
+                    vec![prompt]
+                );
+                assert!(
+                    engine
+                        .check_source_move_action(&scope, &queued("lead"))
+                        .is_ok()
                 );
             }
         }
@@ -15690,6 +15863,7 @@ mod tests {
                     result_ref: Some("refs/ox/worker-7".into()),
                 }],
                 pr_watch_summary: Some("PR #757: 12/12 checks green".into()),
+                ..Default::default()
             };
             let bundle = Bundle::capture_with_extras(
                 root.path(),
@@ -15771,7 +15945,11 @@ mod tests {
                 .list(None, None, Sensitivity::LocalOnly)
                 .unwrap();
             assert_eq!(dst_memories.len(), 1);
-            assert_eq!(dst_memories[0].id, shared_mem.id);
+            let expected_remapped_id = ox_desk_core::portable_task::remapped_portable_memory_id(
+                &shared_mem.id,
+                &ox_memory::canonical_project_id(&plan.target_scope.project),
+            );
+            assert_eq!(dst_memories[0].id, expected_remapped_id);
             assert!(
                 dst_memories
                     .iter()
@@ -15985,6 +16163,936 @@ mod tests {
             server.wait().unwrap();
             server2.kill().unwrap();
             server2.wait().unwrap();
+        }
+
+        #[test]
+        fn portable_move_clears_source_queue_on_commit_recovers_interrupted_sidecar_stages_and_never_resurrects_consumed_queues()
+         {
+            use crate::{
+                move_bundle::{Bundle, MoveSidecarExtras, Presentation, plan_digest},
+                move_ledger::{ArchivePin, Ledger as MoveLedger, Status},
+                move_target::{Files, VerifiedTarget},
+            };
+            use ox_desk_core::store::opencode::Event;
+            use ox_memory::{Kind, MemoryStore, NewMemory, Scope as MemScope, Sensitivity};
+            use std::os::unix::process::CommandExt;
+
+            let root = tempfile::tempdir().unwrap();
+            let project = move_checkout(root.path());
+            let studio = tempfile::tempdir().unwrap();
+            let scope = Scope {
+                project: project.clone(),
+                route: Runtime::OpenCode.route(Some("fixture/model".into())),
+            };
+            let lead = "lead-q-crash".to_owned();
+            let mut server = std::process::Command::new("sleep")
+                .arg("600")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let (mut engine, commands, _mailbox) = opencode_route(root.path(), &scope);
+            let history = [
+                ("user", "Continue implementation with queued follow-ups"),
+                ("assistant", "Ready for portable handoff."),
+            ];
+            opencode_answer(
+                &mut engine,
+                &scope,
+                vec![
+                    Event::Writer(server.id()),
+                    opencode_snapshot(&lead, &history),
+                ],
+            );
+            engine
+                .act(0, "open", &scope, Action::SelectThread(lead.clone()), None)
+                .unwrap();
+            let (key, _) = commands.try_recv().unwrap();
+            opencode_answer(
+                &mut engine,
+                &scope,
+                vec![Event::Finished {
+                    key,
+                    result: Ok(None),
+                }],
+            );
+
+            // Seed source queue with two structured prompts (including a ComposerContext quote!)
+            let q1 = ox_desk_core::mentions::QueuedPrompt {
+                id: "q-one".into(),
+                text: "Run cargo test after arrival".into(),
+                contexts: vec![ox_desk_core::mentions::ComposerContext::MessageQuote {
+                    role: "user".into(),
+                    excerpt: "Verify all 8 findings".into(),
+                }],
+                attachments: vec![],
+                created_at: 1_750_000_001,
+            };
+            let q2 = ox_desk_core::mentions::QueuedPrompt {
+                id: "q-two".into(),
+                text: "Check git status --short".into(),
+                contexts: vec![],
+                attachments: vec![],
+                created_at: 1_750_000_002,
+            };
+            engine
+                .ledger
+                .save_queue(&scope, &lead, &[q1.clone(), q2.clone()], None)
+                .unwrap();
+            engine.running.get_mut(&scope).unwrap().store.prompt_queues =
+                engine.ledger.restore_queues(&scope).0;
+
+            let src_mem_store = MemoryStore::open(ox_memory::store_path_for(root.path()));
+            let src_proj_id = ox_memory::canonical_project_id(&project);
+            src_mem_store
+                .upsert(NewMemory {
+                    id: None,
+                    scope: MemScope::Global,
+                    kind: Kind::Preference,
+                    sensitivity: Sensitivity::Public,
+                    text: "Always run cargo fmt --check.".into(),
+                    tags: vec!["fmt".into()],
+                    pin: true,
+                    source_host: engine.host_id.to_string(),
+                })
+                .unwrap();
+            let _ = src_proj_id;
+
+            let row = engine.running[&scope]
+                .state
+                .sessions
+                .iter()
+                .find(|r| r.id == lead)
+                .unwrap()
+                .clone();
+            let mut plan = move_plan(&engine, &scope, &lead);
+            plan.target_host = crate::identity::load(studio.path()).unwrap();
+            plan.target_scope.project = studio
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join(plan.id.to_string())
+                .join("checkout/project");
+
+            // Capability-aware `prepare_source_move_for_peer(..., true)` accepts queued prompts!
+            assert_eq!(
+                engine
+                    .prepare_source_move_for_peer(&plan, false, true)
+                    .unwrap(),
+                Status::Preparing
+            );
+            engine
+                .source_moves
+                .ledger
+                .set_portable_negotiation(plan.id, true, true)
+                .unwrap();
+            let extras = MoveSidecarExtras {
+                host_dir: root.path().to_path_buf(),
+                queued_prompts: Some(vec![q1.clone(), q2.clone()]),
+                allow_memory_transfer: true,
+                ..Default::default()
+            };
+            let bundle = Bundle::capture_with_extras(
+                root.path(),
+                &plan,
+                Presentation::from(&row),
+                engine.move_source_timeline(&plan).unwrap(),
+                extras,
+            )
+            .unwrap();
+            let wire_manifest = bundle.manifest_for_peer(true);
+            let archive = ArchivePin {
+                manifest: wire_manifest.sha256().unwrap(),
+                transcript: wire_manifest.transcript.sha256,
+            };
+            engine.bind_move_manifest(&plan, archive).unwrap();
+
+            let dst_ledger = MoveLedger::open(studio.path(), plan.target_host).unwrap();
+            let target = VerifiedTarget::install(
+                studio.path(),
+                &dst_ledger,
+                plan.source.host,
+                Files {
+                    directory: bundle.directory(),
+                    manifest: &wire_manifest,
+                    manifest_sha256: archive.manifest,
+                    expected_plan: Some(plan_digest(&plan).unwrap()),
+                },
+            )
+            .unwrap();
+            drop(dst_ledger);
+
+            let (mut receiver, studio_commands, _studio_mailbox) =
+                opencode_route(studio.path(), &plan.target_scope);
+            let (reply, prepared_rx) = std::sync::mpsc::channel();
+            receiver
+                .prepare_move_target(plan.source.host, target, reply)
+                .unwrap();
+            let (key, _) = studio_commands.try_recv().unwrap();
+            let native = "dest-crash-native".to_owned();
+            opencode_answer(
+                &mut receiver,
+                &plan.target_scope,
+                vec![
+                    opencode_snapshot(&native, &[]),
+                    Event::Finished {
+                        key,
+                        result: Ok(Some(native.clone())),
+                    },
+                ],
+            );
+            let prepared = prepared_rx.try_recv().unwrap().unwrap();
+            assert_eq!(
+                engine
+                    .stage_source_move(plan.target_host, &prepared)
+                    .unwrap(),
+                Status::Fenced
+            );
+            // Source queue STILL exists while fenced before writer release commits the move,
+            // and is cleared cleanly as soon as writer release commits the move!
+            assert!(engine.ledger.queue(&scope, &lead).is_some());
+            let (end_key, _) = commands.try_recv().unwrap();
+            opencode_answer(
+                &mut engine,
+                &scope,
+                vec![Event::Finished {
+                    key: end_key,
+                    result: Ok(None),
+                }],
+            );
+            let commit = engine.committed_move(&plan).unwrap();
+            assert!(
+                engine.ledger.queue(&scope, &lead).is_none(),
+                "source queue must be cleared on commit"
+            );
+            assert!(
+                !engine.running[&scope]
+                    .store
+                    .prompt_queues
+                    .contains_key(&lead),
+                "live source prompt_queues must be cleared on commit"
+            );
+
+            // P1-3 (1): Simulate crash right after durable `TargetActive` transition BEFORE
+            //           memory import or queue import runs!
+            receiver
+                .source_moves
+                .ledger
+                .activate_receiver_with_grant(plan.source.host, &commit, Some(true))
+                .unwrap();
+            drop(receiver);
+            assert!(
+                MemoryStore::open(ox_memory::store_path_for(studio.path()))
+                    .list(None, None, Sensitivity::LocalOnly)
+                    .unwrap()
+                    .is_empty(),
+                "pre-recovery memory store is still empty after simulated crash"
+            );
+            assert!(
+                Ledger::open(studio.path())
+                    .unwrap()
+                    .queue(&plan.target_scope, &native)
+                    .is_none(),
+                "pre-recovery queue is still empty after simulated crash"
+            );
+
+            // Reopen `Engine::open` -> `recover_move_targets` resumes and completes BOTH stages!
+            let (tx1, _mb1) = std::sync::mpsc::sync_channel(32);
+            let recovered1 = Engine::open(config(studio.path()), studio.path(), tx1).unwrap();
+            let ing1 = recovered1
+                .source_moves
+                .ledger
+                .sidecar_ingestion(plan.id)
+                .expect("sidecar ingestion checkpoint present")
+                .clone();
+            assert!(ing1.memories_imported && ing1.queue_imported);
+            assert_eq!(
+                MemoryStore::open(ox_memory::store_path_for(studio.path()))
+                    .list(None, None, Sensitivity::LocalOnly)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let imported_q = recovered1
+                .ledger
+                .restore_queues(&plan.target_scope)
+                .0
+                .remove(&native)
+                .expect("recovered queue imported");
+            assert_eq!(imported_q, vec![q1.clone(), q2.clone()]);
+            drop(recovered1);
+
+            // P1-3 (2): Simulate crash AFTER memory import (`memories_imported = true`,
+            //           `queue_imported = false`) BEFORE queue import!
+            {
+                let mut dl = Ledger::open(studio.path()).unwrap();
+                dl.save_queue(&plan.target_scope, &native, &[], None)
+                    .unwrap();
+                let mut ml = MoveLedger::open(studio.path(), plan.target_host).unwrap();
+                ml.update_sidecar_ingestion(plan.id, |s| {
+                    s.memories_imported = true;
+                    s.queue_imported = false;
+                })
+                .unwrap();
+            }
+            let (tx2, _mb2) = std::sync::mpsc::sync_channel(32);
+            let mut recovered2 = Engine::open(config(studio.path()), studio.path(), tx2).unwrap();
+            assert_eq!(
+                recovered2
+                    .ledger
+                    .restore_queues(&plan.target_scope)
+                    .0
+                    .remove(&native)
+                    .unwrap(),
+                vec![q1, q2]
+            );
+            assert!(
+                recovered2
+                    .source_moves
+                    .ledger
+                    .sidecar_ingestion(plan.id)
+                    .unwrap()
+                    .queue_imported
+            );
+
+            // P1-3 (3): User consumes or clears the destination queue (deleting it from
+            //           `queues-v1.json`), and then a lost activation receipt triggers a retry
+            //           of `activate_move_target` — consumed prompts MUST NOT be resurrected!
+            recovered2
+                .ledger
+                .save_queue(&plan.target_scope, &native, &[], None)
+                .unwrap();
+            assert!(
+                recovered2
+                    .ledger
+                    .queue(&plan.target_scope, &native)
+                    .is_none()
+            );
+            let retry_receipt = recovered2
+                .activate_move_target(plan.source.host, &commit)
+                .unwrap();
+            assert_eq!(retry_receipt.commit, commit);
+            assert!(
+                recovered2
+                    .ledger
+                    .queue(&plan.target_scope, &native)
+                    .is_none(),
+                "retried activate_move_target must NEVER resurrect consumed or cleared prompts!"
+            );
+
+            server.kill().unwrap();
+            server.wait().unwrap();
+        }
+
+        #[test]
+        fn portable_memory_ingestion_preserves_revisions_tombstones_metadata_and_remaps_projects_without_clobbering()
+         {
+            use crate::{
+                move_bundle::{Bundle, MoveSidecarExtras, Presentation, plan_digest},
+                move_ledger::{ArchivePin, Ledger as MoveLedger, Status},
+                move_target::{Files, VerifiedTarget},
+            };
+            use ox_desk_core::store::opencode::Event;
+            use ox_memory::{Kind, MemoryEntry, MemoryStore, Scope as MemScope, Sensitivity};
+            use std::collections::{BTreeMap, BTreeSet};
+            use std::os::unix::process::CommandExt;
+
+            let root = tempfile::tempdir().unwrap();
+            let project = move_checkout(root.path());
+            let studio = tempfile::tempdir().unwrap();
+            let scope = Scope {
+                project: project.clone(),
+                route: Runtime::OpenCode.route(Some("fixture/model".into())),
+            };
+            let lead = "lead-mem-lww".to_owned();
+            let mut server = std::process::Command::new("sleep")
+                .arg("600")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let (mut engine, commands, _mailbox) = opencode_route(root.path(), &scope);
+            opencode_answer(
+                &mut engine,
+                &scope,
+                vec![
+                    Event::Writer(server.id()),
+                    opencode_snapshot(&lead, &[("user", "Move with LWW memories")]),
+                ],
+            );
+            engine
+                .act(0, "open", &scope, Action::SelectThread(lead.clone()), None)
+                .unwrap();
+            let (key, _) = commands.try_recv().unwrap();
+            opencode_answer(
+                &mut engine,
+                &scope,
+                vec![Event::Finished {
+                    key,
+                    result: Ok(None),
+                }],
+            );
+
+            let src_proj_id = ox_memory::canonical_project_id(&project);
+            let src_store = MemoryStore::open(ox_memory::store_path_for(root.path()));
+
+            // Source holds:
+            // (1) `m-stale-edit`: older revision (`updated_at_ms = 1_000_000`)
+            // (2) `m-tombstoned`: older revision (`updated_at_ms = 1_000_000`) deleted later on destination
+            // (3) `m-rich-meta`: global entry with tags, provenance, cleared_provenance, and unknown `extra`
+            // (4) `m-proj-remap`: project-scoped entry in `src_proj_id` whose raw ID ALSO exists in
+            //     another project (`"other/unrelated-repo"`) on the destination host!
+            src_store
+                .merge_remote(&[
+                    MemoryEntry {
+                        id: "m-stale-edit".into(),
+                        scope: MemScope::Global,
+                        kind: Kind::Preference,
+                        sensitivity: Sensitivity::Public,
+                        text: "OLD_SOURCE_TEXT".into(),
+                        created_at_ms: 1_000_000,
+                        updated_at_ms: 1_000_000,
+                        source_host: "host-a".into(),
+                        ..Default::default()
+                    },
+                    MemoryEntry {
+                        id: "m-tombstoned".into(),
+                        scope: MemScope::Global,
+                        kind: Kind::Preference,
+                        sensitivity: Sensitivity::Public,
+                        text: "DELETED_ON_DEST".into(),
+                        created_at_ms: 1_000_000,
+                        updated_at_ms: 1_000_000,
+                        source_host: "host-a".into(),
+                        ..Default::default()
+                    },
+                    MemoryEntry {
+                        id: "m-rich-meta".into(),
+                        scope: MemScope::Global,
+                        kind: Kind::Preference,
+                        sensitivity: Sensitivity::Private,
+                        text: "Keep full provenance and unknown fields.".into(),
+                        tags: vec!["wave4".into(), "portable".into()],
+                        pin: true,
+                        created_at_ms: 2_000_000,
+                        updated_at_ms: 2_500_000,
+                        source_host: "origin-author-host".into(),
+                        source_run: Some("run-99".into()),
+                        verified_at: Some(1_700_000_500),
+                        verified_host: Some("mac-studio".into()),
+                        applies_to_capability: None,
+                        cleared_provenance: BTreeSet::from(["applies_to_capability".into()]),
+                        extra: BTreeMap::from([(
+                            "future_schema_extension".into(),
+                            json!({"v": 2, "flag": true}),
+                        )]),
+                        ..Default::default()
+                    },
+                    MemoryEntry {
+                        id: "m-proj-remap".into(),
+                        scope: MemScope::Project(src_proj_id.clone()),
+                        kind: Kind::Preference,
+                        sensitivity: Sensitivity::Private,
+                        text: "Remapped project preference.".into(),
+                        tags: vec!["remap".into()],
+                        pin: true,
+                        created_at_ms: 3_000_000,
+                        updated_at_ms: 3_000_000,
+                        source_host: "host-a".into(),
+                        ..Default::default()
+                    },
+                ])
+                .unwrap();
+
+            // Seed destination store BEFORE the bundle is even packaged (`bundle.created_at` is
+            // current wall-clock ~`1_800_000_000_000 ms`, MUCH larger than `5_000_000 ms`!):
+            // - `m-stale-edit` was edited on destination at `5_000_000 ms` ("NEWER_DEST_TEXT")
+            // - `m-tombstoned` was deleted (tombstoned) on destination at `5_000_000 ms`
+            // - `m-proj-remap` already exists on destination in `"other/unrelated-repo"`!
+            let dst_store = MemoryStore::open(ox_memory::store_path_for(studio.path()));
+            dst_store
+                .merge_remote(&[
+                    MemoryEntry {
+                        id: "m-stale-edit".into(),
+                        scope: MemScope::Global,
+                        kind: Kind::Preference,
+                        sensitivity: Sensitivity::Public,
+                        text: "NEWER_DEST_TEXT".into(),
+                        created_at_ms: 1_000_000,
+                        updated_at_ms: 5_000_000,
+                        source_host: "host-dest".into(),
+                        ..Default::default()
+                    },
+                    MemoryEntry {
+                        id: "m-tombstoned".into(),
+                        scope: MemScope::Global,
+                        kind: Kind::Preference,
+                        sensitivity: Sensitivity::Public,
+                        text: String::new(),
+                        created_at_ms: 1_000_000,
+                        updated_at_ms: 5_000_000,
+                        source_host: "host-dest".into(),
+                        deleted: true,
+                        ..Default::default()
+                    },
+                    MemoryEntry {
+                        id: "m-proj-remap".into(),
+                        scope: MemScope::Project("other/unrelated-repo".into()),
+                        kind: Kind::Fact,
+                        sensitivity: Sensitivity::Private,
+                        text: "UNRELATED_PROJECT_RECORD_MUST_NOT_BE_CLOBBERED".into(),
+                        created_at_ms: 1_000_000,
+                        updated_at_ms: 1_000_000,
+                        source_host: "host-other".into(),
+                        ..Default::default()
+                    },
+                ])
+                .unwrap();
+
+            let row = engine.running[&scope]
+                .state
+                .sessions
+                .iter()
+                .find(|r| r.id == lead)
+                .unwrap()
+                .clone();
+            let mut plan = move_plan(&engine, &scope, &lead);
+            plan.target_host = crate::identity::load(studio.path()).unwrap();
+            plan.target_scope.project = studio
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join(plan.id.to_string())
+                .join("checkout/project");
+            assert_eq!(
+                engine.prepare_source_move(&plan, false).unwrap(),
+                Status::Preparing
+            );
+            engine
+                .source_moves
+                .ledger
+                .set_portable_negotiation(plan.id, true, true)
+                .unwrap();
+            let bundle = Bundle::capture_with_extras(
+                root.path(),
+                &plan,
+                Presentation::from(&row),
+                engine.move_source_timeline(&plan).unwrap(),
+                MoveSidecarExtras {
+                    host_dir: root.path().to_path_buf(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let wire_manifest = bundle.manifest_for_peer(true);
+            let archive = ArchivePin {
+                manifest: wire_manifest.sha256().unwrap(),
+                transcript: wire_manifest.transcript.sha256,
+            };
+            engine.bind_move_manifest(&plan, archive).unwrap();
+
+            let dst_ledger = MoveLedger::open(studio.path(), plan.target_host).unwrap();
+            let target = VerifiedTarget::install(
+                studio.path(),
+                &dst_ledger,
+                plan.source.host,
+                Files {
+                    directory: bundle.directory(),
+                    manifest: &wire_manifest,
+                    manifest_sha256: archive.manifest,
+                    expected_plan: Some(plan_digest(&plan).unwrap()),
+                },
+            )
+            .unwrap();
+            drop(dst_ledger);
+
+            let (mut receiver, studio_commands, _studio_mailbox) =
+                opencode_route(studio.path(), &plan.target_scope);
+            let (reply, prepared_rx) = std::sync::mpsc::channel();
+            receiver
+                .prepare_move_target(plan.source.host, target, reply)
+                .unwrap();
+            let (key, _) = studio_commands.try_recv().unwrap();
+            let native = "dest-mem-native".to_owned();
+            opencode_answer(
+                &mut receiver,
+                &plan.target_scope,
+                vec![
+                    opencode_snapshot(&native, &[]),
+                    Event::Finished {
+                        key,
+                        result: Ok(Some(native.clone())),
+                    },
+                ],
+            );
+            let prepared = prepared_rx.try_recv().unwrap().unwrap();
+            engine
+                .stage_source_move(plan.target_host, &prepared)
+                .unwrap();
+            let (end_key, _) = commands.try_recv().unwrap();
+            opencode_answer(
+                &mut engine,
+                &scope,
+                vec![Event::Finished {
+                    key: end_key,
+                    result: Ok(None),
+                }],
+            );
+            let commit = engine.committed_move(&plan).unwrap();
+            receiver
+                .activate_move_target(plan.source.host, &commit)
+                .unwrap();
+            // Retry activation (and even reset `memories_imported = false` to force a second merge
+            // pass) to prove remapped IDs and LWW merges are 100% idempotent across retries!
+            receiver
+                .source_moves
+                .ledger
+                .update_sidecar_ingestion(plan.id, |s| s.memories_imported = false)
+                .unwrap();
+            receiver
+                .activate_move_target(plan.source.host, &commit)
+                .unwrap();
+
+            let all_live = dst_store.list(None, None, Sensitivity::LocalOnly).unwrap();
+            // (1) Newer destination edit beat older packaged source copy:
+            let stale_edit = all_live.iter().find(|e| e.id == "m-stale-edit").unwrap();
+            assert_eq!(stale_edit.text, "NEWER_DEST_TEXT");
+            assert_eq!(stale_edit.updated_at_ms, 5_000_000);
+
+            // (2) Newer destination tombstone beat older packaged source copy (not resurrected!):
+            assert!(
+                all_live.iter().all(|e| e.id != "m-tombstoned"),
+                "tombstoned memory must NEVER be resurrected by older portable bundle"
+            );
+
+            // (3) Tags, provenance, cleared_provenance, source_host, timestamps, and unknown `extra` preserved:
+            let rich = all_live.iter().find(|e| e.id == "m-rich-meta").unwrap();
+            assert_eq!(rich.tags, vec!["wave4", "portable"]);
+            assert!(rich.pin);
+            assert_eq!(rich.created_at_ms, 2_000_000);
+            assert_eq!(rich.updated_at_ms, 2_500_000);
+            assert_eq!(rich.source_host, "origin-author-host");
+            assert_eq!(rich.source_run.as_deref(), Some("run-99"));
+            assert_eq!(rich.verified_at, Some(1_700_000_500));
+            assert_eq!(rich.verified_host.as_deref(), Some("mac-studio"));
+            assert!(rich.cleared_provenance.contains("applies_to_capability"));
+            assert_eq!(
+                rich.extra.get("future_schema_extension"),
+                Some(&json!({"v": 2, "flag": true}))
+            );
+
+            // (4) Project remapping produced a distinct deterministic ID without clobbering
+            //     `m-proj-remap` in `"other/unrelated-repo"`, and retry did not duplicate it!
+            let unrelated = all_live.iter().find(|e| e.id == "m-proj-remap").unwrap();
+            assert_eq!(
+                unrelated.scope,
+                MemScope::Project("other/unrelated-repo".into())
+            );
+            assert_eq!(
+                unrelated.text,
+                "UNRELATED_PROJECT_RECORD_MUST_NOT_BE_CLOBBERED"
+            );
+
+            let target_proj_id = ox_memory::canonical_project_id(&plan.target_scope.project);
+            let expected_remapped = ox_desk_core::portable_task::remapped_portable_memory_id(
+                "m-proj-remap",
+                &target_proj_id,
+            );
+            let remapped_hits: Vec<_> = all_live
+                .iter()
+                .filter(|e| e.scope == MemScope::Project(target_proj_id.clone()))
+                .collect();
+            assert_eq!(remapped_hits.len(), 1);
+            assert_eq!(remapped_hits[0].id, expected_remapped);
+            assert_eq!(remapped_hits[0].text, "Remapped project preference.");
+            assert_eq!(remapped_hits[0].tags, vec!["remap"]);
+
+            server.kill().unwrap();
+            server.wait().unwrap();
+        }
+
+        #[test]
+        fn portable_move_respects_may_sync_memory_false_across_packaging_destination_enforcement_and_receipts()
+         {
+            use crate::{
+                move_bundle::{Bundle, MoveSidecarExtras, Presentation, plan_digest},
+                move_ledger::{ArchivePin, Ledger as MoveLedger, Status},
+                move_target::{Files, VerifiedTarget},
+            };
+            use ox_desk_core::store::opencode::Event;
+            use ox_memory::{Kind, MemoryStore, NewMemory, Scope as MemScope, Sensitivity};
+            use std::os::unix::process::CommandExt;
+
+            let root = tempfile::tempdir().unwrap();
+            let project = move_checkout(root.path());
+            let studio = tempfile::tempdir().unwrap();
+            let scope = Scope {
+                project: project.clone(),
+                route: Runtime::OpenCode.route(Some("fixture/model".into())),
+            };
+            let lead = "lead-no-mem-grant".to_owned();
+            let mut server = std::process::Command::new("sleep")
+                .arg("600")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let (mut engine, commands, _mailbox) = opencode_route(root.path(), &scope);
+            opencode_answer(
+                &mut engine,
+                &scope,
+                vec![
+                    Event::Writer(server.id()),
+                    opencode_snapshot(&lead, &[("user", "Move session without memory grant")]),
+                ],
+            );
+            engine
+                .act(0, "open", &scope, Action::SelectThread(lead.clone()), None)
+                .unwrap();
+            let (key, _) = commands.try_recv().unwrap();
+            opencode_answer(
+                &mut engine,
+                &scope,
+                vec![Event::Finished {
+                    key,
+                    result: Ok(None),
+                }],
+            );
+
+            let src_store = MemoryStore::open(ox_memory::store_path_for(root.path()));
+            src_store
+                .upsert(NewMemory {
+                    id: None,
+                    scope: MemScope::Global,
+                    kind: Kind::Preference,
+                    sensitivity: Sensitivity::Public,
+                    text: "UNSHARED_MEMORY_SHOULD_NOT_IMPORT".into(),
+                    tags: vec![],
+                    pin: true,
+                    source_host: engine.host_id.to_string(),
+                })
+                .unwrap();
+
+            let row = engine.running[&scope]
+                .state
+                .sessions
+                .iter()
+                .find(|r| r.id == lead)
+                .unwrap()
+                .clone();
+            let mut plan = move_plan(&engine, &scope, &lead);
+            plan.target_host = crate::identity::load(studio.path()).unwrap();
+            plan.target_scope.project = studio
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join(plan.id.to_string())
+                .join("checkout/project");
+
+            // 1. Sender packaging when `allow_memory_transfer == false`: omits all memories and
+            //    records `withheld_unshared_memories == 1` & `memory_transfer_disabled == true`.
+            let omitted_stage = tempfile::tempdir().unwrap();
+            let live_timeline = engine.running[&scope].state.transcripts[&lead].clone();
+            let omitted_bundle = Bundle::capture_with_extras(
+                omitted_stage.path(),
+                &plan,
+                Presentation::from(&row),
+                &live_timeline,
+                MoveSidecarExtras {
+                    host_dir: root.path().to_path_buf(),
+                    allow_memory_transfer: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let omitted_sidecar = omitted_bundle.portable_task().unwrap().unwrap();
+            assert!(omitted_sidecar.memories.is_empty());
+            assert_eq!(omitted_sidecar.withheld_unshared_memories, 1);
+            assert!(omitted_sidecar.memory_transfer_disabled);
+
+            // 2. Destination enforcement: even if a sender ignores capability negotiation and
+            //    injects `memories` (`allow_memory_transfer: true` on sender!), destination
+            //    with `may_sync_memory == false` (`Some(false)`) REFUSES to import memories while
+            //    permitting the session move + queued prompts and reporting the omission in receipts!
+            let q = ox_desk_core::mentions::QueuedPrompt {
+                id: "q-allowed".into(),
+                text: "Queued prompt still transfers when memory sharing is off".into(),
+                created_at: 1_750_000_100,
+                ..Default::default()
+            };
+            assert_eq!(
+                engine
+                    .prepare_source_move_for_peer(&plan, false, true)
+                    .unwrap(),
+                Status::Preparing
+            );
+            engine
+                .source_moves
+                .ledger
+                .set_portable_negotiation(plan.id, true, false)
+                .unwrap();
+            let injected_bundle = Bundle::capture_with_extras(
+                root.path(),
+                &plan,
+                Presentation::from(&row),
+                engine.move_source_timeline(&plan).unwrap(),
+                MoveSidecarExtras {
+                    host_dir: root.path().to_path_buf(),
+                    queued_prompts: Some(vec![q.clone()]),
+                    allow_memory_transfer: true, // Rogue sender includes memories anyway!
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                injected_bundle
+                    .portable_task()
+                    .unwrap()
+                    .unwrap()
+                    .memories
+                    .len(),
+                1
+            );
+            let wire_manifest = injected_bundle.manifest_for_peer(true);
+            let archive = ArchivePin {
+                manifest: wire_manifest.sha256().unwrap(),
+                transcript: wire_manifest.transcript.sha256,
+            };
+            engine.bind_move_manifest(&plan, archive).unwrap();
+
+            let dst_ledger = MoveLedger::open(studio.path(), plan.target_host).unwrap();
+            let target = VerifiedTarget::install(
+                studio.path(),
+                &dst_ledger,
+                plan.source.host,
+                Files {
+                    directory: injected_bundle.directory(),
+                    manifest: &wire_manifest,
+                    manifest_sha256: archive.manifest,
+                    expected_plan: Some(plan_digest(&plan).unwrap()),
+                },
+            )
+            .unwrap();
+            drop(dst_ledger);
+
+            let (mut receiver, studio_commands, _studio_mailbox) =
+                opencode_route(studio.path(), &plan.target_scope);
+            let (reply, prepared_rx) = std::sync::mpsc::channel();
+            receiver
+                .prepare_move_target(plan.source.host, target, reply)
+                .unwrap();
+            let (key, _) = studio_commands.try_recv().unwrap();
+            let native = "dest-no-mem-native".to_owned();
+            opencode_answer(
+                &mut receiver,
+                &plan.target_scope,
+                vec![
+                    opencode_snapshot(&native, &[]),
+                    Event::Finished {
+                        key,
+                        result: Ok(Some(native.clone())),
+                    },
+                ],
+            );
+            let prepared = prepared_rx.try_recv().unwrap().unwrap();
+            engine
+                .stage_source_move(plan.target_host, &prepared)
+                .unwrap();
+            let (end_key, _) = commands.try_recv().unwrap();
+            opencode_answer(
+                &mut engine,
+                &scope,
+                vec![Event::Finished {
+                    key: end_key,
+                    result: Ok(None),
+                }],
+            );
+            let commit = engine.committed_move(&plan).unwrap();
+            let activated = receiver
+                .activate_move_target_with_grant(plan.source.host, &commit, Some(false))
+                .unwrap();
+            engine.confirm_move(plan.target_host, &activated).unwrap();
+            engine
+                .act(
+                    0,
+                    "status-check",
+                    &scope,
+                    Action::SelectThread(lead.clone()),
+                    None,
+                )
+                .unwrap();
+
+            // Destination MemoryStore MUST remain completely empty!
+            assert!(
+                MemoryStore::open(ox_memory::store_path_for(studio.path()))
+                    .list(None, None, Sensitivity::LocalOnly)
+                    .unwrap()
+                    .is_empty(),
+                "destination must refuse importing portable memories when may_sync_memory is false"
+            );
+            // Queued prompt STILL transferred cleanly:
+            assert_eq!(
+                receiver
+                    .ledger
+                    .restore_queues(&plan.target_scope)
+                    .0
+                    .remove(&native)
+                    .unwrap(),
+                vec![q]
+            );
+            // Destination session row `detail["portable_task"]` reports memory omission clearly:
+            let dst_row = receiver.running[&plan.target_scope]
+                .state
+                .sessions
+                .iter()
+                .find(|r| r.id == native)
+                .unwrap();
+            assert_eq!(
+                dst_row.detail["portable_task"]["included_memories"],
+                json!(0)
+            );
+            assert_eq!(
+                dst_row.detail["portable_task"]["memory_transfer_omitted"],
+                json!(true)
+            );
+            assert_eq!(
+                dst_row.detail["portable_task"]["withheld_unshared_memories"],
+                json!(1)
+            );
+            assert!(
+                dst_row.detail["portable_task"]["memory_omission_reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("may_sync_memory")
+            );
+
+            // Source move receipt & progress message report memory omission clearly:
+            let src_row = engine.running[&scope]
+                .state
+                .sessions
+                .iter()
+                .find(|r| r.id == lead)
+                .unwrap();
+            assert_eq!(
+                src_row.detail["move"]["receipt"]["portable_task_transferred"],
+                json!(true)
+            );
+            assert_eq!(
+                src_row.detail["move"]["receipt"]["portable_memory_transferred"],
+                json!(false)
+            );
+            assert_eq!(
+                src_row.detail["move"]["receipt"]["portable_task"]["memory_transfer_omitted"],
+                json!(true)
+            );
+            assert!(
+                src_row.detail["move"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("memory sharing is disabled"),
+                "expected source move note about omitted memories, got: {:?}",
+                src_row.detail["move"]
+            );
+
+            server.kill().unwrap();
+            server.wait().unwrap();
         }
 
         /// Start one session worker from `lead` on the lead's own warm route and drive the

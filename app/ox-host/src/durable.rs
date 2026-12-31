@@ -1076,7 +1076,7 @@ type Prompts = Vec<ox_desk_core::mentions::QueuedPrompt>;
 pub(crate) struct SavedQueue {
     scope: Scope,
     thread: String,
-    prompts: Prompts,
+    pub(crate) prompts: Prompts,
     // Written before dispatch. After an interrupted send, require an explicit
     // decision instead of replaying a possibly accepted input.
     #[serde(default, skip_serializing_if = "Option::is_none")]

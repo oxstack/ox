@@ -7,7 +7,7 @@ use super::*;
 use ox_desk_core::{
     planner::{
         ExecutionPlan, ExecutionPlanRequest, PlannerHostCandidate, PlannerInputs,
-        ProviderEndpointClassifier, build_execution_plan,
+        build_execution_plan,
     },
     portable_task::MemoryLifecycleAction,
     runtime::Route,
@@ -462,13 +462,15 @@ fn compute_execution_plan(job: &PlanJob) -> ExecutionPlan {
     let sensitivity_cap = std::env::var("OX_MEMORY_MAX_SENSITIVITY")
         .ok()
         .and_then(|v| Sensitivity::parse(&v).ok());
-    let local_api_aliases = match &prepared {
-        Ok(prep) => prep
-            .provider_endpoints
-            .verified_local_aliases(&local_routes),
-        Err(_) => classifier_from_codex_home(job.config.codex_home.as_deref())
-            .verified_local_aliases(&local_routes),
-    };
+    // If settings snapshot preparation failed, `local_routes` is empty and no unverified
+    // route is ever classified as a local private endpoint.
+    let local_api_aliases = prepared
+        .as_ref()
+        .map(|prep| {
+            prep.provider_endpoints
+                .verified_local_aliases(&local_routes)
+        })
+        .unwrap_or_default();
 
     build_execution_plan(&PlannerInputs {
         current_route: job.scope.route.clone(),
@@ -488,10 +490,12 @@ fn compute_execution_plan(job: &PlanJob) -> ExecutionPlan {
     })
 }
 
-/// Structured TOML provider endpoint classifier used only when the `ox` settings helper
-/// snapshot was unavailable (e.g. isolated unit tests without a companion `ox` binary).
-fn classifier_from_codex_home(codex_home: Option<&Path>) -> ProviderEndpointClassifier {
-    let mut classifier = ProviderEndpointClassifier::default();
+/// Structured TOML provider endpoint classifier exercised in isolated unit tests.
+#[cfg(test)]
+fn classifier_from_codex_home(
+    codex_home: Option<&Path>,
+) -> ox_desk_core::planner::ProviderEndpointClassifier {
+    let mut classifier = ox_desk_core::planner::ProviderEndpointClassifier::default();
     let Some(home) = codex_home else {
         return classifier;
     };

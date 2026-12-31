@@ -70,10 +70,53 @@ enum Effect<'a> {
 }
 
 impl Engine {
-    // Move bundles do not carry follow-ups. Check again after network preflight
-    // before reserving the writer, including sends awaiting a receipt.
-    pub(super) fn check_move_queue(&self, scope: &Scope, thread: &str) -> io::Result<()> {
-        if self.ledger.queue(scope, thread).is_some() {
+    /// Reason a session's prompt queue cannot be packaged into a portable move sidecar, if any
+    /// (in-flight/uncertain follow-up send, attachment-bearing follow-up, or queue exceeding bounds).
+    pub(super) fn non_transferable_queue_reason(
+        &self,
+        scope: &Scope,
+        thread: &str,
+    ) -> Option<&'static str> {
+        if self
+            .running
+            .get(scope)
+            .is_some_and(|live| live.promoting(thread))
+        {
+            return Some("Wait for the follow-up being sent before moving this session.");
+        }
+        let saved = self.ledger.queue(scope, thread)?;
+        if saved.sending.is_some() {
+            return Some(
+                "Resolve or wait for the follow-up being sent before moving this session.",
+            );
+        }
+        if saved.prompts.len() > 64 {
+            return Some("Send or clear excess queued follow-ups before moving this session.");
+        }
+        if saved
+            .prompts
+            .iter()
+            .any(|p| !p.attachments.is_empty() || !p.valid())
+        {
+            return Some(
+                "Send or clear queued follow-ups with attachments before moving this session.",
+            );
+        }
+        None
+    }
+
+    // Legacy move bundles do not carry follow-ups; negotiated `portable_task_v1` bundles
+    // carry transferable text/context follow-ups while fencing local dispatch.
+    pub(super) fn check_move_queue_for_peer(
+        &self,
+        scope: &Scope,
+        thread: &str,
+        supports_portable_queue: bool,
+    ) -> io::Result<()> {
+        if let Some(reason) = self.non_transferable_queue_reason(scope, thread) {
+            return Err(io::Error::other(reason));
+        }
+        if !supports_portable_queue && self.ledger.queue(scope, thread).is_some() {
             return Err(io::Error::other(
                 "Send or clear queued follow-ups before moving this session.",
             ));
@@ -81,10 +124,49 @@ impl Engine {
         Ok(())
     }
 
+    pub(super) fn clear_committed_move_queue(&mut self, plan: &Plan) -> io::Result<()> {
+        let scope = &plan.source.scope;
+        let thread = &plan.source.native;
+        let mut changed_live = false;
+        if let Some(live) = self.running.get_mut(scope)
+            && live.store.prompt_queues.remove(thread).is_some()
+        {
+            changed_live = true;
+        }
+        if self.ledger.queue(scope, thread).is_some() {
+            self.ledger.save_queue(scope, thread, &[], None)?;
+        }
+        if changed_live {
+            self.process_scope(scope, vec![], true)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn reconcile_committed_move_queues(mut self) -> io::Result<Self> {
+        for plan in self.source_moves.ledger.committed_sources()? {
+            let scope = &plan.source.scope;
+            let thread = &plan.source.native;
+            if self.ledger.queue(scope, thread).is_some() {
+                self.ledger.save_queue(scope, thread, &[], None)?;
+            }
+        }
+        Ok(self)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn prepare_source_move(
         &mut self,
         plan: &Plan,
         after_current_turn: bool,
+    ) -> io::Result<Status> {
+        self.prepare_source_move_for_peer(plan, after_current_turn, false)
+    }
+
+    pub(super) fn prepare_source_move_for_peer(
+        &mut self,
+        plan: &Plan,
+        after_current_turn: bool,
+        supports_portable_queue: bool,
     ) -> io::Result<Status> {
         let scope = &plan.source.scope;
         let thread = &plan.source.native;
@@ -92,7 +174,7 @@ impl Engine {
             return self.source_moves.ledger.prepare_source(plan);
         }
         if !after_current_turn {
-            self.check_move_queue(scope, thread)?;
+            self.check_move_queue_for_peer(scope, thread, supports_portable_queue)?;
             if !self.move_source_quiescent(plan) {
                 return Err(io::Error::other(
                     "Wait for the source session and its workers to finish.",
@@ -119,18 +201,23 @@ impl Engine {
             .filter(|t| t.is_ready())
             .and_then(|t| t.active_turn())
             .ok_or_else(|| io::Error::other("The source session has no confirmed running turn."))?;
-        self.queue_move_for_turn(plan, turn.to_owned())
+        self.queue_move_for_turn_for_peer(plan, turn.to_owned(), supports_portable_queue)
     }
 
     /// Network preflight can complete after the accepted turn ended. Keep the
     /// exact turn in that case and use its confirmed result, if it exists.
-    pub(super) fn queue_move_for_turn(&mut self, plan: &Plan, turn: String) -> io::Result<Status> {
+    pub(super) fn queue_move_for_turn_for_peer(
+        &mut self,
+        plan: &Plan,
+        turn: String,
+        supports_portable_queue: bool,
+    ) -> io::Result<Status> {
         let live = self
             .running
             .get(&plan.source.scope)
             .ok_or_else(|| io::Error::other("Open the source session first."))?;
         let thread = &plan.source.native;
-        self.check_move_queue(&plan.source.scope, thread)?;
+        self.check_move_queue_for_peer(&plan.source.scope, thread, supports_portable_queue)?;
         let active = live
             .store
             .transcript(thread)
@@ -232,7 +319,9 @@ impl Engine {
                 "Wait for the source's native writer to close.",
             ));
         }
-        self.source_moves.ledger.commit_source(plan)
+        let commit = self.source_moves.ledger.commit_source(plan)?;
+        self.clear_committed_move_queue(plan)?;
+        Ok(commit)
     }
 
     pub(super) fn confirm_move(
@@ -242,7 +331,8 @@ impl Engine {
     ) -> io::Result<()> {
         self.source_moves
             .ledger
-            .confirm_source(authenticated_target, receipt)
+            .confirm_source(authenticated_target, receipt)?;
+        self.clear_committed_move_queue(&receipt.commit.prepared.plan)
     }
 
     pub(super) fn hold_move_source_scope(&self, scope: &Scope) -> io::Result<bool> {
@@ -368,6 +458,7 @@ impl Engine {
                     {
                         self.source_moves.ledger.writer_released(&plan)?;
                         self.source_moves.ledger.commit_source(&plan)?;
+                        self.clear_committed_move_queue(&plan)?;
                         self.source_moves.releases.remove(&plan.id);
                         self.move_send.errors.remove(&plan.id);
                     } else {
@@ -376,6 +467,7 @@ impl Engine {
                 }
                 Status::Released => {
                     self.source_moves.ledger.commit_source(&plan)?;
+                    self.clear_committed_move_queue(&plan)?;
                 }
                 _ => {}
             }
@@ -445,10 +537,14 @@ impl Engine {
                 self.move_send.errors.insert(plan.id, error.clone());
                 continue;
             }
-            self.source_moves
+            let committed = self
+                .source_moves
                 .ledger
                 .accept_writer_release(scope, release)?;
             self.source_moves.releases.remove(&plan.id);
+            if committed.is_some() {
+                self.clear_committed_move_queue(plan)?;
+            }
         }
         Ok(())
     }
@@ -462,12 +558,12 @@ impl Engine {
             Action::SelectThread(thread) => (thread.as_str(), Effect::Open),
             Action::OpenCatalogRow(row) => (row.id.as_str(), Effect::Open),
             Action::ConfirmAliasAndResume(row) => (row.id.as_str(), Effect::Next),
-            Action::QueuePrompt(thread, _) => (thread.as_str(), Effect::Next),
-            Action::EditQueuedPrompt(thread, ..)
+            Action::QueuePrompt(thread, _)
+            | Action::EditQueuedPrompt(thread, ..)
             | Action::RemoveQueuedPrompt(thread, ..)
             | Action::ReorderQueuedPrompt(thread, ..)
-            | Action::PromoteQueuedPrompt(thread, _)
-            | Action::SendText(Some(thread), _)
+            | Action::PromoteQueuedPrompt(thread, _) => (thread.as_str(), Effect::Next),
+            Action::SendText(Some(thread), _)
             | Action::SendImages(Some(thread), _, _)
             | Action::Submit(Some(thread))
             | Action::DraftEdit(Some(thread), _)
@@ -549,6 +645,13 @@ impl Engine {
     }
 
     fn check_move_effect(&self, scope: &Scope, thread: &str, effect: Effect<'_>) -> io::Result<()> {
+        if !matches!(effect, Effect::Open)
+            && self.has_reserving_move_blocking(scope, thread, matches!(effect, Effect::Next))
+        {
+            return Err(io::Error::other(
+                "The next turn is reserved for the host move.",
+            ));
+        }
         let ledger = &self.source_moves.ledger;
         if !ledger.can_write(scope, thread)
             || self

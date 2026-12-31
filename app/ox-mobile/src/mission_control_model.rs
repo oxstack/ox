@@ -1781,6 +1781,8 @@ mod tests {
             name: "Mac A".into(),
             online: true,
             supports_move: true,
+            supports_portable_task: true,
+            may_sync_memory: true,
             has_project: true,
             os: Some("macos".into()),
             routes: vec![route.clone()],
@@ -1794,6 +1796,8 @@ mod tests {
             name: "Box B".into(),
             online: false,
             supports_move: false,
+            supports_portable_task: false,
+            may_sync_memory: true,
             has_project: false,
             os: Some("linux".into()),
             routes: vec![],
@@ -1829,6 +1833,7 @@ mod tests {
                 verification_summary: None,
                 memories: vec![],
                 withheld_sensitive_memories: 0,
+                ..Default::default()
             })),
         };
         let state_a = PortablePreflightState {

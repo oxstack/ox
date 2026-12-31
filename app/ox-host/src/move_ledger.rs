@@ -175,12 +175,32 @@ impl Phase {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SidecarIngestionState {
+    #[serde(default)]
+    pub(crate) memories_imported: bool,
+    #[serde(default)]
+    pub(crate) queue_imported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) allow_memory_import: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) memories_omitted_reason: Option<String>,
+    #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) extra: BTreeMap<String, serde_json::Value>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Record {
     plan: Plan,
     phase: Phase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     portable_transfer: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    portable_memory_transfer: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sidecar_ingestion: Option<SidecarIngestionState>,
+    #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Record {
@@ -264,32 +284,82 @@ impl Ledger {
         self.data.moves.get(&id).and_then(|r| r.portable_transfer)
     }
 
+    pub(crate) fn portable_memory_transfer(&self, id: Uuid) -> Option<bool> {
+        self.data
+            .moves
+            .get(&id)
+            .and_then(|r| r.portable_memory_transfer)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_portable_transfer(&mut self, id: Uuid, enabled: bool) -> io::Result<()> {
+        self.set_portable_negotiation(id, enabled, enabled)
+    }
+
+    pub(crate) fn set_portable_negotiation(
+        &mut self,
+        id: Uuid,
+        sidecar_enabled: bool,
+        memory_enabled: bool,
+    ) -> io::Result<()> {
         self.healthy()?;
         let Some(existing) = self.data.moves.get(&id) else {
             return Ok(());
         };
-        if existing.portable_transfer == Some(enabled) {
+        let memory_enabled = sidecar_enabled && memory_enabled;
+        if existing.portable_transfer == Some(sidecar_enabled)
+            && existing.portable_memory_transfer == Some(memory_enabled)
+        {
             return Ok(());
         }
         let mut next = self.data.clone();
         if let Some(rec) = next.moves.get_mut(&id) {
-            rec.portable_transfer = Some(enabled);
+            rec.portable_transfer = Some(sidecar_enabled);
+            rec.portable_memory_transfer = Some(memory_enabled);
         }
-        let save = || -> io::Result<()> {
-            let dir = self.path.parent().expect("ledger directory");
-            let mut file = tempfile::NamedTempFile::new_in(dir)?;
-            serde_json::to_writer(&mut file, &next)?;
-            file.as_file().sync_all()?;
-            file.persist(&self.path)?;
-            File::open(dir)?.sync_all()
+        self.persist_data(next)
+    }
+
+    pub(crate) fn sidecar_ingestion(&self, id: Uuid) -> Option<&SidecarIngestionState> {
+        self.data
+            .moves
+            .get(&id)
+            .and_then(|r| r.sidecar_ingestion.as_ref())
+    }
+
+    pub(crate) fn update_sidecar_ingestion(
+        &mut self,
+        id: Uuid,
+        mutate: impl FnOnce(&mut SidecarIngestionState),
+    ) -> io::Result<()> {
+        self.healthy()?;
+        let Some(existing) = self.data.moves.get(&id) else {
+            return Ok(());
         };
-        if let Err(error) = save() {
-            self.failed = true;
-            return Err(error);
+        let mut updated = existing.sidecar_ingestion.clone().unwrap_or_default();
+        mutate(&mut updated);
+        if existing.sidecar_ingestion.as_ref() == Some(&updated) {
+            return Ok(());
         }
-        self.data = next;
-        Ok(())
+        let mut next = self.data.clone();
+        if let Some(rec) = next.moves.get_mut(&id) {
+            rec.sidecar_ingestion = Some(updated);
+        }
+        self.persist_data(next)
+    }
+
+    pub(crate) fn committed_sources(&self) -> io::Result<Vec<Plan>> {
+        self.healthy()?;
+        Ok(self
+            .data
+            .moves
+            .values()
+            .filter(|r| {
+                r.plan.source.host == self.data.host
+                    && matches!(r.phase, Phase::SourceCommitted { .. })
+            })
+            .map(|r| r.plan.clone())
+            .collect())
     }
 
     /// Resume or reconcile these source operations after a host restart.
@@ -809,18 +879,48 @@ impl Ledger {
         authenticated_source: Uuid,
         commit: &Commit,
     ) -> io::Result<Activated> {
+        self.activate_receiver_with_grant(authenticated_source, commit, None)
+    }
+
+    pub(crate) fn activate_receiver_with_grant(
+        &mut self,
+        authenticated_source: Uuid,
+        commit: &Commit,
+        allow_memory_import: Option<bool>,
+    ) -> io::Result<Activated> {
         let Prepared { plan, stage } = &commit.prepared;
         self.check_hosts(plan, authenticated_source, self.data.host)?;
         match self.require(plan)? {
             Phase::TargetPrepared { stage: saved } if stage == saved => {
-                self.set(
-                    plan,
-                    Phase::TargetActive {
-                        stage: stage.clone(),
-                    },
-                )?;
+                let mut next = self.data.clone();
+                let rec = next.moves.get_mut(&plan.id).expect("verified record");
+                rec.phase = Phase::TargetActive {
+                    stage: stage.clone(),
+                };
+                let ing = rec
+                    .sidecar_ingestion
+                    .get_or_insert_with(SidecarIngestionState::default);
+                if let Some(allowed) = allow_memory_import {
+                    ing.allow_memory_import = Some(allowed);
+                }
+                self.persist_data(next)?;
             }
-            Phase::TargetActive { stage: saved } if stage == saved => {}
+            Phase::TargetActive { stage: saved } if stage == saved => {
+                if allow_memory_import == Some(false)
+                    && self
+                        .data
+                        .moves
+                        .get(&plan.id)
+                        .and_then(|r| r.sidecar_ingestion.as_ref())
+                        .is_some_and(|ing| {
+                            !ing.memories_imported && ing.allow_memory_import != Some(false)
+                        })
+                {
+                    self.update_sidecar_ingestion(plan.id, |ing| {
+                        ing.allow_memory_import = Some(false);
+                    })?;
+                }
+            }
             _ => {
                 return Err(io::Error::other(
                     "The commit does not match the prepared destination.",
@@ -1002,17 +1102,7 @@ impl Ledger {
         Ok(())
     }
 
-    fn set(&mut self, plan: &Plan, phase: Phase) -> io::Result<()> {
-        let mut next = self.data.clone();
-        let prev_portable = next.moves.get(&plan.id).and_then(|r| r.portable_transfer);
-        next.moves.insert(
-            plan.id,
-            Record {
-                plan: plan.clone(),
-                phase,
-                portable_transfer: prev_portable,
-            },
-        );
+    fn persist_data(&mut self, next: Data) -> io::Result<()> {
         let save = || -> io::Result<()> {
             let dir = self.path.parent().expect("ledger directory");
             let mut file = tempfile::NamedTempFile::new_in(dir)?;
@@ -1029,6 +1119,34 @@ impl Ledger {
         }
         self.data = next;
         Ok(())
+    }
+
+    fn set(&mut self, plan: &Plan, phase: Phase) -> io::Result<()> {
+        let mut next = self.data.clone();
+        let (prev_portable, prev_mem, prev_ing, prev_extra) = next
+            .moves
+            .get(&plan.id)
+            .map(|r| {
+                (
+                    r.portable_transfer,
+                    r.portable_memory_transfer,
+                    r.sidecar_ingestion.clone(),
+                    r.extra.clone(),
+                )
+            })
+            .unwrap_or_default();
+        next.moves.insert(
+            plan.id,
+            Record {
+                plan: plan.clone(),
+                phase,
+                portable_transfer: prev_portable,
+                portable_memory_transfer: prev_mem,
+                sidecar_ingestion: prev_ing,
+                extra: prev_extra,
+            },
+        );
+        self.persist_data(next)
     }
 }
 

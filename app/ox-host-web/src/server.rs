@@ -1727,17 +1727,64 @@ mod tests {
                 .unwrap();
         }
         let approved = signed_move(&live, &device, &reserve);
+        let (status_ok, mut reserve_stream) =
+            send(live.addr, post("/api/move-reserve", &approved), true).await;
+        assert_eq!(status_ok, 200);
+        let mut reserve_body = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut reserve_stream, &mut reserve_body)
+            .await
+            .unwrap();
+        let reserve_json: serde_json::Value = serde_json::from_str(&reserve_body).unwrap();
+        assert_eq!(reserve_json["allow_memory_transfer"], json!(true));
         assert_eq!(
-            send(live.addr, post("/api/move-reserve", &approved), true)
-                .await
-                .0,
-            200
+            reserve_json["capabilities"],
+            json!([
+                crate::move_manifest::PORTABLE_MOVE_CAPABILITY,
+                crate::move_manifest::PORTABLE_MOVE_MEMORY_CAPABILITY,
+            ])
         );
         assert_eq!(
             send(live.addr, post("/api/move-reserve", &approved), true)
                 .await
                 .0,
             403
+        );
+        // When `may_accept_moves` is true and `may_sync_memory` is false, `/api/move-reserve`
+        // still permits the session move (`portable_task_v1`) while omitting `portable_task_memory_v1`.
+        {
+            let mut state = live.app.state.lock().unwrap();
+            let before = state.worker_grant(&device).unwrap().clone();
+            state
+                .edit_worker(
+                    &device,
+                    &before,
+                    before.may_launch,
+                    before.ceiling,
+                    Some(false),
+                    Some(true),
+                )
+                .unwrap();
+        }
+        let reserve_no_mem = serde_json::to_string(&Reservation {
+            source: SOURCE.into(),
+            target: TARGET.into(),
+            transfer: "22222222-2222-4222-8222-222222222222".into(),
+            proposal: "fixture proposal".into(),
+        })
+        .unwrap();
+        let approved_no_mem = signed_move(&live, &device, &reserve_no_mem);
+        let (no_mem_status, mut no_mem_stream) =
+            send(live.addr, post("/api/move-reserve", &approved_no_mem), true).await;
+        assert_eq!(no_mem_status, 200);
+        let mut no_mem_body = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut no_mem_stream, &mut no_mem_body)
+            .await
+            .unwrap();
+        let no_mem_json: serde_json::Value = serde_json::from_str(&no_mem_body).unwrap();
+        assert_eq!(no_mem_json["allow_memory_transfer"], json!(false));
+        assert_eq!(
+            no_mem_json["capabilities"],
+            json!([crate::move_manifest::PORTABLE_MOVE_CAPABILITY])
         );
 
         let files = tempfile::tempdir().unwrap();

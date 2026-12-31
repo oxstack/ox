@@ -255,14 +255,10 @@ pub fn is_local_inference_endpoint(base_url: &str) -> bool {
     if trimmed.starts_with('/') && !trimmed.starts_with("//") {
         return !trimmed.contains(['?', '#', '@', ' ']);
     }
-    let after_scheme = if let Some(rest) = trimmed.get(7..)
-        && lower.starts_with("http://")
-    {
-        rest
-    } else if let Some(rest) = trimmed.get(8..)
-        && lower.starts_with("https://")
-    {
-        rest
+    let after_scheme = if lower.starts_with("http://") {
+        &trimmed[7..]
+    } else if lower.starts_with("https://") {
+        &trimmed[8..]
     } else {
         return false;
     };
@@ -307,10 +303,11 @@ pub fn is_local_inference_endpoint(base_url: &str) -> bool {
         return ipv4.is_loopback();
     }
     let normalized = host.strip_suffix('.').unwrap_or(host);
-    normalized.eq_ignore_ascii_case("localhost")
-        || (normalized.len() > ".localhost".len()
-            && normalized[normalized.len() - ".localhost".len()..]
-                .eq_ignore_ascii_case(".localhost"))
+    let lower_host = normalized.to_ascii_lowercase();
+    lower_host == "localhost"
+        || lower_host
+            .strip_suffix(".localhost")
+            .is_some_and(|sub| !sub.is_empty())
 }
 
 /// Resolved provider endpoint lookup built from OX's authoritative settings snapshot
@@ -1385,5 +1382,18 @@ mod tests {
             .unwrap();
         assert_eq!(sub.route, available_claude);
         assert!(sub.billing_changes_from_current);
+    }
+
+    #[test]
+    fn is_local_inference_endpoint_handles_unicode_hostnames_without_panicking() {
+        assert!(is_local_inference_endpoint("https://ü.localhost:11434"));
+        assert!(is_local_inference_endpoint("https://aé.localhost"));
+        assert!(is_local_inference_endpoint("http://İ.LOCALHOST:8080/v1"));
+        assert!(is_local_inference_endpoint("http://日本語.localhost."));
+        assert!(!is_local_inference_endpoint("https://日本語.example.com"));
+        // Multi-byte UTF-8 boundary right at `len - ".localhost".len()` (previously panicked!):
+        assert!(!is_local_inference_endpoint("https://ab日本語.c"));
+        assert!(!is_local_inference_endpoint("https://a日本語.co:11434"));
+        assert!(!is_local_inference_endpoint("https://.localhost"));
     }
 }

@@ -123,6 +123,7 @@ impl VerifiedTarget {
         let Some(spec) = &self.saved.portable_task else {
             return Ok(None);
         };
+        ox_host_web::move_manifest::check_portable_task_sidecar_size(spec.bytes)?;
         verified_file(&self.directory.join(PORTABLE_TASK), spec)?;
         let Some(parsed) = read_portable_sidecar(&self.directory)? else {
             return Err(invalid("The staged portable task sidecar is missing."));
@@ -230,6 +231,7 @@ impl VerifiedTarget {
         )?;
 
         if let Some(portable_spec) = &files.manifest.portable_task {
+            ox_host_web::move_manifest::check_portable_task_sidecar_size(portable_spec.bytes)?;
             let mut portable_src =
                 verified_file(&files.directory.join(PORTABLE_TASK), portable_spec)?;
             let retained_portable_path = stage.path().join(PORTABLE_TASK);
@@ -454,6 +456,24 @@ impl VerifiedTarget {
         });
         match self.portable_task()? {
             Some(portable) => {
+                let ingestion = ledger.sidecar_ingestion(self.plan().id);
+                let memory_omitted = portable.memory_transfer_disabled
+                    || ingestion.is_some_and(|s| s.memories_omitted_reason.is_some());
+                let omitted_unshared = if !portable.memories.is_empty() && memory_omitted {
+                    portable.memories.len()
+                } else {
+                    portable.withheld_unshared_memories
+                };
+                let included_memories = if memory_omitted {
+                    0
+                } else {
+                    portable.memories.len()
+                };
+                let queued_count = if !portable.queued_prompt_items.is_empty() {
+                    portable.queued_prompt_items.len()
+                } else {
+                    portable.queued_prompts.len()
+                };
                 detail["portable_task_status"] = serde_json::json!("ingested");
                 detail["portable_task"] = serde_json::json!({
                     "schema_version": portable.schema_version,
@@ -461,11 +481,16 @@ impl VerifiedTarget {
                     "source_session": portable.source_session,
                     "objective": portable.objective,
                     "context_chips": portable.context_chips,
-                    "queued_prompt_count": portable.queued_prompts.len(),
+                    "queued_prompt_count": queued_count,
                     "workers": portable.workers,
                     "verification_summary": portable.verification_summary,
-                    "included_memories": portable.memories.len(),
+                    "included_memories": included_memories,
                     "withheld_sensitive_memories": portable.withheld_sensitive_memories,
+                    "withheld_unshared_memories": omitted_unshared,
+                    "memory_transfer_omitted": memory_omitted,
+                    "memory_omission_reason": memory_omitted.then_some(
+                        "Memory sharing (may_sync_memory) is disabled for this host link."
+                    ),
                     "head_commit": portable.workspace.head_commit,
                     "branch": portable.workspace.branch,
                     "dirty_files": portable.workspace.dirty_files,
@@ -583,10 +608,20 @@ fn validate_ingested_portable_sidecar(
             "Portable task sidecar belongs to another source session.",
         ));
     }
-    if portable.context_chips.len() > 64 || portable.queued_prompts.len() > 64 {
+    if portable.context_chips.len() > 64
+        || portable.queued_prompts.len() > 64
+        || portable.queued_prompt_items.len() > 64
+    {
         return Err(invalid(
             "Portable task sidecar exceeds composer or queue bounds.",
         ));
+    }
+    for prompt in &portable.queued_prompt_items {
+        if !prompt.attachments.is_empty() || !prompt.valid() {
+            return Err(invalid(
+                "Portable task sidecar contains an invalid or non-transferable queued prompt.",
+            ));
+        }
     }
     for mem in &portable.memories {
         match Sensitivity::parse(&mem.sensitivity) {

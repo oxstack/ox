@@ -5451,11 +5451,33 @@
             "null"
           ]
         },
+        "cleared_provenance": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "created_at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "extra": {
+          "additionalProperties": true,
+          "type": "object"
+        },
         "id": {
           "type": "string"
         },
         "kind": {
           "type": "string"
+        },
+        "origin_project": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "pinned": {
           "type": "boolean"
@@ -5466,8 +5488,44 @@
         "sensitivity": {
           "type": "string"
         },
+        "source_host": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_run": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stale_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stale_since": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "text": {
           "type": "string"
+        },
+        "updated_at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
         "verified_at": {
           "format": "int64",
@@ -5647,6 +5705,10 @@
           },
           "type": "array"
         },
+        "memory_transfer_disabled": {
+          "description": "True when memory sharing (`may_sync_memory`) was disabled for this destination transfer.",
+          "type": "boolean"
+        },
         "objective": {
           "type": "string"
         },
@@ -5655,6 +5717,13 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "queued_prompt_items": {
+          "description": "Structured queued prompts preserving prompt IDs, attribution contexts, and timestamps.",
+          "items": {
+            "$ref": "#/$defs/QueuedPrompt"
+          },
+          "type": "array"
         },
         "queued_prompts": {
           "items": {
@@ -5698,6 +5767,12 @@
         "withheld_sensitive_memories": {
           "default": 0,
           "description": "Count only (no IDs or text) of `LocalOnly` or above-ceiling memories withheld from export.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "withheld_unshared_memories": {
+          "description": "Count of otherwise-eligible memories omitted because destination `may_sync_memory` is off.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -5748,6 +5823,11 @@
         "id": {
           "type": "string"
         },
+        "may_sync_memory": {
+          "default": false,
+          "description": "True when the destination host link grants `may_sync_memory` for shared memory transfer.",
+          "type": "boolean"
+        },
         "name": {
           "type": "string"
         },
@@ -5767,11 +5847,16 @@
           "type": "array"
         },
         "routes_known": {
-          "default": true,
-          "description": "Whether the destination host's route inventory is authoritative (`worker_routes_known`).",
+          "default": false,
+          "description": "Whether the destination host's route inventory is authoritative (`worker_routes_known`).\nMissing route-knownness evidence from legacy peers defaults to `false` (unverified).",
           "type": "boolean"
         },
         "supports_move": {
+          "type": "boolean"
+        },
+        "supports_portable_task": {
+          "default": false,
+          "description": "True when the destination host advertises `portable_task` sidecar support (including queue transfer).",
           "type": "boolean"
         },
         "unavailable_reason": {
@@ -5906,6 +5991,9 @@
           "minimum": 0,
           "type": "integer"
         },
+        "memory_transfer_disabled": {
+          "type": "boolean"
+        },
         "objective": {
           "type": "string"
         },
@@ -5929,6 +6017,11 @@
           ]
         },
         "withheld_sensitive_memories": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "withheld_unshared_memories": {
           "format": "uint",
           "minimum": 0,
           "type": "integer"

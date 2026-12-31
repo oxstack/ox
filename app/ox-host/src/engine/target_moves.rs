@@ -157,14 +157,34 @@ impl Engine {
     pub(super) fn recover_move_targets(mut self) -> io::Result<Self> {
         for prepared in self.source_moves.ledger.active_receivers()? {
             let plan = &prepared.plan;
-            let restored = VerifiedTarget::load(&self.state_dir, plan).and_then(|target| {
-                target.catalog_row_for(
-                    &self.source_moves.ledger,
-                    &plan.target_scope,
-                    &prepared.stage.native,
-                )
-            });
-            let mut row = match restored {
+            let target = match VerifiedTarget::load(&self.state_dir, plan) {
+                Ok(target) => target,
+                Err(error) => {
+                    eprintln!(
+                        "ox host: cannot restore the moved session {}: {error}",
+                        plan.session
+                    );
+                    continue;
+                }
+            };
+            if self
+                .source_moves
+                .ledger
+                .sidecar_ingestion(plan.id)
+                .is_some_and(|s| !s.memories_imported || !s.queue_imported)
+                && let Err(error) =
+                    self.ingest_move_portable_sidecar(&target, &prepared.stage.native, None)
+            {
+                eprintln!(
+                    "ox host: could not complete portable sidecar ingestion for {}: {error}",
+                    plan.session
+                );
+            }
+            let mut row = match target.catalog_row_for(
+                &self.source_moves.ledger,
+                &plan.target_scope,
+                &prepared.stage.native,
+            ) {
                 Ok(row) => row,
                 Err(error) => {
                     eprintln!(
@@ -385,10 +405,20 @@ impl Engine {
         let _ = pending.reply.send(prepared);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn activate_move_target(
         &mut self,
         source: Uuid,
         commit: &Commit,
+    ) -> io::Result<Activated> {
+        self.activate_move_target_with_grant(source, commit, None)
+    }
+
+    pub(super) fn activate_move_target_with_grant(
+        &mut self,
+        source: Uuid,
+        commit: &Commit,
+        explicit_memory_grant: Option<bool>,
     ) -> io::Result<Activated> {
         let plan = &commit.prepared.plan;
         let native = &commit.prepared.stage.native;
@@ -404,8 +434,9 @@ impl Engine {
         }
         let target = VerifiedTarget::load(&self.state_dir, plan)?;
         target.check_activation(&commit.prepared)?;
-        let activated = ledger.activate_receiver(source, commit)?;
-        self.ingest_move_portable_sidecar(&target, native)?;
+        let activated =
+            ledger.activate_receiver_with_grant(source, commit, explicit_memory_grant)?;
+        self.ingest_move_portable_sidecar(&target, native, explicit_memory_grant)?;
         let row = target.catalog_row_for(&self.source_moves.ledger, &plan.target_scope, native)?;
         self.remember_moved_row(&plan.target_scope, &row);
         let logical = &row.detail["logical_session_id"];
@@ -429,13 +460,25 @@ impl Engine {
                     synced: Default::default(),
                 });
         }
-        if !session
+        let mut updated_existing = false;
+        if let Some(saved) = session
             .sessions
-            .iter()
-            .any(|saved| saved.id == row.id && &saved.detail["logical_session_id"] == logical)
+            .iter_mut()
+            .find(|saved| saved.id == row.id && &saved.detail["logical_session_id"] == logical)
         {
+            if saved.detail["portable_task"] != row.detail["portable_task"]
+                || saved.detail["portable_task_status"] != row.detail["portable_task_status"]
+            {
+                saved.detail["portable_task"] = row.detail["portable_task"].clone();
+                saved.detail["portable_task_status"] = row.detail["portable_task_status"].clone();
+                updated_existing = true;
+            }
+        } else {
             session.sessions.retain(|saved| saved.id != row.id);
             session.sessions.push(row.clone());
+            updated_existing = true;
+        }
+        if updated_existing {
             self.ledger
                 .update(crate::durable::SavedScope::from_state(session))?;
             self.broadcast(&plan.target_scope, vec![Change::Session { session: row }])?;
@@ -510,87 +553,245 @@ impl Engine {
     }
 
     /// Ingest validated portable-task sidecar memories and queued prompts onto the
-    /// destination host upon move activation.
+    /// destination host upon move activation, with durable per-stage checkpoints so
+    /// crash recovery resumes unfinished stages and retries never resurrect consumed queues.
     fn ingest_move_portable_sidecar(
         &mut self,
         target: &VerifiedTarget,
         native: &str,
+        explicit_memory_grant: Option<bool>,
     ) -> io::Result<()> {
-        let Some(portable) = target.portable_task()? else {
+        let plan = target.plan();
+        let Some(state) = self.source_moves.ledger.sidecar_ingestion(plan.id).cloned() else {
+            // Pre-checkpoint legacy `TargetActive` record from an older release: treat as settled
+            // so upgrades or late receipt retries never re-import already-consumed queues.
             return Ok(());
         };
-        let plan = target.plan();
-        let project_id = ox_memory::canonical_project_id(&plan.target_scope.project);
-        let ts_ms = (portable.created_at.max(1) as u64).saturating_mul(1000);
-        let mut incoming = Vec::with_capacity(portable.memories.len());
-        for item in &portable.memories {
-            let Ok(sensitivity) = ox_memory::Sensitivity::parse(&item.sensitivity) else {
-                continue;
-            };
-            if sensitivity == ox_memory::Sensitivity::LocalOnly {
-                continue;
-            }
-            let Ok(kind) = ox_memory::Kind::parse(&item.kind) else {
-                continue;
-            };
-            let mem_scope = if item.scope == "global" {
-                ox_memory::Scope::Global
-            } else if item.scope == "project" || item.scope.starts_with("project:") {
-                ox_memory::Scope::Project(project_id.clone())
-            } else if let Some(host_key) = item.scope.strip_prefix("host:") {
-                if host_key == self.host_id.to_string() {
-                    ox_memory::Scope::Host(host_key.to_owned())
-                } else {
-                    continue;
-                }
+        if state.memories_imported && state.queue_imported {
+            return Ok(());
+        }
+        let Some(portable) = target.portable_task()? else {
+            self.source_moves
+                .ledger
+                .update_sidecar_ingestion(plan.id, |s| {
+                    s.memories_imported = true;
+                    s.queue_imported = true;
+                })?;
+            return Ok(());
+        };
+
+        if !state.memories_imported {
+            let disk_grant = ox_host_web::move_link_may_sync_memory(
+                &self.host_dir,
+                &plan.id.to_string(),
+                &plan.source.host.to_string(),
+            )?;
+            let memory_allowed = explicit_memory_grant.unwrap_or(true)
+                && state.allow_memory_import.unwrap_or(true)
+                && disk_grant.unwrap_or(true)
+                && !portable.memory_transfer_disabled;
+
+            if !memory_allowed {
+                self.source_moves
+                    .ledger
+                    .update_sidecar_ingestion(plan.id, |s| {
+                        s.memories_imported = true;
+                        s.allow_memory_import = Some(false);
+                        s.memories_omitted_reason = Some("memory_sync_disabled".into());
+                    })?;
             } else {
-                continue;
-            };
-            incoming.push(ox_memory::MemoryEntry {
-                id: item.id.clone(),
-                scope: mem_scope,
-                kind,
-                sensitivity,
-                text: item.text.clone(),
-                tags: Vec::new(),
-                pin: item.pinned,
-                created_at_ms: ts_ms,
-                updated_at_ms: ts_ms,
-                source_host: portable.source_host_id.clone(),
-                seq: 0,
-                deleted: false,
-                source_run: None,
-                verified_at: item.verified_at,
-                verified_host: item.verified_host.clone(),
-                applies_to_capability: item.applies_to_capability.clone(),
-                stale_reason: None,
-                stale_since: None,
-                cleared_provenance: Default::default(),
-                extra: Default::default(),
-            });
+                if !portable.memories.is_empty() {
+                    let store =
+                        ox_memory::MemoryStore::open(ox_memory::store_path_for(&self.host_dir));
+                    let target_project_id =
+                        ox_memory::canonical_project_id(&plan.target_scope.project);
+                    let fallback_ts_ms = (portable.created_at.max(1) as u64).saturating_mul(1000);
+                    let mut incoming = Vec::with_capacity(portable.memories.len());
+                    for item in &portable.memories {
+                        let Ok(sensitivity) = ox_memory::Sensitivity::parse(&item.sensitivity)
+                        else {
+                            continue;
+                        };
+                        if sensitivity == ox_memory::Sensitivity::LocalOnly {
+                            continue;
+                        }
+                        let Ok(kind) = ox_memory::Kind::parse(&item.kind) else {
+                            continue;
+                        };
+                        let existing_scope = store
+                            .scope_of(&item.id)
+                            .map_err(|e| io::Error::other(e.to_string()))?;
+                        let (mem_scope, entry_id) = if item.scope == "global" {
+                            let scope = ox_memory::Scope::Global;
+                            let id = if existing_scope
+                                .as_ref()
+                                .is_some_and(|existing| existing != &scope)
+                            {
+                                ox_desk_core::portable_task::remapped_portable_memory_id(
+                                    &item.id, "global",
+                                )
+                            } else {
+                                item.id.clone()
+                            };
+                            (scope, id)
+                        } else if item.scope == "project" || item.scope.starts_with("project:") {
+                            let scope = ox_memory::Scope::Project(target_project_id.clone());
+                            let origin_proj = item
+                                .origin_project
+                                .as_deref()
+                                .or_else(|| item.scope.strip_prefix("project:"))
+                                .filter(|s| !s.is_empty());
+                            let needs_remap = origin_proj
+                                .is_some_and(|orig| orig != target_project_id)
+                                || existing_scope
+                                    .as_ref()
+                                    .is_some_and(|existing| existing != &scope);
+                            let id = if needs_remap {
+                                ox_desk_core::portable_task::remapped_portable_memory_id(
+                                    &item.id,
+                                    &target_project_id,
+                                )
+                            } else {
+                                item.id.clone()
+                            };
+                            (scope, id)
+                        } else if let Some(host_key) = item.scope.strip_prefix("host:") {
+                            if host_key != self.host_id.to_string() {
+                                continue;
+                            }
+                            let scope = ox_memory::Scope::Host(host_key.to_owned());
+                            let id = if existing_scope
+                                .as_ref()
+                                .is_some_and(|existing| existing != &scope)
+                            {
+                                ox_desk_core::portable_task::remapped_portable_memory_id(
+                                    &item.id,
+                                    &format!("host:{host_key}"),
+                                )
+                            } else {
+                                item.id.clone()
+                            };
+                            (scope, id)
+                        } else {
+                            continue;
+                        };
+                        let created_at_ms = if item.created_at_ms > 0 {
+                            item.created_at_ms
+                        } else if item.updated_at_ms > 0 {
+                            item.updated_at_ms
+                        } else {
+                            fallback_ts_ms
+                        };
+                        let updated_at_ms = if item.updated_at_ms > 0 {
+                            item.updated_at_ms
+                        } else if item.created_at_ms > 0 {
+                            item.created_at_ms
+                        } else {
+                            fallback_ts_ms
+                        };
+                        let source_host = item
+                            .source_host
+                            .clone()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| portable.source_host_id.clone());
+                        incoming.push(ox_memory::MemoryEntry {
+                            id: entry_id,
+                            scope: mem_scope,
+                            kind,
+                            sensitivity,
+                            text: item.text.clone(),
+                            tags: item.tags.clone(),
+                            pin: item.pinned,
+                            created_at_ms,
+                            updated_at_ms,
+                            source_host,
+                            seq: 0,
+                            deleted: false,
+                            source_run: item.source_run.clone(),
+                            verified_at: item.verified_at,
+                            verified_host: item.verified_host.clone(),
+                            applies_to_capability: item.applies_to_capability.clone(),
+                            stale_reason: item.stale_reason.clone(),
+                            stale_since: item.stale_since,
+                            cleared_provenance: item.cleared_provenance.clone(),
+                            extra: item.extra.clone(),
+                        });
+                    }
+                    if !incoming.is_empty() {
+                        store.merge_remote(&incoming).map_err(|e| {
+                            io::Error::other(format!("Could not ingest portable memories: {e}"))
+                        })?;
+                    }
+                }
+                self.source_moves
+                    .ledger
+                    .update_sidecar_ingestion(plan.id, |s| {
+                        s.memories_imported = true;
+                    })?;
+            }
         }
-        if !incoming.is_empty() {
-            let store = ox_memory::MemoryStore::open(ox_memory::store_path_for(&self.host_dir));
-            store.merge_remote(&incoming).map_err(|e| {
-                io::Error::other(format!("Could not ingest portable memories: {e}"))
-            })?;
-        }
-        if !portable.queued_prompts.is_empty()
-            && self.ledger.queue(&plan.target_scope, native).is_none()
-        {
-            let prompts: Vec<ox_desk_core::mentions::QueuedPrompt> = portable
-                .queued_prompts
-                .iter()
-                .enumerate()
-                .map(|(idx, text)| ox_desk_core::mentions::QueuedPrompt {
-                    id: format!("portable-q-{}-{idx}", plan.id),
-                    text: text.clone(),
-                    created_at: portable.created_at.max(0) as u64,
-                    ..Default::default()
-                })
-                .collect();
-            self.ledger
-                .save_queue(&plan.target_scope, native, &prompts, None)?;
+
+        if !state.queue_imported {
+            let prompts: Vec<ox_desk_core::mentions::QueuedPrompt> =
+                if !portable.queued_prompt_items.is_empty() {
+                    portable
+                        .queued_prompt_items
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, q)| q.attachments.is_empty() && q.valid())
+                        .map(|(idx, q)| {
+                            let mut copy = q.clone();
+                            if copy.id.is_empty() {
+                                copy.id = format!("portable-q-{}-{idx}", plan.id);
+                            }
+                            if copy.created_at == 0 {
+                                copy.created_at = portable.created_at.max(0) as u64;
+                            }
+                            copy
+                        })
+                        .collect()
+                } else {
+                    portable
+                        .queued_prompts
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, text)| ox_desk_core::mentions::QueuedPrompt {
+                            id: format!("portable-q-{}-{idx}", plan.id),
+                            text: text.clone(),
+                            created_at: portable.created_at.max(0) as u64,
+                            ..Default::default()
+                        })
+                        .collect()
+                };
+
+            if !prompts.is_empty() {
+                let merged = match self.ledger.queue(&plan.target_scope, native) {
+                    None => Some((prompts, None)),
+                    Some(existing) => {
+                        let mut combined = existing.prompts.clone();
+                        let before_len = combined.len();
+                        for p in prompts {
+                            if !combined.iter().any(|e| e.id == p.id) {
+                                combined.push(p);
+                            }
+                        }
+                        (combined.len() != before_len).then(|| (combined, existing.sending.clone()))
+                    }
+                };
+                if let Some((to_save, sending)) = merged {
+                    self.ledger
+                        .save_queue(&plan.target_scope, native, &to_save, sending)?;
+                }
+                let (queues, _) = self.ledger.restore_queues(&plan.target_scope);
+                if let Some(live) = self.running.get_mut(&plan.target_scope) {
+                    live.store.prompt_queues = queues;
+                }
+            }
+            self.source_moves
+                .ledger
+                .update_sidecar_ingestion(plan.id, |s| {
+                    s.queue_imported = true;
+                })?;
         }
         Ok(())
     }

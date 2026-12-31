@@ -249,20 +249,29 @@ mutations.
 
 From a Desktop thread header/menu or Mobile conversation **Tools**, choose
 **Continue elsewhere…** (`portable_task`) to inspect a versioned
-`PortableTaskBundle` (`portable-task-v1.json` sidecar): objective and handoff
-excerpt, composer context chips and native-thread queued prompts, bounded
-`O_NOFOLLOW` working-tree snapshot with explicit Git `head_commit` OID and
-checkpoint reference, linked worker and verification summaries, and
-sensitivity-filtered `ox-memory` notes (`LocalOnly` entries are withheld from
-cross-host and exported bundles). Preflight readiness is bound strictly to
-`(thread, destination_host, route)` and verifies established session-move
-eligibility (`supports_session_moves`, project grant, and exact compatible
-route) plus probed host capabilities (reporting missing capability evidence as
-unverified rather than inferred from OS) before enabling **Continue on
-\<host\>** or destination export. Capable peers negotiate `portable_task_v1` on
-`move-reserve`, stream and verify the portable sidecar alongside the move
-archive, and ingest its metadata and shared memories on activation, while older
-peers fall back cleanly to the 3-file legacy session move with explicit status.
+`PortableTaskBundle` (`portable-task-v1.json` sidecar, capped at 8 MiB by
+default via `OX_MAX_PORTABLE_SIDECAR_BYTES`, or `0` for unlimited): objective
+and handoff excerpt, composer context chips and transferable native-thread
+queued prompts, bounded `O_NOFOLLOW` working-tree snapshot with explicit Git
+`head_commit` OID and checkpoint reference, linked worker and verification
+summaries, and sensitivity-filtered `ox-memory` notes (`LocalOnly` entries are
+withheld from cross-host and exported bundles). Preflight readiness is bound
+strictly to `(thread, destination_host, route)` and verifies established
+session-move eligibility (`supports_session_moves`, project grant, and exact
+compatible route), capability-aware queue transfer (blocking queued follow-ups
+that are in flight, carry attachments, or target a legacy peer without
+`portable_task_v1`), independent `may_sync_memory` link permissions (permitting
+the session move without memories and surfacing the omission in preflight and
+receipts when memory sharing is off), and probed host capabilities (reporting
+missing capability evidence as unverified rather than inferred from OS) before
+enabling **Continue on \<host\>** or destination export. Capable peers
+negotiate `portable_task_v1` (and `portable_task_memory_v1` when
+`may_sync_memory` is granted) on `move-reserve`, fence source queue dispatch
+until commit (clearing on commit or restoring on abort), stream and verify the
+portable sidecar alongside the move archive, and checkpoint idempotent memory
+(using original LWW revisions and deterministic remapped IDs across distinct
+target projects) and queue ingestion on activation, while older peers fall back
+cleanly to the 3-file legacy session move with explicit status.
 
 ## The table
 

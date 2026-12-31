@@ -63,12 +63,27 @@ impl From<&SessionView> for Presentation {
 }
 
 /// Extra live session context captured on the host actor before staging a move bundle.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct MoveSidecarExtras {
     pub(crate) host_dir: PathBuf,
     pub(crate) context_chips: Vec<String>,
     pub(crate) workers: Vec<PortableWorkerSummary>,
     pub(crate) pr_watch_summary: Option<String>,
+    pub(crate) queued_prompts: Option<Vec<ox_desk_core::mentions::QueuedPrompt>>,
+    pub(crate) allow_memory_transfer: bool,
+}
+
+impl Default for MoveSidecarExtras {
+    fn default() -> Self {
+        Self {
+            host_dir: PathBuf::new(),
+            context_chips: Vec::new(),
+            workers: Vec::new(),
+            pr_watch_summary: None,
+            queued_prompts: None,
+            allow_memory_transfer: true,
+        }
+    }
 }
 
 impl MoveSidecarExtras {
@@ -251,6 +266,8 @@ impl Bundle {
 }
 
 fn write_portable_sidecar(stage_dir: &Path, bundle: &PortableTaskBundle) -> io::Result<FileSpec> {
+    let bytes = serde_json::to_vec_pretty(bundle)?;
+    ox_host_web::move_manifest::check_portable_task_sidecar_size(bytes.len() as u64)?;
     let target = stage_dir.join(PORTABLE_BUNDLE_FILENAME);
     let mut file = OpenOptions::new()
         .write(true)
@@ -258,7 +275,6 @@ fn write_portable_sidecar(stage_dir: &Path, bundle: &PortableTaskBundle) -> io::
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(target)?;
-    let bytes = serde_json::to_vec_pretty(bundle)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
     Ok(FileSpec {
@@ -267,7 +283,7 @@ fn write_portable_sidecar(stage_dir: &Path, bundle: &PortableTaskBundle) -> io::
     })
 }
 
-/// Safely read `portable-task-v1.json` with `O_NOFOLLOW` and a bounded 8 MiB cap.
+/// Safely read `portable-task-v1.json` with `O_NOFOLLOW` and the shared sidecar size cap.
 pub(crate) fn read_portable_sidecar(dir: &Path) -> io::Result<Option<PortableTaskBundle>> {
     let path = dir.join(PORTABLE_BUNDLE_FILENAME);
     let file = match OpenOptions::new()
@@ -283,9 +299,17 @@ pub(crate) fn read_portable_sidecar(dir: &Path) -> io::Result<Option<PortableTas
         return Err(io::Error::other("Refusing non-regular portable task file."));
     }
     let mut buf = Vec::new();
-    file.take(8 * 1024 * 1024 + 1).read_to_end(&mut buf)?;
-    if buf.len() > 8 * 1024 * 1024 {
-        return Err(io::Error::other("Portable task bundle exceeds size limit."));
+    if let Some(limit) = ox_host_web::move_manifest::max_portable_task_sidecar_bytes() {
+        file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
+        if buf.len() as u64 > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Portable task bundle exceeds size limit.",
+            ));
+        }
+    } else {
+        let mut file = file;
+        file.read_to_end(&mut buf)?;
     }
     let parsed: PortableTaskBundle = serde_json::from_slice(&buf)?;
     Ok(Some(parsed))
@@ -503,7 +527,7 @@ fn build_move_portable_bundle(
     let raw_memories = MemoryStore::open(ox_memory::store_path_for(mem_root))
         .list_for_project_id(&project_id, &source_host_id, Sensitivity::LocalOnly)
         .unwrap_or_default();
-    let (memories, withheld_sensitive_memories, _, _) = select_portable_memories(
+    let (selected_memories, withheld_sensitive_memories, _, _) = select_portable_memories(
         &raw_memories,
         &project_id,
         &source_host_id,
@@ -511,17 +535,33 @@ fn build_move_portable_bundle(
         &plan.target_scope.route,
         &freshness,
     );
+    let (memories, withheld_unshared_memories, memory_transfer_disabled) =
+        if extras.allow_memory_transfer {
+            (selected_memories, 0, false)
+        } else {
+            let omitted = selected_memories.len();
+            (Vec::new(), omitted, true)
+        };
     let ledger = crate::durable::Ledger::open(state_dir).ok();
-    let queued_prompts = ledger
-        .as_ref()
-        .and_then(|db| {
-            db.restore_queues(&plan.source.scope)
-                .0
-                .remove(native_thread)
+    let queued_prompt_items: Vec<ox_desk_core::mentions::QueuedPrompt> = extras
+        .queued_prompts
+        .clone()
+        .unwrap_or_else(|| {
+            ledger
+                .as_ref()
+                .and_then(|db| {
+                    db.restore_queues(&plan.source.scope)
+                        .0
+                        .remove(native_thread)
+                })
+                .unwrap_or_default()
         })
-        .unwrap_or_default()
         .into_iter()
-        .map(|q| q.text)
+        .filter(|q| q.attachments.is_empty() && q.valid())
+        .collect();
+    let queued_prompts: Vec<String> = queued_prompt_items
+        .iter()
+        .map(|q| ox_desk_core::mentions::attributed(&q.text, &q.contexts))
         .collect();
     let mut workers = extras.workers.clone();
     if let Some(db) = &ledger {
@@ -558,11 +598,14 @@ fn build_move_portable_bundle(
         omitted_items,
         context_chips: extras.context_chips.clone(),
         queued_prompts,
+        queued_prompt_items,
         workspace,
         workers,
         verification_summary,
         memories,
         withheld_sensitive_memories,
+        withheld_unshared_memories,
+        memory_transfer_disabled,
     }
 }
 
@@ -904,5 +947,30 @@ mod tests {
         let text = excerpt.unwrap();
         assert!(text.contains("safe note"));
         assert!(!text.contains("DO_NOT_FOLLOW_SYMLINK"));
+    }
+
+    #[test]
+    fn write_portable_sidecar_rejects_oversized_bundle_at_serialization() {
+        let tmp = tempfile::tempdir().unwrap();
+        let huge_text = "x"
+            .repeat((ox_host_web::move_manifest::MAX_PORTABLE_TASK_SIDECAR_BYTES as usize) + 1024);
+        let bundle = PortableTaskBundle {
+            source_host_id: "host-a".into(),
+            source_host_name: "Host A".into(),
+            source_session: "thread-1".into(),
+            title: "Oversized".into(),
+            objective: huge_text,
+            ..Default::default()
+        };
+        let err = write_portable_sidecar(tmp.path(), &bundle)
+            .expect_err("oversized sidecar must fail at serialization");
+        assert!(
+            err.to_string().contains("exceeds size limit"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !tmp.path().join(PORTABLE_BUNDLE_FILENAME).exists(),
+            "oversized sidecar file must not be written to disk"
+        );
     }
 }

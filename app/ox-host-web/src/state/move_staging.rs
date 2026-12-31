@@ -63,6 +63,9 @@ impl Offer {
         if self.manifest.plan.bytes == 0 {
             return Err(invalid("Session move is missing its plan"));
         }
+        if let Some(portable) = &self.manifest.portable_task {
+            crate::move_manifest::check_portable_task_sidecar_size(portable.bytes)?;
+        }
         Ok(Binding::for_plan(
             &self.source,
             &self.target,
@@ -198,12 +201,27 @@ impl<T: serde::de::DeserializeOwned> VerifiedActivation<T> {
         self,
         activate: impl FnOnce(&str, &str, [u8; 32], T) -> io::Result<R>,
     ) -> io::Result<R> {
+        self.commit_with_grant(|source, transfer, digest, _may_sync_memory, commit| {
+            activate(source, transfer, digest, commit)
+        })
+    }
+
+    /// Commit move activation while also evaluating the live `may_sync_memory` link grant
+    /// under the same `State` mutex that guards admission and link revocation.
+    pub fn commit_with_grant<R>(
+        self,
+        activate: impl FnOnce(&str, &str, [u8; 32], bool, T) -> io::Result<R>,
+    ) -> io::Result<R> {
         let state = self.state.lock().unwrap();
         state.check_move_admission(&self.device, &self.binding)?;
+        let may_sync_memory = state
+            .worker_grant(&self.device)
+            .is_some_and(|g| g.may_sync_memory && g.source == self.source);
         activate(
             &self.source,
             &self.transfer,
             self.binding.digest(),
+            may_sync_memory,
             self.commit,
         )
     }
@@ -1038,5 +1056,32 @@ mod tests {
             serde_json::json!({"transfer": TRANSFER, "portable_verified": true})
         );
         running.abort();
+    }
+
+    #[test]
+    fn manifest_admission_rejects_oversized_portable_task_sidecar_before_staging() {
+        let mut f = Fixture::approved();
+        f.offer.manifest.portable_task = Some(FileSpec {
+            bytes: crate::move_manifest::MAX_PORTABLE_TASK_SIDECAR_BYTES + 1,
+            sha256: [7u8; 32],
+        });
+        let err = f
+            .offer
+            .binding()
+            .expect_err("oversized sidecar must fail manifest binding");
+        assert!(
+            err.to_string().contains("exceeds size limit"),
+            "unexpected error: {err}"
+        );
+        let request = serde_json::to_string(&f.offer).unwrap();
+        let proof = f.proof(&request);
+        let upload_err = match Upload::open(f.state.clone(), &f.device, &request, &proof) {
+            Ok(_) => panic!("Upload::open must reject oversized portable_task manifest"),
+            Err(err) => err,
+        };
+        assert!(
+            upload_err.to_string().contains("exceeds size limit"),
+            "unexpected Upload::open error: {upload_err}"
+        );
     }
 }

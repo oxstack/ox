@@ -6179,6 +6179,7 @@ mod linked_shell_grant_tests {
                         verification_summary: None,
                         memories: vec![],
                         withheld_sensitive_memories: 0,
+                        ..Default::default()
                     })),
                 }),
             })

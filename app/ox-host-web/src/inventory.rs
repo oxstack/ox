@@ -44,6 +44,8 @@ pub(crate) struct Inventory {
     multi_stage_routines: bool,
     #[serde(default)]
     supports_session_moves: bool,
+    #[serde(default)]
+    supports_portable_task: bool,
     /// Probed host capabilities (`docker`, `ios-simulator`, `gpu`, installed runtimes, etc.).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     capabilities: Vec<String>,
@@ -197,6 +199,8 @@ async fn sample(app: &App) -> io::Result<(Inventory, HashSet<String>)> {
             ),
             routine_gates: supports(ox_desk_core::routines::ROUTINE_GATES_CAPABILITY),
             supports_session_moves: app.moves.is_some(),
+            supports_portable_task: app.moves.is_some()
+                && supports(ox_desk_core::host_protocol::PORTABLE_TASK_CAPABILITY),
             capabilities: detected_capabilities,
         },
         projects,

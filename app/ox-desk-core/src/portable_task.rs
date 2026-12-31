@@ -11,11 +11,13 @@
 use crate::{
     handoff::Carried,
     memory::route_sensitivity_ceiling,
+    mentions::QueuedPrompt,
     runtime::{Route, Runtime},
 };
 use ox_memory::{FreshnessContext, Kind, MemoryEntry, Scope, Sensitivity, evaluate_freshness};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const CAPABILITY: &str = "portable_task";
 pub const MEMORY_FRESHNESS_CAPABILITY: &str = "memory_freshness";
@@ -100,23 +102,70 @@ pub struct PortableWorkerSummary {
     pub result_ref: Option<String>,
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
+/// Derive a deterministic, distinct, valid (`<= 64` chars) `ox-memory` entry ID when a
+/// project-scoped portable memory is intentionally remapped into a different target project key,
+/// preventing cross-project ID collisions while remaining idempotent across retries.
+pub fn remapped_portable_memory_id(source_id: &str, target_project_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ox-portable-remap-v1\0");
+    hasher.update(source_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(target_project_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(37);
+    out.push_str("pmem_");
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 /// Non-sensitive `ox-memory` item carried inside a [`PortableTaskBundle`].
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PortableMemoryItem {
     pub id: String,
     pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_project: Option<String>,
     pub kind: String,
     pub sensitivity: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_run: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applies_to_capability: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_since: Option<i64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub cleared_provenance: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 /// Stale memory entry surfaced in the Continue Elsewhere / Memory review card for operator action.
@@ -163,6 +212,9 @@ pub struct PortableTaskBundle {
     pub context_chips: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued_prompts: Vec<String>,
+    /// Structured queued prompts preserving prompt IDs, attribution contexts, and timestamps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued_prompt_items: Vec<QueuedPrompt>,
     #[serde(default)]
     pub workspace: PortableWorkspaceSnapshot,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -174,6 +226,40 @@ pub struct PortableTaskBundle {
     /// Count only (no IDs or text) of `LocalOnly` or above-ceiling memories withheld from export.
     #[serde(default)]
     pub withheld_sensitive_memories: usize,
+    /// Count of otherwise-eligible memories omitted because destination `may_sync_memory` is off.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub withheld_unshared_memories: usize,
+    /// True when memory sharing (`may_sync_memory`) was disabled for this destination transfer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub memory_transfer_disabled: bool,
+}
+
+impl Default for PortableTaskBundle {
+    fn default() -> Self {
+        Self {
+            schema_version: PORTABLE_TASK_SCHEMA_VERSION,
+            created_at: 0,
+            source_host_id: String::new(),
+            source_host_name: String::new(),
+            source_session: String::new(),
+            source_route: Route::CODEX_SUBSCRIPTION,
+            title: String::new(),
+            objective: String::new(),
+            handoff_excerpt: Vec::new(),
+            total_items: 0,
+            omitted_items: 0,
+            context_chips: Vec::new(),
+            queued_prompts: Vec::new(),
+            queued_prompt_items: Vec::new(),
+            workspace: PortableWorkspaceSnapshot::default(),
+            workers: Vec::new(),
+            verification_summary: None,
+            memories: Vec::new(),
+            withheld_sensitive_memories: 0,
+            withheld_unshared_memories: 0,
+            memory_transfer_disabled: false,
+        }
+    }
 }
 
 fn default_schema_version() -> u32 {
@@ -212,27 +298,34 @@ pub struct PortableTaskSummary {
     pub verification_summary: Option<String>,
     pub included_memories: usize,
     pub withheld_sensitive_memories: usize,
-}
-
-fn default_true() -> bool {
-    true
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub withheld_unshared_memories: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub memory_transfer_disabled: bool,
 }
 
 /// One candidate destination host offered in the Continue Elsewhere picker.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PortableTaskDestination {
     pub id: String,
     pub name: String,
     pub online: bool,
     pub supports_move: bool,
+    /// True when the destination host advertises `portable_task` sidecar support (including queue transfer).
+    #[serde(default)]
+    pub supports_portable_task: bool,
+    /// True when the destination host link grants `may_sync_memory` for shared memory transfer.
+    #[serde(default)]
+    pub may_sync_memory: bool,
     pub has_project: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<Route>,
     /// Whether the destination host's route inventory is authoritative (`worker_routes_known`).
-    #[serde(default = "default_true")]
+    /// Missing route-knownness evidence from legacy peers defaults to `false` (unverified).
+    #[serde(default)]
     pub routes_known: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
@@ -273,7 +366,10 @@ pub fn destination_move_block_reason(
             )
         }));
     }
-    if !dest.routes_known || !dest.routes.contains(target_route) {
+    if !dest.routes_known {
+        return Some(format!("Route inventory is unverified on {}.", dest.name));
+    }
+    if !dest.routes.contains(target_route) {
         return Some(format!(
             "{} is unavailable on {}.",
             target_route.label(),
@@ -446,17 +542,39 @@ pub fn select_portable_memories(
         included.push(PortableMemoryItem {
             id: entry.id.clone(),
             scope: entry.scope.short_label().to_owned(),
+            origin_project: match &entry.scope {
+                Scope::Project(p) => Some(p.clone()),
+                _ => None,
+            },
             kind: entry.kind.as_str().to_owned(),
             sensitivity: entry.sensitivity.as_str().to_owned(),
             text: entry.text.clone(),
+            tags: entry.tags.clone(),
             pinned: entry.pin,
+            created_at_ms: entry.created_at_ms,
+            updated_at_ms: entry.updated_at_ms,
+            source_host: Some(entry.source_host.clone()).filter(|s| !s.is_empty()),
+            source_run: entry.source_run.clone(),
             verified_at: entry.verified_at,
             verified_host: entry.verified_host.clone(),
             applies_to_capability: entry.applies_to_capability.clone(),
+            stale_reason: entry.stale_reason.clone(),
+            stale_since: entry.stale_since,
+            cleared_provenance: entry.cleared_provenance.clone(),
+            extra: entry.extra.clone(),
         });
     }
 
     (included, withheld, stale, required_capabilities)
+}
+
+/// Optional queue & memory-grant context evaluated during portable task preflight.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PortablePreflightOptions {
+    pub queued_prompt_count: usize,
+    pub non_transferable_queue_reason: Option<String>,
+    pub unshared_memories_omitted: usize,
+    pub check_memory_sharing_grant: bool,
 }
 
 /// Evaluate structured preflight readiness checks against a chosen destination host.
@@ -467,6 +585,28 @@ pub fn evaluate_portable_preflight(
     has_checkpoint_or_patch: bool,
     withheld_sensitive_memories: usize,
     required_capabilities: &BTreeSet<String>,
+) -> (Vec<PortablePreflightCheck>, bool) {
+    evaluate_portable_preflight_with_options(
+        destination,
+        target_route,
+        dirty_files,
+        has_checkpoint_or_patch,
+        withheld_sensitive_memories,
+        required_capabilities,
+        &PortablePreflightOptions::default(),
+    )
+}
+
+/// Evaluate structured preflight readiness checks including capability-aware queue transfer
+/// and independent `may_sync_memory` link grant checks.
+pub fn evaluate_portable_preflight_with_options(
+    destination: Option<&PortableTaskDestination>,
+    target_route: &Route,
+    dirty_files: usize,
+    has_checkpoint_or_patch: bool,
+    withheld_sensitive_memories: usize,
+    required_capabilities: &BTreeSet<String>,
+    options: &PortablePreflightOptions,
 ) -> (Vec<PortablePreflightCheck>, bool) {
     let Some(dest) = destination else {
         // Export bundle preflight (no live remote host selected).
@@ -583,6 +723,18 @@ pub fn evaluate_portable_preflight(
             label: format!("runtime installed ({})", target_route.runtime.name()),
             detail: Some(target_route.label()),
         });
+    } else if !dest.routes_known {
+        blocked = true;
+        checks.push(PortablePreflightCheck {
+            status: PreflightStatus::Blocked,
+            kind: "runtime".into(),
+            label: format!("route inventory unverified on {}", dest.name),
+            detail: Some(format!(
+                "Update OX on {} so it can verify {}.",
+                dest.name,
+                target_route.label()
+            )),
+        });
     } else if has_runtime {
         blocked = true;
         checks.push(PortablePreflightCheck {
@@ -597,18 +749,6 @@ pub fn evaluate_portable_preflight(
                 "Session moves require exact route {} on {}.",
                 target_route.label(),
                 dest.name
-            )),
-        });
-    } else if !dest.routes_known {
-        blocked = true;
-        checks.push(PortablePreflightCheck {
-            status: PreflightStatus::Blocked,
-            kind: "runtime".into(),
-            label: format!("route inventory unverified on {}", dest.name),
-            detail: Some(format!(
-                "Update OX on {} so it can verify {}.",
-                dest.name,
-                target_route.label()
             )),
         });
     } else {
@@ -704,7 +844,70 @@ pub fn evaluate_portable_preflight(
         });
     }
 
-    // 5. Sensitivity policy check
+    // 5. Capability-aware queued prompt transfer check
+    if let Some(reason) = &options.non_transferable_queue_reason {
+        blocked = true;
+        checks.push(PortablePreflightCheck {
+            status: PreflightStatus::Blocked,
+            kind: "queue".into(),
+            label: "queued follow-up cannot transfer".into(),
+            detail: Some(reason.clone()),
+        });
+    } else if options.queued_prompt_count > 0 {
+        let count = options.queued_prompt_count;
+        let noun = if count == 1 {
+            "follow-up"
+        } else {
+            "follow-ups"
+        };
+        if dest.supports_portable_task {
+            checks.push(PortablePreflightCheck {
+                status: PreflightStatus::Ready,
+                kind: "queue".into(),
+                label: format!("{count} queued {noun} ready to transfer"),
+                detail: None,
+            });
+        } else {
+            blocked = true;
+            checks.push(PortablePreflightCheck {
+                status: PreflightStatus::Blocked,
+                kind: "queue".into(),
+                label: format!("queued {noun} unsupported on {}", dest.name),
+                detail: Some(
+                    "Send or clear queued follow-ups before moving to a legacy host, or update OX on the destination.".into(),
+                ),
+            });
+        }
+    }
+
+    // 6. Independent memory-sharing (`may_sync_memory`) grant check
+    if options.check_memory_sharing_grant && !dest.may_sync_memory {
+        let omitted = options.unshared_memories_omitted;
+        let label = if omitted == 1 {
+            format!(
+                "memory sharing off on {} (1 shared memory omitted)",
+                dest.name
+            )
+        } else if omitted > 1 {
+            format!(
+                "memory sharing off on {} ({omitted} shared memories omitted)",
+                dest.name
+            )
+        } else {
+            format!("memory sharing off on {}", dest.name)
+        };
+        checks.push(PortablePreflightCheck {
+            status: PreflightStatus::Warning,
+            kind: "memory".into(),
+            label,
+            detail: Some(format!(
+                "Session move is allowed, but shared OX Memory notes will not be sent because memory sharing is disabled on {}.",
+                dest.name
+            )),
+        });
+    }
+
+    // 7. Sensitivity policy check
     if target_route.runtime == Runtime::Antigravity && withheld_sensitive_memories > 0 {
         checks.push(PortablePreflightCheck {
             status: PreflightStatus::Warning,
@@ -809,6 +1012,8 @@ mod tests {
             name: "build-server".into(),
             online: true,
             supports_move: true,
+            supports_portable_task: true,
+            may_sync_memory: true,
             has_project: true,
             os: Some("linux".into()),
             routes: vec![Route::CODEX_SUBSCRIPTION],
@@ -888,6 +1093,8 @@ mod tests {
             name: "mac-mini".into(),
             online: true,
             supports_move: true,
+            supports_portable_task: true,
+            may_sync_memory: true,
             has_project: true,
             os: Some("macos".into()),
             routes: vec![Route::CODEX_SUBSCRIPTION],
@@ -911,6 +1118,69 @@ mod tests {
                     && c.label.contains("unknown/unverified")
             }),
             "macOS without capability evidence must report unknown/unverified, got: {mac_checks:?}"
+        );
+    }
+
+    #[test]
+    fn legacy_preflight_response_omitting_routes_known_defaults_to_unverified_even_with_matching_route()
+     {
+        let raw = serde_json::json!({
+            "thread": "t-legacy",
+            "destination_host": "legacy-host",
+            "summary": {
+                "title": "Legacy Check",
+                "objective": "Verify route evidence",
+                "carried_items": 1,
+                "total_items": 1,
+                "context_chip_count": 0,
+                "queued_prompt_count": 0,
+                "dirty_files": 0,
+                "additions": 0,
+                "deletions": 0,
+                "active_workers": 0,
+                "completed_workers": 0,
+                "included_memories": 0,
+                "withheld_sensitive_memories": 0
+            },
+            "destinations": [{
+                "id": "legacy-host",
+                "name": "Legacy Studio",
+                "online": true,
+                "supports_move": true,
+                "has_project": true,
+                "routes": [Route::CODEX_SUBSCRIPTION]
+            }],
+            "can_continue": true
+        });
+        let parsed: PortableTaskPreflight = serde_json::from_value(raw).unwrap();
+        let dest = &parsed.destinations[0];
+        assert!(
+            !dest.routes_known,
+            "missing routes_known from legacy response must deserialize to false"
+        );
+        let block = destination_move_block_reason(dest, &Route::CODEX_SUBSCRIPTION);
+        assert!(
+            block
+                .as_deref()
+                .is_some_and(|msg| msg.contains("unverified")),
+            "expected unverified route block reason, got {block:?}"
+        );
+        let (checks, can_continue) = evaluate_portable_preflight(
+            Some(dest),
+            &Route::CODEX_SUBSCRIPTION,
+            0,
+            true,
+            0,
+            &BTreeSet::new(),
+        );
+        assert!(!can_continue);
+        assert!(
+            checks.iter().any(|c| {
+                c.status == PreflightStatus::Blocked
+                    && c.kind == "runtime"
+                    && c.label.contains("route inventory unverified")
+            }),
+            "expected unverified runtime check, got: {checks:?}"
         );
     }
 }

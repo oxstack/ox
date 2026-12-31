@@ -142,13 +142,55 @@ fn preserve_omitted_fields_from_local(newer: &mut MemoryEntry, local: &MemoryEnt
     }
 }
 
-/// Converge provenance and `extra` fields when two peers exchange the exact same LWW revision
-/// `(updated_at_ms, source_host, deleted)` after one of them merged a legacy peer edit.
+/// Converge provenance, `cleared_provenance` tombstones, and `extra` fields when two peers
+/// exchange the exact same LWW revision `(updated_at_ms, source_host, deleted)` after one of them
+/// merged a legacy peer edit.
+///
+/// Incoming `cleared_provenance` markers are merged into `local` BEFORE enriching `None` fields
+/// so an explicit clear marker always wins over an un-cleared preserved value at equal revision
+/// and all peers converge deterministically regardless of merge order.
 fn enrich_equal_revision_from_remote(local: &mut MemoryEntry, remote: &MemoryEntry) -> bool {
     if local.deleted || remote.deleted {
         return false;
     }
     let mut changed = false;
+    for tag in &remote.cleared_provenance {
+        if !KNOWN_CLEARED_PROVENANCE_TAGS.contains(&tag.as_str()) {
+            continue;
+        }
+        if local.cleared_provenance.insert(tag.clone()) {
+            changed = true;
+        }
+        match tag.as_str() {
+            "source_run" => {
+                if local.source_run.take().is_some() {
+                    changed = true;
+                }
+            }
+            "verified" => {
+                if local.verified_at.take().is_some() {
+                    changed = true;
+                }
+                if local.verified_host.take().is_some() {
+                    changed = true;
+                }
+            }
+            "applies_to_capability" => {
+                if local.applies_to_capability.take().is_some() {
+                    changed = true;
+                }
+            }
+            "stale" => {
+                if local.stale_reason.take().is_some() {
+                    changed = true;
+                }
+                if local.stale_since.take().is_some() {
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
     if local.source_run.is_none()
         && !local.cleared_provenance.contains("source_run")
         && remote.source_run.is_some()
@@ -1039,6 +1081,7 @@ impl MemoryStore {
             if sanitized.deleted {
                 sanitized.scrub_for_tombstone();
             } else {
+                sanitized.tags = normalize_tags(&sanitized.tags);
                 normalize_entry_provenance(&mut sanitized);
             }
             if let Some(&idx) = by_id.get(&sanitized.id) {
@@ -1147,6 +1190,7 @@ impl MemoryStore {
             if sanitized.deleted {
                 sanitized.scrub_for_tombstone();
             } else {
+                sanitized.tags = normalize_tags(&sanitized.tags);
                 normalize_entry_provenance(&mut sanitized);
             }
             if let Some(&idx) = by_id.get(&sanitized.id) {
@@ -1209,6 +1253,17 @@ impl MemoryStore {
     fn snapshot_entries(&self) -> Result<Vec<MemoryEntry>, MemoryError> {
         let _lock = self.lock_shared()?;
         Ok(self.read_unlocked()?.entries)
+    }
+
+    /// Return the persisted [`Scope`] of any entry (live or tombstoned) matching `id`.
+    pub fn scope_of(&self, id: &str) -> Result<Option<Scope>, MemoryError> {
+        let _lock = self.lock_shared()?;
+        Ok(self
+            .read_unlocked()?
+            .entries
+            .into_iter()
+            .find(|e| e.id == id)
+            .map(|e| e.scope))
     }
 
     fn lock_path(&self) -> PathBuf {
@@ -1888,5 +1943,190 @@ mod tests {
         assert_eq!(forgotten.source_run, None);
         assert_eq!(forgotten.applies_to_capability, None);
         assert_eq!(forgotten.verified_at, None);
+    }
+
+    #[test]
+    fn equal_revision_merges_propagate_cleared_provenance_and_converge_across_three_peers() {
+        // Scenario:
+        // - Base entry `m-eq` starts with `source_run`, `verified_at`/`verified_host`,
+        //   `applies_to_capability`, and `stale_reason`/`stale_since`.
+        // - Peer A holds that pre-clear revision (`R0`).
+        // - Peer B holds a later modern clear (`R1`) that explicitly cleared `verified` and
+        //   `applies_to_capability` (recording `"verified"` and `"applies_to_capability"` in
+        //   `cleared_provenance`), while keeping `source_run = Some("turn-1")`.
+        // - Legacy peer L (which omits provenance fields and `cleared_provenance`) edits text
+        //   at newer revision `R2 = (2000, "legacy-host")`.
+        // - Peer A merges `R2` (preserving `verified` + `applies_to_capability` + `source_run` + `stale`),
+        //   Peer B merges `R2` (preserving `cleared_provenance = {"verified", "applies_to_capability"}` + `source_run`),
+        //   and Peer C receives `R2` directly from Legacy peer L (no provenance or clear markers yet).
+        let setup_three_peers = |dir: &Path| {
+            let store_a = MemoryStore::open(dir.join("peer-a.json"));
+            let store_b = MemoryStore::open(dir.join("peer-b.json"));
+            let store_c = MemoryStore::open(dir.join("peer-c.json"));
+
+            let mut r0 = MemoryEntry {
+                id: "m-eq".into(),
+                scope: Scope::Project("github.com/oxstack/ox".into()),
+                kind: Kind::Fact,
+                sensitivity: Sensitivity::Private,
+                text: "Initial note".into(),
+                tags: vec!["ci".into()],
+                pin: true,
+                created_at_ms: 1000,
+                updated_at_ms: 1000,
+                source_host: "host-a".into(),
+                seq: 1,
+                deleted: false,
+                source_run: Some("turn-1".into()),
+                verified_at: Some(1_700_000_000),
+                verified_host: Some("mac-a".into()),
+                applies_to_capability: Some("ios-simulator".into()),
+                stale_reason: Some("Simulator check pending".into()),
+                stale_since: Some(1_700_000_100),
+                cleared_provenance: BTreeSet::new(),
+                extra: BTreeMap::from([("extra_a".into(), serde_json::json!("from-a"))]),
+            };
+            store_a.merge_remote(std::slice::from_ref(&r0)).unwrap();
+
+            r0.updated_at_ms = 1500;
+            r0.source_host = "host-b".into();
+            r0.stale_reason = None;
+            r0.stale_since = None;
+            r0.clear_provenance_fields(&["verified", "applies_to_capability"]);
+            r0.extra = BTreeMap::from([("extra_b".into(), serde_json::json!("from-b"))]);
+            store_b.merge_remote(&[r0]).unwrap();
+
+            let legacy_r2 = MemoryEntry {
+                id: "m-eq".into(),
+                scope: Scope::Project("github.com/oxstack/ox".into()),
+                kind: Kind::Fact,
+                sensitivity: Sensitivity::Private,
+                text: "Edited by legacy release".into(),
+                tags: vec!["ci".into()],
+                pin: true,
+                created_at_ms: 1000,
+                updated_at_ms: 2000,
+                source_host: "legacy-host".into(),
+                seq: 1,
+                deleted: false,
+                ..Default::default()
+            };
+            store_a
+                .merge_remote(std::slice::from_ref(&legacy_r2))
+                .unwrap();
+            store_b
+                .merge_remote(std::slice::from_ref(&legacy_r2))
+                .unwrap();
+            store_c.merge_remote(&[legacy_r2]).unwrap();
+
+            (store_a, store_b, store_c)
+        };
+
+        let read_entry = |path: PathBuf| -> MemoryEntry {
+            // Re-open from disk to prove serialization and reload preserve exact state!
+            let reopened = MemoryStore::open(path);
+            let (mut entries, _) = reopened.export_peer_since(0).unwrap();
+            assert_eq!(entries.len(), 1);
+            let mut e = entries.pop().unwrap();
+            e.seq = 0;
+            e
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Order 1: A -> B -> C, then C -> A (and A -> B again to verify cleared values cannot resurrect!)
+        let dir_abc = tmp.path().join("abc");
+        fs::create_dir_all(&dir_abc).unwrap();
+        let (a1, b1, c1) = setup_three_peers(&dir_abc);
+        let (from_a, _) = a1.export_peer_since(0).unwrap();
+        assert_eq!(
+            from_a[0].applies_to_capability.as_deref(),
+            Some("ios-simulator")
+        );
+        assert_eq!(from_a[0].verified_at, Some(1_700_000_000));
+
+        // A -> B: B already holds clear markers for `verified` and `applies_to_capability`,
+        // so B must keep them cleared while enriching un-cleared `stale` and `extra_a`.
+        b1.merge_remote(&from_a).unwrap();
+        let (from_b, _) = b1.export_peer_since(0).unwrap();
+        c1.merge_remote(&from_b).unwrap();
+        let (from_c, _) = c1.export_peer_since(0).unwrap();
+        a1.merge_remote(&from_c).unwrap();
+        // Re-merging A's old pre-sync snapshot into C or B must NEVER resurrect cleared provenance!
+        c1.merge_remote(&from_a).unwrap();
+        b1.merge_remote(&from_a).unwrap();
+
+        let final_a1 = read_entry(dir_abc.join("peer-a.json"));
+        let final_b1 = read_entry(dir_abc.join("peer-b.json"));
+        let final_c1 = read_entry(dir_abc.join("peer-c.json"));
+        assert_eq!(final_a1, final_b1);
+        assert_eq!(final_b1, final_c1);
+        assert_eq!(final_a1.verified_at, None);
+        assert_eq!(final_a1.verified_host, None);
+        assert_eq!(final_a1.applies_to_capability, None);
+        assert!(final_a1.cleared_provenance.contains("verified"));
+        assert!(
+            final_a1
+                .cleared_provenance
+                .contains("applies_to_capability")
+        );
+        assert_eq!(final_a1.source_run.as_deref(), Some("turn-1"));
+        assert_eq!(
+            final_a1.stale_reason.as_deref(),
+            Some("Simulator check pending")
+        );
+        assert_eq!(
+            final_a1.extra.get("extra_a"),
+            Some(&serde_json::json!("from-a"))
+        );
+        assert_eq!(
+            final_a1.extra.get("extra_b"),
+            Some(&serde_json::json!("from-b"))
+        );
+
+        // Order 2: Reverse order C -> B -> A, and A -> C before B -> C (proving C clears
+        // values previously enriched from A when B's equal-revision clear marker arrives!).
+        let dir_cba = tmp.path().join("cba");
+        fs::create_dir_all(&dir_cba).unwrap();
+        let (a2, b2, c2) = setup_three_peers(&dir_cba);
+        let (init_c, _) = c2.export_peer_since(0).unwrap();
+        b2.merge_remote(&init_c).unwrap();
+        // First A -> C (C temporarily acquires A's un-cleared `verified` and `applies_to_capability`)
+        let (init_a, _) = a2.export_peer_since(0).unwrap();
+        c2.merge_remote(&init_a).unwrap();
+        assert_eq!(
+            read_entry(dir_cba.join("peer-c.json"))
+                .applies_to_capability
+                .as_deref(),
+            Some("ios-simulator")
+        );
+        // Now B -> A and C -> B -> C: B's clear markers wipe A's and C's stale preserved fields!
+        let (mid_b, _) = b2.export_peer_since(0).unwrap();
+        a2.merge_remote(&mid_b).unwrap();
+        let (after_a, _) = a2.export_peer_since(0).unwrap();
+        b2.merge_remote(&after_a).unwrap();
+        c2.merge_remote(&after_a).unwrap();
+
+        let final_a2 = read_entry(dir_cba.join("peer-a.json"));
+        let final_b2 = read_entry(dir_cba.join("peer-b.json"));
+        let final_c2 = read_entry(dir_cba.join("peer-c.json"));
+        assert_eq!(final_a2, final_b2);
+        assert_eq!(final_b2, final_c2);
+        assert_eq!(final_a2, final_a1);
+
+        // Same-host rolling generation absorption (`absorb_generation_store`) must converge
+        // identically in both directions (`A.absorb(&B)` and `B.absorb(&A)`).
+        let dir_gen1 = tmp.path().join("gen1");
+        let dir_gen2 = tmp.path().join("gen2");
+        fs::create_dir_all(&dir_gen1).unwrap();
+        fs::create_dir_all(&dir_gen2).unwrap();
+        let (ga1, gb1, _) = setup_three_peers(&dir_gen1);
+        let (ga2, gb2, _) = setup_three_peers(&dir_gen2);
+        ga1.absorb_generation_store(&gb1).unwrap();
+        gb2.absorb_generation_store(&ga2).unwrap();
+        let absorbed_ab = read_entry(dir_gen1.join("peer-a.json"));
+        let absorbed_ba = read_entry(dir_gen2.join("peer-b.json"));
+        assert_eq!(absorbed_ab, absorbed_ba);
+        assert_eq!(absorbed_ab, final_a1);
     }
 }
