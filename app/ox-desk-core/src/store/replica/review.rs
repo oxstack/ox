@@ -95,6 +95,9 @@ impl Store {
             .collect::<Vec<_>>();
         models.sort();
         for route in routes {
+            if !crate::side_chat::valid_route(&route, true) {
+                continue;
+            }
             choices.push((route.clone(), None));
             if route == self.profile.route && !route.is_api() {
                 choices.extend(models.iter().map(|m| (route.clone(), Some(m.clone()))))

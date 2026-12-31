@@ -2634,6 +2634,19 @@ fn doctor_multi_vendor(
             return;
         }
     };
+    if crate::provider::CodeoxConfig::host_only(document.as_table()) {
+        match crate::acp_profiles::parse_from_document(&document) {
+            Ok(profiles) => report.pass(
+                None,
+                format!(
+                    "config: codeox.toml parses and validates ({} ACP profile(s), 0 API providers)",
+                    profiles.len()
+                ),
+            ),
+            Err(error) => report.error(None, error),
+        }
+        return;
+    }
     let Some(providers) = document.get("providers") else {
         report.suggest("ox doctor --fix");
         report.error(None, "codeox.toml needs a [providers.<name>] table");

@@ -2,6 +2,7 @@
 use crate::codex::frame::Frame;
 use std::io;
 
+pub mod acp;
 pub mod antigravity;
 pub mod claude;
 pub mod codex;

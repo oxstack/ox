@@ -113,6 +113,8 @@ pub struct Route {
     pub billing: Billing,
 }
 
+pub const ACP_ROUTE_PREFIX: &str = "acp:";
+
 /// The provider prefix identifies the account billed by an OX API model.
 pub fn same_api_provider(active: &str, model: &str) -> bool {
     active == model
@@ -135,11 +137,34 @@ impl Route {
         }
     }
 
+    pub fn acp_profile(name: impl AsRef<str>) -> Self {
+        Self {
+            runtime: Runtime::Antigravity,
+            billing: Billing::Api(format!("{ACP_ROUTE_PREFIX}{}", name.as_ref())),
+        }
+    }
+
+    pub fn acp_profile_name(&self) -> Option<&str> {
+        match (&self.billing, self.runtime) {
+            (Billing::Api(tag), Runtime::Antigravity) => tag
+                .strip_prefix(ACP_ROUTE_PREFIX)
+                .filter(|name| crate::links::acp::validate_profile_name(name).is_ok()),
+            _ => None,
+        }
+    }
+
+    pub fn is_acp_profile(&self) -> bool {
+        self.acp_profile_name().is_some()
+    }
+
     pub fn is_api(&self) -> bool {
-        matches!(self.billing, Billing::Api(_))
+        matches!(self.billing, Billing::Api(_)) && !self.is_acp_profile()
     }
 
     pub fn label(&self) -> String {
+        if let Some(profile) = self.acp_profile_name() {
+            return format!("ACP · {profile}");
+        }
         match (&self.billing, self.runtime) {
             (Billing::Subscription, Runtime::Codex) => "ChatGPT subscription".into(),
             (Billing::Subscription, Runtime::Claude) => "Claude subscription".into(),

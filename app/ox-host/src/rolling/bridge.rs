@@ -47,7 +47,7 @@ pub(super) enum Event {
     Selection,
     /// Greet the selected engine again after it was unreachable.
     Retry,
-    Request(Vec<u8>),
+    Request(ox_desk_core::asks::ZeroizingBytes),
     Reply(Peer, Vec<u8>),
     Closed(Peer),
 }
@@ -245,7 +245,9 @@ struct Connection {
 
 pub(super) fn serve(pool: Arc<Pool>, streams: Streams) -> io::Result<()> {
     let (tx, rx) = mpsc::sync_channel(8);
-    reader(&streams.public, tx.clone(), Peer::Public, Event::Request)?;
+    reader(&streams.public, tx.clone(), Peer::Public, |r| {
+        Event::Request(ox_desk_core::asks::ZeroizingBytes(r))
+    })?;
     reader(&streams.local, tx.clone(), Peer::Local, |r| {
         Event::Reply(Peer::Local, r)
     })?;
@@ -514,7 +516,7 @@ impl Connection {
         Ok(())
     }
 
-    fn request(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+    fn request(&mut self, bytes: ox_desk_core::asks::ZeroizingBytes) -> io::Result<()> {
         if matches!(self.mode, Mode::Remote) {
             return write_raw(self.streams.remote.as_mut().unwrap(), &bytes);
         }
@@ -636,7 +638,9 @@ impl Connection {
             }
             _ if remote => Ok(()),
             _ => {
-                // Hello includes the catalog and can fill a whole bounded frame.
+                // Always parse the initial `Server::Hello` even when the catalog or host
+                // inventory exceeds 64 KiB so `hello_seen(Primary)` never stays stuck `false`.
+                // Once greeted, only small frames (`Opened`) are parsed and snapshots pass raw.
                 if (!self.views.hello_seen(Slot::Primary)
                     || (self.pool.tracking() && bytes.len() <= 64 * 1024))
                     && let Ok(frame) = serde_json::from_slice::<Server>(&bytes)
@@ -726,7 +730,8 @@ fn unsupported_action(
             action: Action::Checkpoint(..)
                 | Action::ReadGitDiff(_, wire::GitDiffScope::Checkpoint { .. }),
             ..
-        }
+        } | Client::SubmitSecret { .. }
+            | Client::DeclineSecret { .. }
     ) || matches!(request, Client::Act { id, .. } if id.starts_with("outbox-"));
     if !views.hello_seen(slot) {
         return if needs_hello {
@@ -775,6 +780,14 @@ fn unsupported_action(
         return Some(Route::Refuse(Box::new(Server::Error {
             id: Some(id.clone()),
             message: "Update the owning host to use turn checkpoints.".into(),
+        })));
+    }
+    if let Client::SubmitSecret { id, .. } | Client::DeclineSecret { id, .. } = request
+        && !views.supports(slot, wire::SECRET_REQUEST_CAPABILITY)
+    {
+        return Some(Route::Refuse(Box::new(Server::Error {
+            id: Some(id.clone()),
+            message: "Update the owning host to answer secret requests.".into(),
         })));
     }
     None
@@ -974,6 +987,34 @@ fn owner(pool: &Pool, new: Slot, request: &mut Client) -> io::Result<Option<Slot
             id,
             approval.as_deref(),
         )?,
+        Client::SubmitSecret {
+            scope,
+            request,
+            approval,
+            ..
+        }
+        | Client::DeclineSecret {
+            scope,
+            request,
+            approval,
+            ..
+        } => {
+            let scope = canonical(scope)?;
+            if primary_only(&scope) {
+                Slot::Primary
+            } else {
+                match pool.owners.owner(&scope, "approval", approval)? {
+                    Some(Slot::Secondary) => match views::native_id(request) {
+                        Some(native) => {
+                            *request = native;
+                            Slot::Secondary
+                        }
+                        None => Slot::Primary,
+                    },
+                    _ => Slot::Primary,
+                }
+            }
+        }
         Client::ReadLiveActivity { scope, thread }
         | Client::TerminalPreview { scope, thread, .. } => pool
             .owners
@@ -1038,6 +1079,8 @@ fn owner(pool: &Pool, new: Slot, request: &mut Client) -> io::Result<Option<Slot
 fn refusal(request: &Client) -> Option<Box<Server>> {
     let id = match request {
         Client::Act { id, .. }
+        | Client::SubmitSecret { id, .. }
+        | Client::DeclineSecret { id, .. }
         | Client::RunProjectAction { id, .. }
         | Client::ApproveRepoHook { id, .. }
         | Client::SearchTranscripts { id, .. } => {
@@ -1260,5 +1303,126 @@ fn destination(
         pool.owners.bind(scope, "request", id, preferred)
     } else {
         Ok(preferred)
+    }
+}
+
+#[cfg(test)]
+mod large_hello_tests {
+    use super::*;
+    use ox_desk_core::{
+        asks::SecretString,
+        runtime::{RequestId, Route as RuntimeRoute},
+    };
+    use std::path::PathBuf;
+
+    #[test]
+    fn primary_hello_over_64kib_still_records_capabilities_and_admits_secret_submissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("host.sock");
+        let pool = Arc::new(Pool {
+            state: dir.path().to_path_buf(),
+            socket_dir: dir.path().to_path_buf(),
+            local: dir.path().join("gen-a"),
+            selected: std::sync::Mutex::new(None),
+            transition: std::sync::Mutex::new(()),
+            listeners: std::sync::Mutex::new(Vec::new()),
+            owners: ownership::Ownership::open(dir.path()).unwrap(),
+            bridges: std::sync::atomic::AtomicUsize::new(0),
+            public: socket_path,
+            ranges: std::sync::Mutex::new(std::collections::HashMap::new()),
+            switching: std::sync::atomic::AtomicBool::new(false),
+            draining: std::sync::Mutex::new(None),
+            resumable: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        });
+        let (mut client_pub, bridge_pub) = UnixStream::pair().unwrap();
+        let (mut engine_local, bridge_local) = UnixStream::pair().unwrap();
+        client_pub
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        engine_local
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        let bridge_pool = Arc::clone(&pool);
+        let handle = thread::spawn(move || {
+            serve(
+                bridge_pool,
+                Streams {
+                    public: bridge_pub,
+                    local: bridge_local,
+                    remote: None,
+                },
+            )
+        });
+
+        // 1. Client sends Hello; Primary replies with an >80 KiB `Server::Hello` advertising `secret_request`.
+        write_frame(
+            &mut client_pub,
+            &Client::Hello {
+                version: wire::VERSION,
+            },
+        )
+        .unwrap();
+        let mut local_reader = BufReader::new(engine_local.try_clone().unwrap());
+        let first_req: Client =
+            serde_json::from_slice(&read_line(&mut local_reader).unwrap()).unwrap();
+        assert!(matches!(first_req, Client::Hello { .. }));
+
+        let big_projects: Vec<PathBuf> = (0..1800)
+            .map(|idx| {
+                PathBuf::from(format!(
+                    "/srv/large-fleet-inventory/workspace-project-{idx:04}"
+                ))
+            })
+            .collect();
+        let large_hello = Server::Hello {
+            version: wire::VERSION,
+            host: None,
+            projects: big_projects,
+            routes: vec![RuntimeRoute::CODEX_SUBSCRIPTION],
+            capabilities: vec![
+                wire::CLIENT_CAPABILITIES.into(),
+                wire::SECRET_REQUEST_CAPABILITY.into(),
+            ],
+        };
+        let hello_bytes = serde_json::to_vec(&large_hello).unwrap();
+        assert!(
+            hello_bytes.len() > 64 * 1024,
+            "expected >64 KiB Server::Hello, got {} B",
+            hello_bytes.len()
+        );
+        write_frame(&mut engine_local, &large_hello).unwrap();
+
+        let mut pub_reader = BufReader::new(client_pub.try_clone().unwrap());
+        let forwarded_hello: Server =
+            serde_json::from_slice(&read_line(&mut pub_reader).unwrap()).unwrap();
+        assert!(matches!(forwarded_hello, Server::Hello { .. }));
+
+        // 2. Client immediately sends `Client::SubmitSecret`: because the >64 KiB `Server::Hello`
+        // was parsed, `hello_seen(Primary)` is `true` and `secret_request` is recognized!
+        let scope = Scope {
+            project: dir.path().to_path_buf(),
+            route: RuntimeRoute::CODEX_SUBSCRIPTION,
+        };
+        write_frame(
+            &mut client_pub,
+            &Client::SubmitSecret {
+                id: "sec-req-1".into(),
+                scope,
+                request: RequestId::Text("ox-secret-1".into()),
+                approval: "tok-1".into(),
+                secret: SecretString::new("sk_bridge_zeroized_test"),
+            },
+        )
+        .unwrap();
+        let forwarded_submit: Client =
+            serde_json::from_slice(&read_line(&mut local_reader).unwrap()).unwrap();
+        assert!(matches!(forwarded_submit, Client::SubmitSecret { id, .. } if id == "sec-req-1"));
+
+        drop(pub_reader);
+        drop(local_reader);
+        drop(client_pub);
+        drop(engine_local);
+        let _ = handle.join();
     }
 }

@@ -284,6 +284,7 @@ mod tests {
                     questions: Vec::new(),
                     held_for_parent: false,
                     lock_screen: None,
+                    secret: None,
                 }],
                 transcripts: Default::default(),
                 detail: serde_json::Value::Null,

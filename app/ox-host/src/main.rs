@@ -1,3 +1,5 @@
+#[path = "../../../src/acp_profiles.rs"]
+mod acp_profiles;
 mod action_journal;
 mod attachments;
 mod claude_processes;

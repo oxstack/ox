@@ -579,6 +579,16 @@ pub enum ParentCall {
         #[cfg_attr(feature = "schema", schemars(with = "serde_json::Value"))]
         request: serde_json::Value,
     },
+    /// Prompt the human operator on Desktop or Mobile for a masked secret stored in
+    /// an owner-only `0600` temporary file on the host, never entering model context.
+    RequestSecret {
+        label: String,
+        purpose: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        env_var: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_seconds: Option<u64>,
+    },
     /// Sent by a terminal gateway, never by the agent: the gateway observed its
     /// own native session. The host records it once on the launch's workers so
     /// a later resume of that session can reach them.

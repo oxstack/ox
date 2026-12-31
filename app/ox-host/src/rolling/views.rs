@@ -1158,6 +1158,7 @@ impl Views {
                     ox_desk_core::host_protocol::SIDE_CHAT_CAPABILITY,
                     ox_desk_core::host_protocol::REVIEW_GUIDE_CAPABILITY,
                     ox_desk_core::host_protocol::OUTBOX_DEDUPE,
+                    ox_desk_core::host_protocol::SECRET_REQUEST_CAPABILITY,
                 ] {
                     if self.supports(Slot::Secondary, cap) && !capabilities.iter().any(|c| c == cap)
                     {

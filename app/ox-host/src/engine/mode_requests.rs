@@ -260,6 +260,7 @@ impl Engine {
             questions: vec![],
             held_for_parent: false,
             lock_screen: None,
+            secret: None,
         };
         self.mode_requests.insert(
             job,

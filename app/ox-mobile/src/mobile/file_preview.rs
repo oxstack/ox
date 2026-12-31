@@ -30,6 +30,53 @@ impl Mobile {
         }
     }
 
+    fn can_attach_preview_screenshot(&self) -> bool {
+        let Some(store) = self.store() else {
+            return false;
+        };
+        let owner = self.owner();
+        store.can_stage_draft_attachment(owner)
+            && (store.replica_can_attach_image(owner) || store.replica_can_attach_file(owner))
+            && crate::image_attachments::remaining(store.draft_images(owner)) > 0
+    }
+
+    fn attach_preview_screenshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((bytes, file_name)) = self.file_preview.current().and_then(|preview| {
+            let LoadState::Image(png) = &preview.state else {
+                return None;
+            };
+            Some((png.bytes.clone(), preview.link.file_name()))
+        }) else {
+            return;
+        };
+        let owner = self.owner().map(str::to_owned);
+        let result = match self.store_mut() {
+            Some(store) => crate::file_preview::attach_preview_png_to_store(
+                store,
+                owner.as_deref(),
+                &bytes,
+                &file_name,
+            ),
+            None => Err("Open a conversation before attaching a screenshot."),
+        };
+        match result {
+            Ok(image) => {
+                if let Some(storage) = &self.draft_storage {
+                    storage.stage(&image);
+                }
+                self.flush_drafts();
+                self.schedule_draft_save(window, cx);
+                arcade::haptics::trigger(arcade::haptics::Haptic::Success);
+                self.close_file_preview(cx);
+                self.refresh_conversation(window, cx);
+                cx.notify();
+            }
+            Err(message) => {
+                self.failure(std::io::Error::other(message), cx);
+            }
+        }
+    }
+
     pub(super) fn activate_markdown_link(
         &mut self,
         href: &str,
@@ -311,6 +358,17 @@ impl Mobile {
             )),
             LoadState::Image(png) => {
                 let (width, height) = png.dimensions;
+                let can_attach = self.can_attach_preview_screenshot();
+                let attach_base =
+                    button("file-preview-attach-screenshot", "Attach screenshot").w_full();
+                let attach_btn = if can_attach {
+                    arcade::primary_keycap(attach_base, p)
+                } else {
+                    arcade::disabled_keycap(attach_base, p).disabled(true)
+                }
+                .on_click(cx.listener(|app, _, window, cx| {
+                    app.attach_preview_screenshot(window, cx);
+                }));
                 card.child(
                     column()
                         .items_start()
@@ -324,7 +382,8 @@ impl Mobile {
                         .child(div().text_xs().text_color(rgb(p.muted)).child(format!(
                             "{width} × {height} pixels · {}",
                             format_bytes(png.total_bytes)
-                        ))),
+                        )))
+                        .child(attach_btn),
                 )
             }
             LoadState::Loaded(file) if file.is_binary => card.child(arcade::banner(

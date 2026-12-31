@@ -24,7 +24,8 @@ class PullRequestLanes(unittest.TestCase):
 
     def test_native_code_and_its_fixtures_get_native_tests(self):
         for path in ("app/ox-host/src/engine.rs", "src/workers/jobs.rs",
-                     "app/ox-desk-core/tests/fixtures/claude-link.sh"):
+                     "app/ox-desk-core/tests/fixtures/claude-link.sh",
+                     "evals/test_evals.py"):
             with self.subTest(path=path):
                 flags = lanes([path], False)
                 self.assertTrue(flags["native"])

@@ -20,6 +20,7 @@ pub(super) struct SessionOptions {
     legacy_modes: Option<Selector>,
     legacy_models: Option<Selector>,
     commands: Option<Arc<BTreeMap<String, String>>>,
+    mode_updates: u64,
 }
 
 struct Selector {
@@ -102,21 +103,36 @@ fn native_access(id: &str) -> Option<Access> {
         "auto" => Access::Auto,
         "plan" => Access::Plan,
         "accept-edits" | "acceptEdits" | "accept_edits" => Access::AcceptEdits,
+        "yolo"
+        | "bypass"
+        | "bypass-permissions"
+        | "bypassPermissions"
+        | "bypass_permissions"
+        | "dangerously-skip-permissions"
+        | "dangerouslySkipPermissions"
+        | "dangerously_skip_permissions" => Access::Yolo,
         _ => return None,
     })
 }
 
 impl SessionOptions {
+    pub(super) fn mode_updates(&self) -> u64 {
+        self.mode_updates
+    }
+
     pub(super) fn apply(&mut self, response: &Value) {
+        let mut touched_mode = false;
         if let Some(options) = response["configOptions"].as_array() {
             // The response always carries the entire set, including unrelated options.
             self.modes = select_config(options, "mode");
             self.models = select_config(options, "model");
             self.efforts = select_config(options, "thought_level");
+            touched_mode = true;
         }
         if let Some(modes) = response.get("modes") {
             self.legacy_modes =
                 Selector::from_legacy(modes, "currentModeId", "availableModes", "id");
+            touched_mode = true;
         }
         if let Some(models) = response.get("models") {
             self.legacy_models =
@@ -129,6 +145,10 @@ impl SessionOptions {
             {
                 modes.current = id.to_owned();
             }
+            touched_mode = true;
+        }
+        if touched_mode {
+            self.mode_updates = self.mode_updates.saturating_add(1);
         }
         if let Some(id) = response["currentModelId"].as_str() {
             for models in [&mut self.models, &mut self.legacy_models]
@@ -1232,5 +1252,58 @@ mod tests {
         );
         assert_eq!(options.capabilities().model, "gemini-4-neon");
         assert_eq!(options.effort().as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn bypass_and_yolo_mode_ids_map_to_access_yolo_in_config_and_legacy_modes() {
+        for mode_id in [
+            "yolo",
+            "bypass",
+            "bypass-permissions",
+            "bypassPermissions",
+            "bypass_permissions",
+            "dangerously-skip-permissions",
+        ] {
+            let mut legacy = SessionOptions::default();
+            legacy.apply(&json!({
+                "modes": {
+                    "currentModeId": "default",
+                    "availableModes": [{"id": "default"}, {"id": mode_id}]
+                }
+            }));
+            assert_eq!(legacy.access(), Some(Access::Default));
+            assert_eq!(legacy.available_access(), [Access::Default, Access::Yolo]);
+            assert_eq!(
+                legacy.set_access("s", Access::Yolo),
+                Some((
+                    "session/set_mode",
+                    json!({"sessionId": "s", "modeId": mode_id}),
+                ))
+            );
+            legacy.confirm_legacy_access(Access::Yolo);
+            assert_eq!(legacy.access(), Some(Access::Yolo));
+
+            let mut config = SessionOptions::default();
+            config.apply(&json!({
+                "configOptions": [{
+                    "type": "select",
+                    "id": "mode",
+                    "category": "mode",
+                    "currentValue": mode_id,
+                    "options": [
+                        {"value": "default", "name": "Default"},
+                        {"value": mode_id, "name": "Bypass"}
+                    ]
+                }]
+            }));
+            assert_eq!(config.access(), Some(Access::Yolo));
+            assert_eq!(
+                config.set_access("s", Access::Yolo),
+                Some((
+                    "session/set_config_option",
+                    json!({"sessionId": "s", "configId": "mode", "value": mode_id}),
+                ))
+            );
+        }
     }
 }

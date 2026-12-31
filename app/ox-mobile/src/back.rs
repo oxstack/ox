@@ -5,15 +5,16 @@
 /// The layers that can cover the screen itself.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Layers {
-    pub(crate) review_sheet: bool,
     pub(crate) cabinet: bool,
+    pub(crate) review_sheet: bool,
     pub(crate) planner_sheet: bool,
     pub(crate) portable_task_sheet: bool,
     pub(crate) session_actions: bool,
     pub(crate) access_picker: bool,
     pub(crate) file_preview: bool,
-    pub(crate) composer: bool,
     pub(crate) conversation_tools: bool,
+    pub(crate) composer: bool,
+    pub(crate) secret_request: bool,
     /// Home's expanded More row.
     pub(crate) home_actions: bool,
     pub(crate) hook_approval: bool,
@@ -32,15 +33,16 @@ pub(crate) enum Step {
     /// A request owns this screen, or an edit is open: Back stays in the app
     /// and changes nothing.
     Held,
-    ReviewSheet,
     Cabinet,
+    ReviewSheet,
     PlannerSheet,
     PortableTaskSheet,
     SessionActions,
     AccessPicker,
     FilePreview,
-    Composer,
     ConversationTools,
+    Composer,
+    SecretRequest,
     HomeActions,
     HookApproval,
     ProjectSettings,
@@ -65,6 +67,7 @@ pub(crate) fn next(layers: Layers, leaves_screen: bool, held: bool) -> Option<St
         (layers.file_preview, Step::FilePreview),
         (layers.conversation_tools, Step::ConversationTools),
         (layers.composer, Step::Composer),
+        (layers.secret_request, Step::SecretRequest),
         (layers.home_actions, Step::HomeActions),
         (layers.hook_approval, Step::HookApproval),
         (layers.project_settings, Step::ProjectSettings),
@@ -193,6 +196,29 @@ mod tests {
         layers.portable_task_sheet = false;
         assert_eq!(next(layers, true, false), Some(Step::ConversationTools));
         layers.conversation_tools = false;
+        assert_eq!(next(layers, true, false), Some(Step::Screen));
+    }
+
+    #[test]
+    fn a_secret_request_sheet_closes_after_topmost_overlays_and_before_leaving_the_conversation() {
+        let mut layers = Layers {
+            cabinet: true,
+            review_sheet: true,
+            secret_request: true,
+            session_actions: true,
+            file_preview: true,
+            ..Layers::default()
+        };
+        assert_eq!(next(layers, true, false), Some(Step::Cabinet));
+        layers.cabinet = false;
+        assert_eq!(next(layers, true, false), Some(Step::ReviewSheet));
+        layers.review_sheet = false;
+        assert_eq!(next(layers, true, false), Some(Step::SessionActions));
+        layers.session_actions = false;
+        assert_eq!(next(layers, true, false), Some(Step::FilePreview));
+        layers.file_preview = false;
+        assert_eq!(next(layers, true, false), Some(Step::SecretRequest));
+        layers.secret_request = false;
         assert_eq!(next(layers, true, false), Some(Step::Screen));
     }
 }

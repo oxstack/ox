@@ -1,7 +1,7 @@
 //! Shared device protocol. Only this versioned projection crosses the host boundary.
 use crate::{
     actions::Action,
-    asks::{LockScreenDecisions, Question},
+    asks::{LockScreenDecisions, Question, SecretPrompt, SecretString},
     runtime::{RequestId, Route},
 };
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,8 @@ pub enum CheckpointOperation {
 pub const OUTBOX_DEDUPE: &str = "outbox_dedupe";
 /// Advertised both at hello and on the subscribed scope of the owning engine.
 pub const PROMPT_QUEUE_CAPABILITY: &str = "prompt_queue";
+/// Advertised at hello when the host supports `request_ox_secret` (`Client::SubmitSecret` / `Client::DeclineSecret`).
+pub const SECRET_REQUEST_CAPABILITY: &str = "secret_request";
 /// Version 13 adds an optional client declaration after the host hello.
 pub const CLIENT_CAPABILITIES_VERSION: u32 = 13;
 pub const CLIENT_CAPABILITIES: &str = "client_capabilities";
@@ -104,6 +106,9 @@ pub fn declare_capabilities(
             if caps.iter().any(|c| c == cap) {
                 declared.insert(cap.into());
             }
+        }
+        if caps.iter().any(|c| c == SECRET_REQUEST_CAPABILITY) {
+            declared.insert(SECRET_REQUEST_CAPABILITY.into());
         }
         write_frame(
             out,
@@ -294,6 +299,23 @@ pub enum Client {
         scope: Scope,
         action: Action,
         approval: Option<String>,
+    },
+    /// Provide a secret requested via `request_ox_secret` without entering transcripts,
+    /// action journals, or model context. Answered by `Server::Ack` or `Server::Error`.
+    SubmitSecret {
+        id: String,
+        scope: Scope,
+        request: RequestId,
+        approval: String,
+        secret: SecretString,
+    },
+    /// Decline a pending `request_ox_secret` ask cleanly (`{"status": "declined"}`).
+    /// Answered by `Server::Ack` or `Server::Error`.
+    DeclineSecret {
+        id: String,
+        scope: Scope,
+        request: RequestId,
+        approval: String,
     },
     /// A same-user OX gateway that the host does not run asks it to own a worker.
     WorkerLaunch {
@@ -495,7 +517,9 @@ impl Client {
             }
             Self::ReadHandoffPage { scope, .. }
             | Self::InspectHandoffTarget { scope, .. }
-            | Self::TerminalPreview { scope, .. } => Some(scope),
+            | Self::TerminalPreview { scope, .. }
+            | Self::SubmitSecret { scope, .. }
+            | Self::DeclineSecret { scope, .. } => Some(scope),
             _ => None,
         };
         scope.is_none_or(|scope| supports_route(version, &scope.route))
@@ -1676,6 +1700,9 @@ pub struct AskView {
     /// client that was not sent that thread's items can show them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<AskChange>,
+    /// Present when this ask requests a masked secret via `request_ox_secret`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<SecretPrompt>,
 }
 /// One file of the changes an approval request would apply.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2036,6 +2063,12 @@ use std::io;
 const MAX_FRAME: u64 = 64 * 1024 * 1024;
 
 pub fn write_frame(out: &mut impl std::io::Write, request: &Client) -> io::Result<()> {
+    if matches!(request, Client::SubmitSecret { .. }) {
+        let mut buf = crate::asks::ZeroizingBytes(serde_json::to_vec(request)?);
+        buf.0.push(b'\n');
+        out.write_all(&buf)?;
+        return out.flush();
+    }
     serde_json::to_writer(&mut *out, request)?;
     out.write_all(b"\n")?;
     out.flush()
@@ -2470,6 +2503,7 @@ mod project_discovery_tests {
             questions: Vec::new(),
             lock_screen: None,
             held_for_parent: false,
+            secret: None,
         };
         let old = serde_json::to_value(&view).unwrap();
         assert!(

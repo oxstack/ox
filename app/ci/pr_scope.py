@@ -75,7 +75,7 @@ def lanes(paths, full_ci):
     native_tests = (
         *build_inputs, "src/*.rs", "tests/*.rs", "app/ox-*/*.rs",
         "app/ox-*/tests/*", "app/tests/*",
-        "app/ci/*", ".github/workflows/*",
+        "app/ci/*", "evals/*", ".github/workflows/*",
     )
 
     def touched(patterns):
@@ -121,8 +121,8 @@ def delivery_channels(paths):
                               "app/ox-desk-probe/", "app/ci/", "app/tests/", "app/packaging/")) or path in (
                                   "install.sh", "app/package.sh", "app/gate.toml"):
             channels.add("dev")
-        elif path.startswith(("mobile-push-worker/", "mobile-push-relay/", "relay-gate/")):
-            continue  # Independently deployed services.
+        elif path.startswith(("mobile-push-worker/", "mobile-push-relay/", "relay-gate/", "evals/")):
+            continue  # Independently deployed services and offline eval harnesses.
         else:
             channels.update(("dev", "testflight"))
     return channels

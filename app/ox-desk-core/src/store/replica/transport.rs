@@ -94,6 +94,10 @@ impl ReplicaTransport {
         let after = self.after.clone();
         let outbox_tx = tx.clone();
         let outbox_scope = scope.clone();
+        let secret_tx = tx.clone();
+        let secret_scope = scope.clone();
+        let secret_prefix = self.request_prefix.clone();
+        let secret_serial = AtomicU64::new(0);
         let mut store = Store::remote_client(
             Profile {
                 project: scope.project.clone(),
@@ -139,6 +143,31 @@ impl ReplicaTransport {
                     approval: None,
                 })
                 .map_err(|e| io::Error::other(e.to_string()))
+        }));
+        store.remote_mut().secret_writer = Some(Box::new(move |request, approval, secret| {
+            let id = format!(
+                "{secret_prefix}-secret-{}",
+                secret_serial.fetch_add(1, Ordering::Relaxed)
+            );
+            let frame = match secret {
+                Some(secret) => Client::SubmitSecret {
+                    id: id.clone(),
+                    scope: secret_scope.clone(),
+                    request,
+                    approval,
+                    secret,
+                },
+                None => Client::DeclineSecret {
+                    id: id.clone(),
+                    scope: secret_scope.clone(),
+                    request,
+                    approval,
+                },
+            };
+            secret_tx
+                .try_send(frame)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            Ok(id)
         }));
         store.set_git_diff_scopes(self.git_diff_scopes);
         store.set_wave2_capabilities(
