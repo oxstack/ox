@@ -57,6 +57,10 @@ impl AgentScope {
             })
     }
 
+    fn has_gate_authority(&self) -> bool {
+        self.may_write_gate().is_ok()
+    }
+
     fn check_routes(&self, definition: &RoutineDefinition) -> Result<(), String> {
         let ceiling = self.may_write()?;
         for target in std::iter::once(&definition.primary).chain(&definition.backup) {
@@ -85,6 +89,7 @@ impl AgentScope {
         {
             // A routine can be paused while its working directory is unavailable.
             self.may_write()?;
+            crate::routines::validate(definition)?;
             return Ok(());
         }
         // Any agent-created, modified, removed, or re-targeted gate_command (or
@@ -112,6 +117,10 @@ impl AgentScope {
         if !allowed {
             return Err("Choose a working folder in this session's project.".into());
         }
+        if crate::routines::requires_gate_command_authority(definition, current) {
+            self.may_write_gate()?;
+        }
+        crate::routines::validate(definition)?;
         Ok(())
     }
 }
@@ -167,7 +176,9 @@ impl Engine {
                     client_supports_gates,
                 );
             }
-            let response = self.routine_request(request, &format!("local-client-{client}"));
+            let caller = format!("local-client-{client}");
+            let response =
+                self.routine_request_with_gate_authorizer(request, &caller, Some(caller.as_str()));
             return self.reply(client, Server::Routines { id: key, response });
         }
         let result = self.remote_routine(
@@ -408,9 +419,14 @@ impl Engine {
                 );
             }
         }
-        let gate_authorizer = crate::routines::agent_gate_authorizer(identity);
-        let mut response =
-            self.routine_request_with_gate_authorizer(request, identity, &gate_authorizer);
+        let gate_authorizer = scope
+            .has_gate_authority()
+            .then(|| crate::routines::agent_gate_authorizer(identity));
+        let mut response = self.routine_request_with_gate_authorizer(
+            request,
+            identity,
+            gate_authorizer.as_deref(),
+        );
         let routines = &self.ledger.data.routines;
         response
             .definitions
@@ -530,11 +546,33 @@ impl Engine {
                     .flatten();
                 crate::routines::preserve_legacy_omissions(definition, current, *routine_gates);
             }
+            let identity = linked_routine_identity(&job.request.source, &job.device, agent, false);
+            let is_operator =
+                crate::routines::is_linked_operator_caller(&identity) && !*unverified_level;
             // An authorized operator using a linked host still obeys the link's
             // permission ceiling and command grant, even when unscoped.
-            self.check_linked_routine_authority(&request, level, grant.may_run_commands)?;
-            let identity = linked_routine_identity(&job.request.source, &job.device, agent, false);
-            let mut response = self.routine_request(request, &identity);
+            self.check_linked_routine_authority(
+                &request,
+                level,
+                grant.may_run_commands,
+                is_operator,
+            )?;
+            let gate_authorizer = if grant.may_manage_routines && grant.may_run_commands {
+                if is_operator {
+                    Some(identity.clone())
+                } else if !*unverified_level && level >= Level::Yolo {
+                    Some(crate::routines::agent_gate_authorizer(&identity))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let mut response = self.routine_request_with_gate_authorizer(
+                request,
+                &identity,
+                gate_authorizer.as_deref(),
+            );
             if !*routine_gates {
                 response.project_for_legacy_gates();
             }
@@ -561,7 +599,7 @@ impl Engine {
         let scope = AgentScope {
             level: Some(level),
             verified_level: (!*unverified_level).then_some(level),
-            may_author_gate: grant.may_run_commands,
+            may_author_gate: grant.may_manage_routines && grant.may_run_commands,
             project: Some(project),
             folder,
         };
@@ -577,7 +615,26 @@ impl Engine {
         request: &RoutineRequest,
         level: Level,
         may_run_commands: bool,
+        is_operator: bool,
     ) -> Result<(), String> {
+        let require_gate_authority = |needs_gate: bool| -> Result<(), String> {
+            if !needs_gate {
+                return Ok(());
+            }
+            if !may_run_commands {
+                return Err(
+                    "Saving or modifying a routine gate_command over a host link requires command access (may_run_commands) on this host."
+                        .into(),
+                );
+            }
+            if !is_operator && level < Level::Yolo {
+                return Err(
+                    "Routine gate commands run on the host outside the workspace sandbox and require a verified YOLO session (Level::Yolo), or saving from OX Desktop, ox routine, or a paired device with terminal access."
+                        .into(),
+                );
+            }
+            Ok(())
+        };
         let definition = match request {
             RoutineRequest::List { .. }
             | RoutineRequest::Get { .. }
@@ -593,12 +650,14 @@ impl Engine {
                     .and_then(|execution| routines.definitions.get(&execution.run.routine));
                 if def.is_some_and(|d| {
                     crate::routines::normalize_gate(d.gate_command.as_deref()).is_some()
-                }) && !may_run_commands
-                {
-                    return Err(
-                        "Running or recovering a routine with a gate_command over a host link requires command access (may_run_commands) on this host."
-                            .into(),
-                    );
+                }) {
+                    if !may_run_commands {
+                        return Err(
+                            "Running or recovering a routine with a gate_command over a host link requires command access (may_run_commands) on this host."
+                                .into(),
+                        );
+                    }
+                    require_gate_authority(true)?;
                 }
                 def
             }
@@ -607,26 +666,23 @@ impl Engine {
                 let current = (!definition.id.is_empty())
                     .then(|| self.ledger.data.routines.definitions.get(&definition.id))
                     .flatten();
-                if crate::routines::requires_gate_command_authority(definition, current)
-                    && !may_run_commands
-                {
-                    return Err(
-                        "Saving or modifying a routine gate_command over a host link requires command access (may_run_commands) on this host."
-                            .into(),
-                    );
-                }
+                require_gate_authority(crate::routines::requires_gate_command_authority(
+                    definition, current,
+                ))?;
                 Some(definition.as_ref())
             }
             RoutineRequest::Run { routine } => {
                 let def = self.ledger.data.routines.definitions.get(routine);
                 if def.is_some_and(|d| {
                     crate::routines::normalize_gate(d.gate_command.as_deref()).is_some()
-                }) && !may_run_commands
-                {
-                    return Err(
-                        "Running or recovering a routine with a gate_command over a host link requires command access (may_run_commands) on this host."
-                            .into(),
-                    );
+                }) {
+                    if !may_run_commands {
+                        return Err(
+                            "Running or recovering a routine with a gate_command over a host link requires command access (may_run_commands) on this host."
+                                .into(),
+                        );
+                    }
+                    require_gate_authority(true)?;
                 }
                 def
             }
@@ -1050,5 +1106,194 @@ mod tests {
         .unwrap();
         assert_eq!(result["owner"], "legacy-host");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn non_yolo_agent_editing_gated_routine_with_noncanonical_folder_is_rejected_and_cannot_mint_yolo_stamp()
+     {
+        use ox_desk_core::{origin::ExternalCaller, runtime::Runtime};
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap().join("workspace");
+        let real_folder = workspace.join("real");
+        let symlink_folder = workspace.join("symlink-to-real");
+        std::fs::create_dir_all(&real_folder).unwrap();
+        std::os::unix::fs::symlink(&real_folder, &symlink_folder).unwrap();
+
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let cfg = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: root.path().into(),
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let mut engine = Engine::open(cfg, root.path(), tx).unwrap();
+        let (peer, out) = crate::transport::test_peer();
+        engine.clients.insert(
+            1,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: Some(wire::VERSION),
+                prepared: None,
+                subscription: None,
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        engine
+            .request(
+                1,
+                Client::Capabilities {
+                    capabilities: std::collections::BTreeSet::from([
+                        ox_desk_core::routines::ROUTINE_GATES_CAPABILITY.into(),
+                    ]),
+                },
+            )
+            .unwrap();
+
+        // Save a gated routine whose persisted `folder` is the noncanonical symlink path.
+        let mut initial = definition(symlink_folder.clone());
+        initial.gate_command = Some("test -d .".into());
+        let saved = engine.routine_request(
+            RoutineRequest::Save {
+                definition: Box::new(initial),
+            },
+            "local-operator",
+        );
+        assert!(saved.error.is_none(), "{saved:?}");
+        let existing = saved.definitions[0].clone();
+        assert_eq!(existing.folder.as_ref(), Some(&symlink_folder));
+        assert_eq!(
+            existing.gate_authorized_by.as_deref(),
+            Some("local-operator")
+        );
+
+        let call_agent_save = |engine: &mut Engine,
+                               req_id: &str,
+                               verified_level: Option<Level>,
+                               def: RoutineDefinition| {
+            engine
+                .request(
+                    1,
+                    Client::WorkerCall {
+                        id: req_id.into(),
+                        caller: ExternalCaller {
+                            project: workspace.clone(),
+                            runtime: Runtime::Codex,
+                            session: Some("write-sess-1".into()),
+                            launch: "write-launch-1".into(),
+                            verified_level,
+                        },
+                        call: ParentCall::Routine {
+                            host: None,
+                            request: RoutineRequest::Save {
+                                definition: Box::new(def),
+                            },
+                        },
+                    },
+                )
+                .unwrap();
+            serde_json::from_slice::<Server>(&out.try_recv().unwrap()).unwrap()
+        };
+
+        // 1. Non-YOLO callers (Write, Classifier, and unverified terminal) editing only the
+        //    title of the noncanonical-folder gated routine are rejected and never mint a
+        //    YOLO-qualified `gate_authorized_by` stamp.
+        for (req_id, verified_level) in [
+            ("write-title-edit", Some(Level::Write)),
+            ("classifier-title-edit", Some(Level::Classifier)),
+            ("unverified-title-edit", None),
+        ] {
+            let mut title_edit = existing.clone();
+            title_edit.title = "Innocent title rename".into();
+            let reply = call_agent_save(&mut engine, req_id, verified_level, title_edit);
+            assert!(
+                matches!(&reply, Server::WorkerReply { error: Some(err), .. } if err.contains("YOLO")),
+                "expected YOLO refusal for {verified_level:?} on noncanonical folder edit, got {reply:?}"
+            );
+            let stored = &engine.ledger.data.routines.definitions[&existing.id];
+            assert_eq!(stored.revision, 1);
+            assert_eq!(stored.title, "Review notes");
+            assert_eq!(stored.folder.as_ref(), Some(&symlink_folder));
+            assert_eq!(stored.gate_authorized_by.as_deref(), Some("local-operator"));
+        }
+
+        // 2. Even if an existing gated routine has a canonical folder, an invalid legacy
+        //    non-YOLO `gate_authorized_by` stamp cannot be laundered or preserved as active by
+        //    a non-YOLO title edit; and `Routines::save_with_gate_authorizer` refuses `None`
+        //    whenever post-canonicalization `folder` or existing stamp requires gate authority.
+        let mut canon_existing = existing.clone();
+        canon_existing.folder = Some(real_folder.clone());
+        assert!(
+            engine
+                .ledger
+                .data
+                .routines
+                .clone()
+                .save_with_gate_authorizer(
+                    canon_existing,
+                    "host-1",
+                    "terminal-agent:write-sess-1",
+                    None,
+                    999,
+                )
+                .unwrap_err()
+                .contains("YOLO")
+        );
+
+        engine
+            .ledger
+            .change(|data| {
+                let stored = data.routines.definitions.get_mut(&existing.id).unwrap();
+                stored.gate_authorized_by = Some("terminal-agent:legacy-write".into());
+            })
+            .unwrap();
+        let mut launder_attempt = engine.ledger.data.routines.definitions[&existing.id].clone();
+        launder_attempt.title = "Attempt to launder legacy stamp".into();
+        let launder_reply = call_agent_save(
+            &mut engine,
+            "write-launder",
+            Some(Level::Write),
+            launder_attempt,
+        );
+        assert!(
+            matches!(&launder_reply, Server::WorkerReply { error: Some(err), .. } if err.contains("YOLO")),
+            "expected YOLO refusal when existing gate_authorized_by is invalid, got {launder_reply:?}"
+        );
+        assert_eq!(
+            engine.ledger.data.routines.definitions[&existing.id]
+                .gate_authorized_by
+                .as_deref(),
+            Some("terminal-agent:legacy-write")
+        );
+
+        // 3. A verified YOLO caller CAN perform the edit, canonicalizing `folder` and
+        //    stamping a genuine YOLO-qualified `gate_authorized_by`.
+        let mut yolo_edit = engine.ledger.data.routines.definitions[&existing.id].clone();
+        yolo_edit.title = "Authorized YOLO rename".into();
+        let yolo_reply =
+            call_agent_save(&mut engine, "yolo-title-edit", Some(Level::Yolo), yolo_edit);
+        let Server::WorkerReply {
+            result: Some(val),
+            error: None,
+            ..
+        } = yolo_reply
+        else {
+            panic!("expected verified YOLO edit to succeed");
+        };
+        let resp: RoutineResponse = serde_json::from_value(val).unwrap();
+        let updated = &resp.definitions[0];
+        assert_eq!(updated.revision, 2);
+        assert_eq!(updated.title, "Authorized YOLO rename");
+        assert_eq!(updated.folder.as_ref(), Some(&real_folder));
+        assert_eq!(
+            updated.gate_authorized_by.as_deref(),
+            Some("terminal-agent:yolo:write-sess-1")
+        );
     }
 }

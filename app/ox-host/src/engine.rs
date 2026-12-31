@@ -2341,14 +2341,16 @@ impl Engine {
                             routine_gates,
                         );
                     }
+                    let caller = format!("device:{device}");
+                    let has_terminal =
+                        ox_host_web::device_has_terminal(&self.host_dir, &device).unwrap_or(false);
                     let unauthorized_gate = match &request {
                         ox_desk_core::routines::RoutineRequest::Save { definition } => {
                             let current = (!definition.id.is_empty())
                                 .then(|| self.ledger.data.routines.definitions.get(&definition.id))
                                 .flatten();
                             crate::routines::requires_gate_command_authority(definition, current)
-                                && !ox_host_web::device_has_terminal(&self.host_dir, &device)
-                                    .unwrap_or(false)
+                                && !has_terminal
                         }
                         _ => false,
                     };
@@ -2363,7 +2365,8 @@ impl Engine {
                             ..Default::default()
                         }
                     } else {
-                        self.routine_request(request, &format!("device:{device}"))
+                        let gate_authorizer = has_terminal.then_some(caller.as_str());
+                        self.routine_request_with_gate_authorizer(request, &caller, gate_authorizer)
                     }
                 };
                 self.reply(id, Server::Routines { id: key, response })

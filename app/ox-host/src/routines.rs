@@ -76,7 +76,8 @@ impl Routines {
         caller: &str,
         now: i64,
     ) -> Result<String, String> {
-        self.save_with_gate_authorizer(definition, owner, caller, caller, now)
+        let gate_authorizer = is_valid_gate_authorizer(Some(caller)).then_some(caller);
+        self.save_with_gate_authorizer(definition, owner, caller, gate_authorizer, now)
     }
 
     pub(crate) fn save_with_gate_authorizer(
@@ -84,20 +85,10 @@ impl Routines {
         mut definition: RoutineDefinition,
         owner: &str,
         caller: &str,
-        gate_authorizer: &str,
+        gate_authorizer: Option<&str>,
         now: i64,
     ) -> Result<String, String> {
         let old = self.definitions.get(&definition.id);
-        let needs_gate_authority = requires_gate_command_authority(&definition, old);
-        definition.gate_command = normalize_gate(definition.gate_command.as_deref());
-        if definition.gate_command.is_none() {
-            definition.gate_timeout_seconds = None;
-            definition.gate_authorized_by = None;
-        } else if needs_gate_authority {
-            definition.gate_authorized_by = Some(gate_authorizer.to_owned());
-        } else {
-            definition.gate_authorized_by = old.and_then(|o| o.gate_authorized_by.clone());
-        }
         if definition.id.is_empty() && definition.revision == 0 {
             definition.id = uuid::Uuid::new_v4().to_string();
         } else if old.is_none_or(|old| old.revision != definition.revision) {
@@ -106,7 +97,33 @@ impl Routines {
                     .into(),
             );
         }
+        let needs_gate_authority = requires_gate_command_authority(&definition, old);
+        let verified_authorizer = if needs_gate_authority {
+            Some(
+                gate_authorizer
+                    .filter(|authorizer| is_valid_gate_authorizer(Some(authorizer)))
+                    .ok_or_else(|| missing_gate_authority_error(caller))?,
+            )
+        } else {
+            None
+        };
+        definition.gate_command = normalize_gate(definition.gate_command.as_deref());
         validate(&definition)?;
+        if definition.gate_command.is_none() {
+            definition.gate_timeout_seconds = None;
+            definition.gate_authorized_by = None;
+        } else if let Some(authorizer) = verified_authorizer {
+            definition.gate_authorized_by = Some(authorizer.to_owned());
+        } else {
+            let preserved = old.and_then(|o| o.gate_authorized_by.clone());
+            if definition.enabled
+                && !definition.archived
+                && !is_valid_gate_authorizer(preserved.as_deref())
+            {
+                return Err(missing_gate_authority_error(caller));
+            }
+            definition.gate_authorized_by = preserved;
+        }
         if old.is_none_or(|old| old.schedule != definition.schedule || !old.enabled || old.archived)
             || !definition.enabled
             || definition.archived
@@ -264,6 +281,63 @@ pub(crate) fn agent_gate_authorizer(caller: &str) -> String {
     format!("agent:yolo:{caller}")
 }
 
+pub(crate) fn is_linked_operator_caller(caller: &str) -> bool {
+    let Some(rest) = caller.strip_prefix("linked:") else {
+        return false;
+    };
+    let Some((source, rest)) = rest.split_once(':') else {
+        return false;
+    };
+    let Some((device, role)) = rest.split_once(':') else {
+        return false;
+    };
+    !source.is_empty() && !device.is_empty() && role == "local-operator"
+}
+
+pub(crate) fn is_valid_gate_authorizer(authorizer: Option<&str>) -> bool {
+    let Some(authorizer) = authorizer.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if authorizer == "local-operator"
+        || authorizer
+            .strip_prefix("local-client-")
+            .is_some_and(|id| !id.is_empty())
+        || authorizer
+            .strip_prefix("device:")
+            .is_some_and(|id| !id.is_empty())
+        || authorizer
+            .strip_prefix("terminal-agent:yolo:")
+            .is_some_and(|id| !id.is_empty())
+        || authorizer
+            .strip_prefix("agent:yolo:")
+            .is_some_and(|id| !id.is_empty())
+    {
+        return true;
+    }
+    if let Some(rest) = authorizer.strip_prefix("linked:")
+        && let Some((source, rest)) = rest.split_once(':')
+        && let Some((device, role)) = rest.split_once(':')
+        && !source.is_empty()
+        && !device.is_empty()
+    {
+        return role == "local-operator"
+            || role
+                .strip_prefix("yolo:")
+                .is_some_and(|yolo_role| !yolo_role.is_empty());
+    }
+    false
+}
+
+fn missing_gate_authority_error(caller: &str) -> String {
+    if caller.starts_with("device:") {
+        return "Saving or modifying a routine gate_command from a paired device requires terminal access on this host.".into();
+    }
+    if is_linked_operator_caller(caller) {
+        return "Saving or modifying a routine gate_command over a host link requires command access (may_run_commands) on this host.".into();
+    }
+    "Routine gate commands run on the host outside the workspace sandbox and require a verified YOLO session (Level::Yolo), or saving from OX Desktop, ox routine, or a paired device with terminal access.".into()
+}
+
 /// Preserve omitted `gate_command` (with its recorded `gate_timeout_seconds` and
 /// `gate_authorized_by`) and `checkout` when an older editor submits a revision
 /// update without advertising [`ROUTINE_GATES_CAPABILITY`].
@@ -312,7 +386,9 @@ pub(crate) fn requires_gate_command_authority(
         || (old.archived && !definition.archived)
         || definition.schedule != old.schedule
         || definition.event != old.event
-        || (definition.enabled && !definition.archived && old.gate_authorized_by.is_none())
+        || (definition.enabled
+            && !definition.archived
+            && !is_valid_gate_authorizer(old.gate_authorized_by.as_deref()))
 }
 
 pub(crate) fn validate(definition: &RoutineDefinition) -> Result<(), String> {

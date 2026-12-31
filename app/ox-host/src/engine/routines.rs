@@ -119,19 +119,22 @@ impl RoutineClock {
 }
 
 impl Engine {
+    #[cfg(test)]
     pub(crate) fn routine_request(
         &mut self,
         request: RoutineRequest,
         caller: &str,
     ) -> RoutineResponse {
-        self.routine_request_with_gate_authorizer(request, caller, caller)
+        let gate_authorizer =
+            crate::routines::is_valid_gate_authorizer(Some(caller)).then_some(caller);
+        self.routine_request_with_gate_authorizer(request, caller, gate_authorizer)
     }
 
     pub(crate) fn routine_request_with_gate_authorizer(
         &mut self,
         request: RoutineRequest,
         caller: &str,
-        gate_authorizer: &str,
+        gate_authorizer: Option<&str>,
     ) -> RoutineResponse {
         let now = crate::durable::unix_now();
         let mut response = RoutineResponse {
@@ -151,7 +154,7 @@ impl Engine {
         &mut self,
         request: RoutineRequest,
         caller: &str,
-        gate_authorizer: &str,
+        gate_authorizer: Option<&str>,
         response: &mut RoutineResponse,
     ) -> Result<(), String> {
         let now = response.refreshed_at;
@@ -2751,20 +2754,7 @@ fn is_agent_revision(caller: &str) -> bool {
     !caller.starts_with("local-client-")
         && !caller.starts_with("device:")
         && caller != "local-operator"
-        && !is_linked_operator_caller(caller)
-}
-
-fn is_linked_operator_caller(caller: &str) -> bool {
-    let Some(rest) = caller.strip_prefix("linked:") else {
-        return false;
-    };
-    let Some((source, rest)) = rest.split_once(':') else {
-        return false;
-    };
-    let Some((device, role)) = rest.split_once(':') else {
-        return false;
-    };
-    !source.is_empty() && !device.is_empty() && role == "local-operator"
+        && !crate::routines::is_linked_operator_caller(caller)
 }
 
 fn latest_tool(state: &wire::ScopeState, thread: &str, turn: &str) -> Option<String> {
