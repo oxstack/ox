@@ -179,6 +179,7 @@ pub(crate) fn page_title(page: Page) -> &'static str {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SearchField {
     SendMessages,
+    SharedRewind,
     DuringTurn,
     OptionKey,
     MultilinePaste,
@@ -210,8 +211,9 @@ pub(crate) enum SearchField {
 }
 
 impl SearchField {
-    pub(crate) const ALL: [Self; 29] = [
+    pub(crate) const ALL: [Self; 30] = [
         Self::SendMessages,
+        Self::SharedRewind,
         Self::DuringTurn,
         Self::OptionKey,
         Self::MultilinePaste,
@@ -245,6 +247,11 @@ impl SearchField {
     /// The name the page shows, the page, and other words that find it.
     const fn entry(self) -> (&'static str, Page, &'static str) {
         match self {
+            Self::SharedRewind => (
+                "Allow rewind in shared checkouts",
+                Page::Behavior,
+                "checkpoint restore files",
+            ),
             Self::DuringTurn => (
                 "During a turn",
                 Page::Behavior,
@@ -704,6 +711,7 @@ mod tests {
             titles("notifications"),
             ["Notifications", "Phone push alerts"]
         );
+        assert_eq!(first("rewind"), "Allow rewind in shared checkouts");
         assert_eq!(first("sessions"), "Sessions");
         assert_eq!(first("updates"), "Updates & about");
         // Settings by name, and by words only their keywords have.

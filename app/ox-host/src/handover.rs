@@ -44,6 +44,7 @@ pub(crate) fn starts_work(action: &Action) -> bool {
             | Action::SendImages(..)
             | Action::StartWorker(_)
             | Action::StartHandoff(_)
+            | Action::Checkpoint(..)
             | Action::MoveSession(_)
             | Action::InjectHandoff(..)
             | Action::ExecuteCommand(_)
@@ -125,6 +126,11 @@ mod tests {
     fn only_work_starting_actions_are_refused_while_draining() {
         assert!(starts_work(&Action::SendText(None, "hi".into())));
         assert!(starts_work(&Action::Submit(None)));
+        assert!(starts_work(&Action::Checkpoint(
+            "t".into(),
+            "turn".into(),
+            ox_desk_core::host_protocol::CheckpointOperation::Fork
+        )));
         assert!(!starts_work(&Action::Stop("t".into())));
         assert!(!starts_work(&Action::SelectThread("t".into())));
         assert!(!starts_work(&Action::AnswerAsk(

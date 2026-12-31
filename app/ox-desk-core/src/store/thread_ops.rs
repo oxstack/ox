@@ -11,6 +11,10 @@ pub(crate) enum ThreadOperation {
     Rename(String),
     Archive,
     Fork,
+    Before(String),
+    ForkThenRead(String),
+    ReadFork(String, Box<crate::codex::history::ResumedThread>),
+    RollbackFork(String, Box<crate::codex::history::ResumedThread>),
 }
 #[derive(Debug)]
 pub(super) struct PendingOp {
@@ -21,10 +25,25 @@ pub(super) struct PendingOp {
 
 impl PendingOp {
     pub(super) fn is_fork(&self) -> bool {
-        matches!(self.op, ThreadOperation::Fork)
+        !matches!(
+            self.op,
+            ThreadOperation::Archive | ThreadOperation::Rename(_)
+        )
     }
 }
 impl Store {
+    /// Rewind on a new native branch so a rejected rollback leaves the source intact.
+    pub fn fork_before_turn(&mut self, id: &str, turn: &str) -> io::Result<()> {
+        let caps = self.command_caps(Some(id));
+        let op = if caps.fork_before_turn {
+            ThreadOperation::Before(turn.into())
+        } else if caps.methods.contains("thread/rollback") {
+            ThreadOperation::ForkThenRead(turn.into())
+        } else {
+            return Err(io::Error::other("No native boundary operation available"));
+        };
+        self.manage_thread(id, op)
+    }
     pub fn can_edit_thread_metadata(&self) -> bool {
         if let Some(remote) = self.remote() {
             return remote.scope_caps.iter().any(|x| x == "edit_metadata");
@@ -83,7 +102,17 @@ impl Store {
                 command: ThreadCommand::Rename(name.trim().into()),
             },
             ThreadOperation::Archive => Call::Archive(id.into()),
-            ThreadOperation::Fork => Call::Fork {
+            ThreadOperation::ReadFork(..) | ThreadOperation::RollbackFork(..) => {
+                return Err(io::Error::other("Unexpected checkpoint continuation"));
+            }
+            ThreadOperation::Fork
+            | ThreadOperation::Before(_)
+            | ThreadOperation::ForkThenRead(_) => Call::Fork {
+                before_turn: if let ThreadOperation::Before(turn) = &op {
+                    Some(turn.clone())
+                } else {
+                    None
+                },
                 preset: self.host_start_access(id),
                 thread: id.into(),
                 project: self
@@ -109,7 +138,45 @@ impl Store {
         match (op.op, reply) {
             // Codex publishes the authoritative name and archive state.
             (ThreadOperation::Rename(_) | ThreadOperation::Archive, Reply::Acknowledged) => Ok(()),
-            (ThreadOperation::Fork, Reply::Opened(fork)) => {
+            (ThreadOperation::ReadFork(turn, fork), Reply::Read(read, Some(page)))
+                if read.thread.id == fork.thread.id =>
+            {
+                let count =
+                    page.data.iter().position(|t| t.id == turn).ok_or_else(|| {
+                        io::Error::other("The checkpoint is absent from the fork")
+                    })? + 1;
+                self.request(
+                    Call::Rollback {
+                        thread: fork.thread.id.clone(),
+                        count,
+                    },
+                    Pending::ThreadOp(PendingOp {
+                        op: ThreadOperation::RollbackFork(turn, fork),
+                        ..op
+                    }),
+                )
+            }
+            (ThreadOperation::RollbackFork(turn, mut fork), Reply::Read(read, Some(page)))
+                if read.thread.id == fork.thread.id =>
+            {
+                if page.data.iter().any(|t| t.id == turn) {
+                    return Err(io::Error::other("Codex did not rewind the fork"));
+                }
+                fork.initial_turns_page = Some(page);
+                self.finish_thread_op(
+                    PendingOp {
+                        op: ThreadOperation::Fork,
+                        ..op
+                    },
+                    Reply::Opened(fork),
+                )
+            }
+            (
+                kind @ (ThreadOperation::Fork
+                | ThreadOperation::Before(_)
+                | ThreadOperation::ForkThenRead(_)),
+                Reply::Opened(fork),
+            ) => {
                 let id = fork.thread.id.clone();
                 if id == op.id {
                     return Err(io::Error::other(
@@ -122,6 +189,15 @@ impl Store {
                 if let Err(err) = self.verify_opened(&id, &fork) {
                     self.authorized_models.remove(&id);
                     return Err(err);
+                }
+                if let ThreadOperation::ForkThenRead(turn) = kind {
+                    return self.request(
+                        Call::ReadFullHistory(id),
+                        Pending::ThreadOp(PendingOp {
+                            op: ThreadOperation::ReadFork(turn, fork),
+                            ..op
+                        }),
+                    );
                 }
                 self.host_opened = Some(id.clone());
                 // The fork produces thread/started. History loads directly from the new thread.

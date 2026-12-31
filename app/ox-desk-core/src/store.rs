@@ -497,6 +497,10 @@ impl Store {
         &self.catalog.rows
     }
     /// Show `text` as the scope's notice, for host flows that warn the operator.
+    pub fn refresh_checkpoint_row(&mut self, id: &str) {
+        self.changed.mark(Changed::THREADS);
+        self.changed.transcript(id);
+    }
     pub fn post_notice(&mut self, text: impl Into<String>) {
         self.notice = Some(text.into());
         self.changed.mark(Changed::NOTICE);

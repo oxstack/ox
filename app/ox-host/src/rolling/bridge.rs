@@ -671,6 +671,71 @@ pub(super) enum Route {
     Unchanged,
 }
 
+fn unsupported_action(
+    owners: &super::ownership::Ownership,
+    views: &Views,
+    slot: Slot,
+    request: &Client,
+) -> Option<Route> {
+    let needs_hello = matches!(
+        request,
+        Client::Act {
+            action: Action::Checkpoint(..)
+                | Action::ReadGitDiff(_, wire::GitDiffScope::Checkpoint { .. }),
+            ..
+        }
+    ) || matches!(request, Client::Act{id,..} if id.starts_with("outbox-"));
+    if !views.hello_seen(slot) {
+        return if needs_hello {
+            refusal(request).map(Route::Refuse)
+        } else {
+            None
+        };
+    }
+    if let Client::Act {
+        id,
+        scope,
+        action:
+            Action::Checkpoint(
+                source,
+                _,
+                wire::CheckpointOperation::Restore {
+                    allow_shared: false,
+                },
+            ),
+        ..
+    } = request
+        && (views.shared_on_peer(slot, scope, source) || owners.peer_active(&scope.project, slot))
+    {
+        return Some(Route::Refuse(Box::new(Server::Error {
+            id: Some(id.clone()),
+            message: wire::SHARED_CHECKOUT_WARNING.into(),
+        })));
+    }
+    if let Client::Act { id, .. } = request
+        && id.starts_with("outbox-")
+        && !views.supports(slot, wire::OUTBOX_DEDUPE)
+    {
+        return Some(Route::Refuse(Box::new(Server::Error {
+            id: Some(id.clone()),
+            message: "Delivery uncertain. The owning host cannot deduplicate this send.".into(),
+        })));
+    }
+    if let Client::Act {
+        id,
+        action:
+            Action::Checkpoint(..) | Action::ReadGitDiff(_, wire::GitDiffScope::Checkpoint { .. }),
+        ..
+    } = request
+        && !views.supports(slot, wire::TURN_CHECKPOINTS)
+    {
+        return Some(Route::Refuse(Box::new(Server::Error {
+            id: Some(id.clone()),
+            message: "Update the owning host to use turn checkpoints.".into(),
+        })));
+    }
+    None
+}
 pub(super) fn route(
     pool: &Pool,
     backend: Option<&Backend>,
@@ -685,6 +750,9 @@ pub(super) fn route(
         return Ok(match owner(pool, Slot::Primary, request)? {
             Some(Slot::Secondary) => refusal(request).map_or(Route::Unchanged, Route::Refuse),
             _ => {
+                if let Some(r) = unsupported_action(&pool.owners, views, Slot::Primary, request) {
+                    return Ok(r);
+                }
                 if let Client::Act {
                     id,
                     action: Action::ReadGitDiff(..),
@@ -776,6 +844,11 @@ pub(super) fn route(
         return Ok(Route::Refuse(reply));
     }
     let slot = owner(pool, new, request)?.unwrap_or(Slot::Primary);
+    if (slot == Slot::Primary || connected)
+        && let Some(r) = unsupported_action(&pool.owners, views, slot, request)
+    {
+        return Ok(r);
+    }
     if let Client::Act {
         id,
         action: Action::ReadGitDiff(..),

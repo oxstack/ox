@@ -14,6 +14,7 @@ use uuid::Uuid;
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum ScopeIdentity {
     Turn(String),
+    Checkpoint(String),
     Uncommitted,
     Branch(Option<String>),
     Workers(Option<String>),
@@ -224,6 +225,9 @@ enum LineSelection {
 pub(crate) struct State {
     pub binding: Binding,
     pub scope: ReviewScope,
+    pub checkpoint: Option<String>,
+    pub restore_target: Option<(String, String)>,
+    pub inspecting: bool,
     pub branch_base: Option<String>,
     pub worker_job: Option<String>,
     instance: Uuid,
@@ -243,6 +247,9 @@ impl State {
         Self {
             binding,
             scope: ReviewScope::Turn,
+            checkpoint: None,
+            restore_target: None,
+            inspecting: false,
             branch_base: None,
             worker_job: None,
             instance: Uuid::new_v4(),
@@ -257,7 +264,14 @@ impl State {
         }
     }
 
+    pub(crate) fn select_checkpoint(&mut self, turn: Option<String>) {
+        self.restore_target = None;
+        self.checkpoint = turn;
+    }
+
     pub(crate) fn set_scope(&mut self, scope: ReviewScope) {
+        self.restore_target = None;
+        self.inspecting = false;
         if self.scope != scope {
             self.scope = scope;
             self.instance = Uuid::new_v4();
@@ -271,6 +285,10 @@ impl State {
     pub(crate) fn git_diff_request(&self) -> Option<GitDiffScope> {
         match self.scope {
             ReviewScope::Turn => None,
+            ReviewScope::Uncommitted if self.inspecting => self
+                .checkpoint
+                .clone()
+                .map(|turn| GitDiffScope::Checkpoint { turn }),
             ReviewScope::Uncommitted => Some(GitDiffScope::Uncommitted),
             ReviewScope::Branch => Some(GitDiffScope::Branch {
                 base: self.branch_base.clone(),
@@ -354,6 +372,9 @@ impl State {
     ) -> Option<ScopeIdentity> {
         match self.scope {
             ReviewScope::Turn => self.binding.turn.clone().map(ScopeIdentity::Turn),
+            ReviewScope::Uncommitted if self.inspecting => {
+                self.checkpoint.clone().map(ScopeIdentity::Checkpoint)
+            }
             ReviewScope::Uncommitted => Some(ScopeIdentity::Uncommitted),
             ReviewScope::Branch => Some(ScopeIdentity::Branch(
                 self.branch_base
@@ -1408,6 +1429,25 @@ mod tests {
         assert!(staged_tail.contains(typed_note));
     }
 
+    #[test]
+    fn checkpoint_notes_and_restore_permission_follow_the_selected_turn() {
+        let mut state = State::new(binding());
+        state.select_checkpoint(Some("a".into()));
+        state.restore_target = Some((state.binding.thread.clone(), "a".into()));
+        state.select_checkpoint(Some("b".into()));
+        assert!(state.restore_target.is_none());
+        state.set_scope(ReviewScope::Uncommitted);
+        state.inspecting = true;
+        assert_eq!(
+            state.scope_identity(None, None),
+            Some(ScopeIdentity::Checkpoint("b".into()))
+        );
+        state.set_scope(ReviewScope::Uncommitted);
+        assert_eq!(
+            state.scope_identity(None, None),
+            Some(ScopeIdentity::Uncommitted)
+        );
+    }
     #[test]
     fn review_notes_bind_to_exact_identity_revalidate_across_pages_and_reject_refreshed_patches() {
         use std::fmt::Write as _;

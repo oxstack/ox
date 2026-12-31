@@ -528,7 +528,10 @@ impl Mobile {
                 ImageInput::File(_) => false,
             });
         if accepted && let Some(store) = self.store_mut() {
-            store.attach_image(owner, image);
+            store.attach_image(owner, image.clone());
+            if let Some(storage) = &self.draft_storage {
+                storage.stage(&image);
+            }
         } else {
             self.failure(std::io::Error::other(NOT_ADDED), cx);
         }
@@ -623,6 +626,9 @@ impl Mobile {
                                                         arcade::haptics::Haptic::Light,
                                                     );
                                                     store.remove_image(owner, index);
+                                                    if let Some(storage) = &app.draft_storage {
+                                                        storage.unstage(&expected);
+                                                    }
                                                     cx.notify();
                                                 }
                                             })),

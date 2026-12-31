@@ -18,8 +18,10 @@
 //! file for the next launch to finish, and a foreign file is never adopted or
 //! deleted.
 //!
-//! Messages the host has not confirmed are in a second file per pairing, so an
-//! earlier release still reads the drafts beside them.
+//! Older clients can freely rewrite drafts and text-only unconfirmed sends.
+//! Durable requests and their attachments live separately under each pairing.
+
+mod outbox;
 
 use ox_desk_core::{
     conversation_drafts::{self, DraftFile, SavedDraft, SavedRestore},
@@ -60,6 +62,7 @@ pub(crate) struct DraftStorage {
     path: PathBuf,
     stash: PathBuf,
     sends: PathBuf,
+    outbox: outbox::Storage,
 }
 
 impl DraftStorage {
@@ -94,6 +97,10 @@ impl DraftStorage {
             path: directory.join(draft_file_name(pairing)?),
             stash: directory.join(file_name(STASH_PREFIX, pairing)?),
             sends: directory.join(sends_file_name(pairing)?),
+            outbox: outbox::Storage::open(
+                directory.join(format!("{}{pairing}", outbox::PREFIX)),
+                identity,
+            ),
         };
         storage.adopt_legacy(&directory.join(LEGACY_FILE));
         let _ =
@@ -105,9 +112,10 @@ impl DraftStorage {
     /// The saved composer texts, the host restore identities already applied
     /// and the sends the host never confirmed for `scope`.
     pub(crate) fn restore(&self, scope: &Scope) -> Saved {
-        let sends = UnconfirmedFile::load(&self.sends, &self.identity)
+        let mut sends = UnconfirmedFile::load(&self.sends, &self.identity)
             .map(|file| file.for_scope(scope))
             .unwrap_or_default();
+        sends.extend(self.outbox.restore(scope).unwrap_or_default());
         let (mut drafts, restored) = match DraftFile::load(&self.path, &self.identity) {
             Ok(file) => (
                 file.for_scope(scope).collect(),
@@ -135,29 +143,33 @@ impl DraftStorage {
         restored: impl IntoIterator<Item = (String, String)>,
         unconfirmed: impl IntoIterator<Item = UnconfirmedSend>,
     ) -> io::Result<()> {
-        let mut file = DraftFile::load(&self.path, &self.identity)?;
-        file.replace_scope(scope, drafts);
-        file.replace_restored(scope, restored);
-        let before = UnconfirmedFile::load(&self.sends, &self.identity)?;
-        let mut after = before.clone();
-        after.replace_scope(scope, unconfirmed);
-        let old = before.for_scope(scope);
-        let new = after.for_scope(scope);
-        let mut written = before;
-        if new.iter().any(|send| !old.contains(send)) {
-            let leaving = old.into_iter().filter(|send| !new.contains(send));
-            written.replace_scope(scope, leaving.chain(new.iter().cloned()));
-            self.save_sends(&written)?;
-        }
-        file.save(&self.path)?;
-        if let Err(error) = protect(&self.path) {
-            let _ = conversation_drafts::remove(&self.path);
-            return Err(error);
-        }
-        if written != after {
-            self.save_sends(&after)?;
-        }
-        Ok(())
+        let sends: Vec<_> = unconfirmed.into_iter().collect();
+        self.outbox.replace(scope, &sends, || {
+            let unconfirmed = sends.iter().filter(|s| s.outbox.is_none()).cloned();
+            let mut file = DraftFile::load(&self.path, &self.identity)?;
+            file.replace_scope(scope, drafts);
+            file.replace_restored(scope, restored);
+            let before = UnconfirmedFile::load(&self.sends, &self.identity)?;
+            let mut after = before.clone();
+            after.replace_scope(scope, unconfirmed);
+            let old = before.for_scope(scope);
+            let new = after.for_scope(scope);
+            let mut written = before;
+            if new.iter().any(|send| !old.contains(send)) {
+                let leaving = old.into_iter().filter(|send| !new.contains(send));
+                written.replace_scope(scope, leaving.chain(new.iter().cloned()));
+                self.save_sends(&written)?;
+            }
+            file.save(&self.path)?;
+            if let Err(error) = protect(&self.path) {
+                let _ = conversation_drafts::remove(&self.path);
+                return Err(error);
+            }
+            if written != after {
+                self.save_sends(&after)?;
+            }
+            Ok(())
+        })
     }
 
     fn save_sends(&self, sends: &UnconfirmedFile) -> io::Result<()> {
@@ -181,6 +193,10 @@ impl DraftStorage {
 
     fn clear_pairing_in(directory: &Path, pairing: &str) -> io::Result<()> {
         conversation_drafts::remove(&directory.join(file_name(STASH_PREFIX, pairing)?))?;
+        let dir = directory.join(format!("{}{pairing}", outbox::PREFIX));
+        if dir.try_exists()? {
+            fs::remove_dir_all(dir)?;
+        }
         let sends = conversation_drafts::remove(&directory.join(sends_file_name(pairing)?));
         conversation_drafts::remove(&directory.join(draft_file_name(pairing)?))?;
         sends
@@ -207,7 +223,12 @@ impl DraftStorage {
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if name == LEGACY_FILE || pairing_from_file_name(name).is_some() {
+            if name
+                .strip_prefix(outbox::PREFIX)
+                .is_some_and(pairing_is_valid)
+            {
+                fs::remove_dir_all(entry.path())?;
+            } else if name == LEGACY_FILE || pairing_from_file_name(name).is_some() {
                 // A file that disappeared between the read and the remove is
                 // already in the state the reset wants.
                 let _ = fs::remove_file(entry.path());
@@ -247,7 +268,26 @@ fn protect(_: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Only offline submission requires a durable copy. Keep the prepared request
+/// ID for online dispatch and avoid masking a transport error with a warning.
+pub(crate) fn dispatch_online(
+    saved: io::Result<()>,
+    dispatch: impl FnOnce() -> bool,
+) -> (bool, Option<io::Error>) {
+    if !dispatch() {
+        return (false, None);
+    }
+    let warning = saved.err().map(|error| {
+        io::Error::other(format!(
+            "Could not save a recovery copy. Check the conversation before retrying. {error}"
+        ))
+    });
+    (true, warning)
+}
+
 enum DraftWriteOp {
+    Stage(ox_desk_core::mentions::ImageInput),
+    Unstage(ox_desk_core::mentions::ImageInput),
     #[cfg(any(target_os = "ios", target_os = "android"))]
     Stash(Scope, ox_desk_core::mentions::StashEntries),
     ReplaceScope {
@@ -255,6 +295,7 @@ enum DraftWriteOp {
         drafts: Vec<(Option<String>, String)>,
         restored: Vec<(String, String)>,
         unconfirmed: Vec<UnconfirmedSend>,
+        done: Option<flume::Sender<io::Result<()>>>,
     },
     Flush(flume::Sender<()>),
 }
@@ -297,14 +338,22 @@ impl DraftWriter {
             .spawn(move || {
                 while let Ok(op) = rx.recv() {
                     match op {
+                        DraftWriteOp::Unstage(image) => worker_storage.outbox.unstage(&image),
+                        DraftWriteOp::Stage(image) => {
+                            let _ = worker_storage.outbox.stage(&image);
+                        }
                         DraftWriteOp::ReplaceScope {
+                            done,
                             scope,
                             drafts,
                             restored,
                             unconfirmed,
                         } => {
-                            let _ =
+                            let result =
                                 worker_storage.replace_scope(&scope, drafts, restored, unconfirmed);
+                            if let Some(done) = done {
+                                let _ = done.send(result);
+                            }
                         }
                         #[cfg(any(target_os = "ios", target_os = "android"))]
                         DraftWriteOp::Stash(scope, entries) => {
@@ -333,6 +382,7 @@ impl DraftWriter {
     ) {
         if let Some(tx) = &self.tx {
             let _ = tx.send(DraftWriteOp::ReplaceScope {
+                done: None,
                 scope,
                 drafts,
                 restored,
@@ -345,6 +395,39 @@ impl DraftWriter {
         }
     }
 
+    pub(crate) fn stage(&self, image: &ox_desk_core::mentions::ImageInput) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(DraftWriteOp::Stage(image.clone()));
+        }
+    }
+
+    pub(crate) fn unstage(&self, image: &ox_desk_core::mentions::ImageInput) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(DraftWriteOp::Unstage(image.clone()));
+        }
+    }
+
+    pub(crate) fn write_before_send(
+        &self,
+        scope: &Scope,
+        drafts: Vec<(Option<String>, String)>,
+        restored: Vec<(String, String)>,
+        sends: Vec<UnconfirmedSend>,
+    ) -> io::Result<()> {
+        let Some(tx) = &self.tx else {
+            return self.storage.replace_scope(scope, drafts, restored, sends);
+        };
+        let (done, result) = flume::bounded(1);
+        tx.send(DraftWriteOp::ReplaceScope {
+            scope: scope.clone(),
+            drafts,
+            restored,
+            unconfirmed: sends,
+            done: Some(done),
+        })
+        .map_err(|_| io::Error::other("Draft worker stopped"))?;
+        result.recv().map_err(io::Error::other)?
+    }
     /// Wait until every previously enqueued write has finished on disk.
     pub(crate) fn flush(&self) {
         if let Some(tx) = &self.tx {
@@ -752,6 +835,7 @@ mod tests {
         let storage = DraftStorage::open_in(dir.path(), A, "identity-a").unwrap();
         let writer = DraftWriter::new(storage.clone());
         let send = UnconfirmedSend {
+            outbox: None,
             thread: Some("t1".into()),
             text: "do not lose me".into(),
             attachments: 0,
@@ -777,12 +861,216 @@ mod tests {
 
     fn sent(text: &str) -> UnconfirmedSend {
         UnconfirmedSend {
+            outbox: None,
             thread: Some("t1".into()),
             text: text.into(),
             attachments: 0,
             seen: 0,
             after: None,
         }
+    }
+
+    fn pending(n: usize, images: Vec<ox_desk_core::mentions::ImageInput>) -> UnconfirmedSend {
+        use ox_desk_core::{
+            mentions::{ComposerContext, QueuedPrompt},
+            store::replica::Outbox,
+        };
+        let mut send = sent(&format!("follow up {n}"));
+        send.attachments = images.len();
+        send.outbox = Some(Outbox {
+            rejection: None,
+            request: format!("outbox-epoch-{n:016x}"),
+            prompt: QueuedPrompt {
+                id: format!("queue-{n}"),
+                created_at: 123,
+                text: send.text.clone(),
+                attachments: images,
+                contexts: vec![ComposerContext::FileRange {
+                    path: "src/lib.rs".into(),
+                    start_line: 1,
+                    end_line: 2,
+                    excerpt: "fn main() {}".into(),
+                    note: Some("review".into()),
+                }],
+            },
+        });
+        send
+    }
+
+    #[test]
+    fn full_upload_survives_restart_and_only_unreferenced_blobs_leave() {
+        use ox_desk_core::mentions::{MAX_UPLOAD_BYTES, valid_uploads};
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let scope = scope("/p");
+        let storage = DraftStorage::open_in(dir.path(), A, "one").unwrap();
+        let writer = DraftWriter::new(storage.clone());
+        let pdf = vec![42; 5 * 1024 * 1024];
+        let mut png = vec![77; MAX_UPLOAD_BYTES - pdf.len()];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let images = vec![
+            crate::image_attachments::encode(&pdf, MAX_UPLOAD_BYTES, Some("plan.pdf"), false)
+                .unwrap(),
+            crate::image_attachments::encode(&png, MAX_UPLOAD_BYTES - pdf.len(), None, true)
+                .unwrap(),
+        ];
+        assert!(valid_uploads(&images));
+        for image in &images {
+            writer.stage(image);
+        }
+        let other = pending(2, vec![images[0].clone()]);
+        let full = pending(1, images);
+        writer
+            .write_before_send(&scope, vec![], vec![], vec![full.clone(), other.clone()])
+            .unwrap();
+        drop(writer);
+        assert!(!storage.sends.exists());
+        let root = dir.path().join(format!("mobile-outbox-{A}"));
+        let index = root.join("mobile-outbox-v1.json");
+        let blobs = root.join("mobile-outbox-blobs");
+        assert!(fs::metadata(&index).unwrap().len() < 4096);
+        assert_eq!(fs::read_dir(&blobs).unwrap().count(), 2);
+        for bytes in [&pdf, &png] {
+            let path = blobs.join(format!("{:x}.bin", Sha256::digest(bytes)));
+            assert_eq!(&fs::read(&path).unwrap(), bytes);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+        let next = DraftStorage::open_in(dir.path(), A, "one").unwrap();
+        assert_eq!(next.restore(&scope).2, [full, other.clone()]);
+        let mut other = other;
+        other.outbox.as_mut().unwrap().rejection = Some("Turn ended".into());
+        // Host ack removes only the PNG. Dismissing the second send releases the PDF.
+        next.replace_scope(&scope, [], [], [other.clone()]).unwrap();
+        assert_eq!(fs::read_dir(&blobs).unwrap().count(), 1);
+        assert_eq!(next.restore(&scope).2, [other]);
+        next.replace_scope(&scope, [], [], []).unwrap();
+        assert_eq!(fs::read_dir(&blobs).unwrap().count(), 0);
+        assert!(!index.exists());
+    }
+
+    #[test]
+    fn unwritable_outbox_still_dispatches_online_and_keeps_prior_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = scope("/p");
+        let storage = DraftStorage::open_in(dir.path(), A, "one").unwrap();
+        let prior = pending(1, vec![]);
+        storage
+            .replace_scope(&scope, [], [], [prior.clone()])
+            .unwrap();
+        let writer = DraftWriter::new(storage);
+        let blobs = dir
+            .path()
+            .join(format!("mobile-outbox-{A}/mobile-outbox-blobs"));
+        fs::write(&blobs, b"not a directory").unwrap();
+        let image = crate::image_attachments::encode(b"abc", 3, Some("note.txt"), false).unwrap();
+        let new = pending(2, vec![image]);
+        let saved =
+            writer.write_before_send(&scope, vec![], vec![], vec![prior.clone(), new.clone()]);
+        assert!(saved.is_err());
+        let mut dispatched = Vec::new();
+        let (sent, warning) = dispatch_online(saved, || {
+            dispatched.push(new.clone());
+            true
+        });
+        assert!(sent && warning.is_some());
+        assert_eq!(dispatched, [new]);
+        assert_eq!(writer.restore(&scope).2, [prior]);
+    }
+
+    #[test]
+    fn failed_blob_restore_is_not_an_acknowledgement() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = scope("/p");
+        let storage = DraftStorage::open_in(dir.path(), A, "one").unwrap();
+        let writer = DraftWriter::new(storage);
+        let image = crate::image_attachments::encode(b"abc", 3, Some("note.txt"), false).unwrap();
+        let blobs = dir
+            .path()
+            .join(format!("mobile-outbox-{A}/mobile-outbox-blobs"));
+        writer.stage(&image);
+        writer.unstage(&image);
+        writer.flush();
+        assert_eq!(fs::read_dir(&blobs).unwrap().count(), 0);
+        let first = pending(1, vec![image]);
+        let second = pending(2, vec![]);
+        writer
+            .write_before_send(&scope, vec![], vec![], vec![first.clone(), second.clone()])
+            .unwrap();
+        drop(writer);
+        let blob = fs::read_dir(blobs).unwrap().next().unwrap().unwrap().path();
+        fs::write(&blob, b"bad").unwrap();
+        let next = DraftStorage::open_in(dir.path(), A, "one").unwrap();
+        assert_eq!(next.restore(&scope).2, [second]);
+        next.replace_scope(&scope, [], [], []).unwrap();
+        fs::write(blob, b"abc").unwrap();
+        assert_eq!(next.restore(&scope).2, [first]);
+    }
+
+    #[test]
+    fn legacy_rewrite_leaves_all_durable_sends_and_future_fields_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = scope("/p");
+        let storage = DraftStorage::open_in(dir.path(), A, "one").unwrap();
+        let doc = crate::image_attachments::encode(b"abc", 3, Some("note.txt"), false).unwrap();
+        // Exceed both the legacy history and the former 32-send outbox limit.
+        let pending: Vec<_> = (0..33).map(|n| pending(n, vec![doc.clone()])).collect();
+        storage
+            .replace_scope(
+                &scope,
+                [],
+                [],
+                pending.iter().cloned().chain([sent("legacy")]),
+            )
+            .unwrap();
+        let root = dir.path().join(format!("mobile-outbox-{A}"));
+        let index = root.join("mobile-outbox-v1.json");
+        let blob = fs::read_dir(root.join("mobile-outbox-blobs"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+        data["future"] = true.into();
+        data["entries"][0]["future"] = 42.into();
+        data["entries"][0]["send"]["outbox"]["prompt"]["future"] = 44.into();
+        data["entries"][0]["blobs"][0]["future"] = 43.into();
+        let bytes = serde_json::to_vec(&data).unwrap();
+        fs::write(&index, &bytes).unwrap();
+        let mut old: serde_json::Value =
+            serde_json::from_slice(&fs::read(&storage.sends).unwrap()).unwrap();
+        assert_eq!(old["sends"].as_array().unwrap().len(), 1);
+        assert!(old["sends"][0]["send"].get("outbox").is_none());
+        old["sends"][0]["send"]["unknown"] = true.into();
+        old["sends"] = serde_json::Value::Array(vec![old["sends"][0].clone(); 12]);
+        fs::write(&storage.sends, serde_json::to_vec(&old).unwrap()).unwrap();
+        let legacy = UnconfirmedFile::load(&storage.sends, "one").unwrap();
+        assert_eq!(legacy.for_scope(&scope).len(), 8);
+        legacy.save(&storage.sends).unwrap();
+        assert!(
+            !fs::read_to_string(&storage.sends)
+                .unwrap()
+                .contains("unknown")
+        );
+        assert_eq!(fs::read(&index).unwrap(), bytes);
+        assert_eq!(fs::read(blob).unwrap(), b"abc");
+        let next = DraftStorage::open_in(dir.path(), A, "one").unwrap();
+        assert_eq!(&next.restore(&scope).2[8..], pending);
+        next.replace_scope(&scope, [], [], [pending[0].clone()])
+            .unwrap();
+        let after: serde_json::Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+        assert_eq!(after["future"], true);
+        assert_eq!(after["entries"][0], data["entries"][0]);
+        DraftStorage::clear_pairing_in(dir.path(), A).unwrap();
+        assert!(!root.exists());
     }
 
     #[test]

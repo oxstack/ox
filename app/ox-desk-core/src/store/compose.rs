@@ -45,6 +45,14 @@ enum InputDelivery {
 }
 
 impl Draft {
+    pub(super) fn payload(&self) -> crate::mentions::QueuedPrompt {
+        crate::mentions::QueuedPrompt {
+            text: self.text.clone(),
+            contexts: self.contexts.clone(),
+            attachments: self.images.clone(),
+            ..Default::default()
+        }
+    }
     pub(super) fn rendered(&self) -> String {
         crate::mentions::attributed(&self.text, &self.contexts)
     }
@@ -472,6 +480,9 @@ impl Store {
             .drafts
             .iter()
             .filter_map(|(owner, draft)| {
+                if self.pending_queue_copy(owner.as_deref(), draft) {
+                    return None;
+                }
                 let text = draft.unsent_text()?;
                 (!text.trim().is_empty()).then_some((owner.clone(), text))
             })

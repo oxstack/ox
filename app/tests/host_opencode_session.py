@@ -272,6 +272,7 @@ def exercise(root, host, ox, stock, provider, network):
                 assert any(s["scope"] == route for s in
                            paired.until(lambda f: f["type"] == "snapshot")["scopes"])
                 assert snapshot(paired, route)["capabilities"] == [
+                    "outbox_dedupe",
                     "start",
                     "access",
                     "attach_file",
@@ -290,6 +291,7 @@ def exercise(root, host, ox, stock, provider, network):
             assert not provider.gates["reconnect"].is_set()
             assert state["transcripts"][thread]["detail"]["active"] is not None
             assert state["capabilities"] == [
+                "outbox_dedupe",
                 "start",
                 "access",
                 "attach_file",
@@ -300,6 +302,7 @@ def exercise(root, host, ox, stock, provider, network):
             assert set(row["capabilities"]) == {
                 "open",
                 "prompt_queue",
+                "outbox_dedupe",
                 "access",
                 "queue_access",
                 "end",

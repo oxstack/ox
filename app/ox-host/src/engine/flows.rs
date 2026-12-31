@@ -643,7 +643,7 @@ impl Engine {
         scope: &Scope,
         start: HandoffStart,
     ) -> io::Result<()> {
-        self.start_handoff_checked(client, key, scope, start, None)
+        self.start_handoff_checked(client, key, scope, start, None, None)
     }
     pub(super) fn start_handoff_checked(
         &mut self,
@@ -652,6 +652,7 @@ impl Engine {
         scope: &Scope,
         start: HandoffStart,
         mode_approval: Option<YoloAllowance>,
+        checkpoint: Option<(String, wire::CheckpointOperation)>,
     ) -> io::Result<()> {
         if start.host.is_some() {
             return Err(io::Error::other(
@@ -678,6 +679,7 @@ impl Engine {
                     return self.ask_activation(
                         scope,
                         mode_requests::Activation::Handoff {
+                            checkpoint,
                             client,
                             key: key.into(),
                             start,
@@ -727,6 +729,7 @@ impl Engine {
             }
         }
         self.preparing.push(Preparing {
+            checkpoint,
             export_to: None,
             source: scope.clone(),
             start,
@@ -741,9 +744,60 @@ impl Engine {
         Ok(())
     }
 
+    fn shared_checkout(&self, scope: &Scope, source: &str, opened: Option<&str>) -> bool {
+        self.session_owner
+            .as_ref()
+            .is_some_and(|(owners, slot)| owners.peer_active(&scope.project, *slot))
+            || self.running.iter().any(|(s, l)| {
+                s.project == scope.project
+                    && l.store
+                        .live_threads()
+                        .iter()
+                        .any(|id| s != scope || (id != source && Some(id.as_str()) != opened))
+            })
+    }
+
+    fn checkpoint_policy(&self) -> crate::worktrees::GitDiffPolicy {
+        crate::worktrees::GitDiffPolicy {
+            state_dir: self.state_dir.clone(),
+            codex_home: self.config.codex_home.clone(),
+            allow_outside_workspace: false,
+        }
+    }
+
+    pub(super) fn apply_checkpoint(
+        &mut self,
+        scope: &Scope,
+        source: &str,
+        turn: &str,
+        op: &wire::CheckpointOperation,
+        opened: Option<&str>,
+    ) -> io::Result<(PathBuf, Option<String>)> {
+        let shared = self.shared_checkout(scope, source, opened);
+        let result =
+            self.checkpoints
+                .apply(scope, source, turn, op, &self.checkpoint_policy(), shared);
+        if matches!(op, wire::CheckpointOperation::Restore { .. })
+            && let Some(live) = self.running.get_mut(scope)
+        {
+            live.store.refresh_checkpoint_row(source);
+            if let Ok((_, Some(reference))) = &result {
+                live.store
+                    .post_notice(format!("Files restored. Pre-rewind safety: {reference}"));
+            }
+        }
+        result.map(|(path, reference)| {
+            (
+                path,
+                reference.map(|r| format!("Files restored. Pre-rewind safety: {r}")),
+            )
+        })
+    }
+
     /// Resolve, select and open the target. Nothing starts on an error.
     fn launch_handoff(&mut self, prep: Preparing) -> Result<(), (Replier, String)> {
         let Preparing {
+            checkpoint,
             export_to,
             source: src,
             start,
@@ -771,6 +825,12 @@ impl Engine {
             fail!("The session's history is not loaded. Open it and try again.".into());
         };
         let mut items = handoff::handoff_items(timeline);
+        if let Some((turn, _)) = &checkpoint {
+            let Some(at) = items.iter().position(|i| &i.turn == turn) else {
+                fail!("Load the checkpoint turn before continuing.".into())
+            };
+            items.truncate(at);
+        }
         if let Some((target, id)) = &export_to
             && let Err(e) =
                 self.restore_export_boundary(*id, target, &src, &start.source, &mut items)
@@ -930,8 +990,71 @@ impl Engine {
         } else {
             None
         };
+        let project = if let Some((turn, op)) = checkpoint {
+            let native = if src.route.runtime == Runtime::Codex
+                && !matches!(op, wire::CheckpointOperation::Fork)
+                && let Replier::Client(client, key) = &reply
+            {
+                let live = &self.running[&src];
+                let caps = live.store.command_caps(Some(&start.source));
+                if caps.fork_before_turn || caps.methods.contains("thread/rollback") {
+                    if live.opening.is_some()
+                        || live.launching.is_some()
+                        || !live.store.can_manage_thread(&start.source)
+                    {
+                        fail!("Wait for the source thread to become idle.".into())
+                    }
+                    Some((*client, key.clone()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(request) = native {
+                if matches!(
+                    op,
+                    wire::CheckpointOperation::Restore {
+                        allow_shared: false
+                    }
+                ) && self.shared_checkout(&src, &start.source, None)
+                {
+                    fail!(wire::SHARED_CHECKOUT_WARNING.into())
+                }
+                if let Err(e) = crate::worktrees::checkpoints::validate(
+                    &src,
+                    &self.state_dir,
+                    &start.source,
+                    &turn,
+                    &self.checkpoint_policy(),
+                ) {
+                    fail!(e.to_string())
+                }
+                let live = self.running.get_mut(&src).unwrap();
+                if let Err(e) = live.store.fork_before_turn(&start.source, &turn) {
+                    fail!(e.to_string())
+                }
+                live.opening = Some(request.clone());
+                self.checkpoint_forks.insert(
+                    src,
+                    CheckpointFork {
+                        request,
+                        source: start.source,
+                        turn,
+                        op,
+                    },
+                );
+                return Ok(());
+            }
+            match self.apply_checkpoint(&src, &start.source, &turn, &op, None) {
+                Ok((path, _)) => path,
+                Err(e) => fail!(e.to_string()),
+            }
+        } else {
+            src.project.clone()
+        };
         let target = match canonical_scope(Scope {
-            project: src.project.clone(),
+            project,
             route: start.route(),
         }) {
             Ok(t) => t,

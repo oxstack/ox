@@ -34,6 +34,8 @@ pub enum WorkerApprovals {
 pub struct Behavior {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub queue_next: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_shared_checkout_rewind: bool,
     pub enter_sends: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub terminal_option_as_alt: bool,
@@ -72,6 +74,7 @@ impl Default for Behavior {
     fn default() -> Self {
         Self {
             queue_next: false,
+            allow_shared_checkout_rewind: false,
             enter_sends: true,
             terminal_option_as_alt: false,
             terminal_confirm_multiline_paste: false,
@@ -210,6 +213,9 @@ fn write_at(path: &Path, expected: &str, next: Behavior) -> io::Result<Outcome> 
         unreachable!()
     };
     object.extend(fields);
+    if !next.allow_shared_checkout_rewind {
+        object.remove("allow_shared_checkout_rewind");
+    }
     if !next.queue_next {
         object.remove("queue_next");
     }

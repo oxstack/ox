@@ -847,6 +847,38 @@ struct BoundedGitOutput {
     truncated: bool,
 }
 
+/// Run Git with the same isolated environment and process group as review reads.
+pub fn checkpoint_git(
+    repo: &Path,
+    index: &Path,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> io::Result<Vec<u8>> {
+    let mut cmd = super::git(repo);
+    // Status compares with the snapshot index, and restore uses it to
+    // remove captured additions. A fork must initialize its own index.
+    if matches!(
+        args.first(),
+        Some(&("read-tree" | "status" | "add" | "write-tree" | "restore"))
+    ) {
+        cmd.env("GIT_INDEX_FILE", index);
+    } else {
+        cmd.env_remove("GIT_INDEX_FILE");
+    }
+    cmd.args(["-c", "commit.gpgsign=false"])
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("GIT_AUTHOR_NAME", "OX")
+        .env("GIT_AUTHOR_EMAIL", "checkpoint@localhost")
+        .env("GIT_COMMITTER_NAME", "OX")
+        .env("GIT_COMMITTER_EMAIL", "checkpoint@localhost")
+        .args(args);
+    let out = read_bounded_git_bytes(&mut cmd, 1024 * 1024, timeout)?;
+    if out.truncated {
+        return Err(io::Error::other("Checkpoint listing too large"));
+    }
+    Ok(out.stdout)
+}
+
 fn read_bounded_git_bytes(
     cmd: &mut Command,
     max_bytes: usize,

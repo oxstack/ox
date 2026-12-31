@@ -78,6 +78,7 @@ actions! {
     // A replica asks the session host for a thread's last items, or with an item
     // (turn, id) for the page before it. The host answers that connection alone.
     ReadItems(String,Option<(String,String)>)=>Target::Host,
+    Checkpoint(String,String,crate::host_protocol::CheckpointOperation)=>Target::Host,
     ReadGitDiff(Option<String>,crate::host_protocol::GitDiffScope)=>Target::Host,
     SearchThreads(String)=>Target::Runtime(Operation::SearchThreads),
     MoreThreads=>Target::Runtime(Operation::MoreThreads),
@@ -131,6 +132,7 @@ impl Store {
             && !matches!(
                 action,
                 Action::SetAccess(..)
+                    | Action::Checkpoint(..)
                     | Action::ExecuteCommand(_)
                     | Action::NativeCommand(..)
                     | Action::PaletteCommand(..)
@@ -207,6 +209,11 @@ impl Store {
             Action::ReadItems(..) => {
                 return Err(io::Error::other(
                     "Only the OX session host sends a thread's items.",
+                ));
+            }
+            Action::Checkpoint(..) => {
+                return Err(io::Error::other(
+                    "Turn checkpoints require the OX session host.",
                 ));
             }
             Action::ReadGitDiff(..) => {

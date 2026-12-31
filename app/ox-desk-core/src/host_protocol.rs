@@ -42,6 +42,19 @@ pub const OXA_VERSION: u32 = 10;
 /// `Action::ReadItems`. Version 12 sends scope and timeline details as merge patches
 /// ([`patch`]). Keep that baseline even as optional features are added.
 pub const MIN_VERSION: u32 = MERGE_PATCH_VERSION;
+pub const SHARED_CHECKOUT_WARNING: &str =
+    "Another session shares this checkout. Confirm shared restore to replace its files.";
+pub const TURN_CHECKPOINTS: &str = "turn_checkpoints";
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointOperation {
+    Fork,
+    Conversation,
+    Restore { allow_shared: bool },
+}
+
+pub const OUTBOX_DEDUPE: &str = "outbox_dedupe";
 /// Advertised both at hello and on the subscribed scope of the owning engine.
 pub const PROMPT_QUEUE_CAPABILITY: &str = "prompt_queue";
 /// Version 13 adds an optional client declaration after the host hello.
@@ -1081,6 +1094,9 @@ pub enum Server {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GitDiffScope {
+    Checkpoint {
+        turn: String,
+    },
     /// Working tree + staged changes vs `HEAD`, plus bounded untracked file summaries.
     Uncommitted,
     /// Three-dot `base...HEAD` merge-base diff (`None` auto-detects the repository's default base branch).
@@ -1098,6 +1114,7 @@ pub enum GitDiffScope {
 impl GitDiffScope {
     pub fn is_valid(&self) -> bool {
         match self {
+            Self::Checkpoint { turn } => !turn.is_empty() && turn.len() <= 512,
             Self::Uncommitted => true,
             Self::Branch { base } => base.as_ref().is_none_or(|b| valid_git_diff_ref(b)),
             Self::WorkerResult { job_id } => job_id.as_ref().is_none_or(|id| {
