@@ -173,6 +173,8 @@ pub struct PlannerHostCandidate {
     pub online: bool,
     pub has_project: bool,
     pub may_launch: bool,
+    pub supports_move: bool,
+    pub routes_known: bool,
     pub by_name_only: bool,
     pub allow_local_only: bool,
     pub routes: Vec<Route>,
@@ -185,6 +187,8 @@ pub struct PlannerHostCandidate {
 pub struct PlannerInputs<'a> {
     pub current_route: Route,
     pub current_model: Option<String>,
+    /// True when planning for an already started session (`MoveSession` preserves exact `current_route`).
+    pub has_existing_session: bool,
     pub draft_hint: &'a str,
     pub local_host_id: &'a str,
     pub local_host_name: &'a str,
@@ -867,11 +871,25 @@ pub fn build_execution_plan(inputs: &PlannerInputs<'_>) -> ExecutionPlan {
     }
 
     // 4. ParallelFleet: pick least-loaded eligible paired peer host (or an available local worker-capable route).
+    // For an existing session (`has_existing_session`), `MoveSession` preserves the thread's exact
+    // `(runtime, billing)` route and cannot switch routes mid-thread, so only paired hosts that
+    // support session moves and have verified availability of `inputs.current_route` are eligible.
     let best_peer = inputs
         .peer_hosts
         .iter()
         .filter(|h| {
-            !h.is_local && h.online && h.may_launch && !h.by_name_only && !h.routes.is_empty()
+            !h.is_local
+                && h.online
+                && !h.by_name_only
+                && !h.routes.is_empty()
+                && if inputs.has_existing_session {
+                    h.supports_move
+                        && h.routes_known
+                        && inputs.current_route.runtime.supports_session_moves()
+                        && h.routes.contains(&inputs.current_route)
+                } else {
+                    h.may_launch
+                }
         })
         .max_by(|a, b| {
             host_headroom_score(a.resources.as_ref())
@@ -888,13 +906,16 @@ pub fn build_execution_plan(inputs: &PlannerInputs<'_>) -> ExecutionPlan {
             .cloned()
     };
     if let Some(peer) = best_peer {
-        let peer_route = peer
-            .routes
-            .iter()
-            .find(|r| **r == inputs.current_route && r.runtime.supports_workers())
-            .or_else(|| peer.routes.iter().find(|r| r.runtime.supports_workers()))
-            .unwrap_or(&peer.routes[0])
-            .clone();
+        let peer_route = if inputs.has_existing_session {
+            inputs.current_route.clone()
+        } else {
+            peer.routes
+                .iter()
+                .find(|r| **r == inputs.current_route && r.runtime.supports_workers())
+                .or_else(|| peer.routes.iter().find(|r| r.runtime.supports_workers()))
+                .unwrap_or(&peer.routes[0])
+                .clone()
+        };
         let mut warnings = Vec::new();
         if !peer.has_project {
             warnings.push(format!(
@@ -1066,6 +1087,7 @@ mod tests {
         let plan = build_execution_plan(&PlannerInputs {
             current_route: codex_sub,
             current_model: None,
+            has_existing_session: false,
             draft_hint: "quick web research on wayland protocols",
             local_host_id: "host-local",
             local_host_name: "yoga",
@@ -1128,6 +1150,7 @@ mod tests {
         let without_flag = build_execution_plan(&PlannerInputs {
             current_route: Route::CODEX_SUBSCRIPTION,
             current_model: None,
+            has_existing_session: false,
             draft_hint: "",
             local_host_id: "host-a",
             local_host_name: "workstation",
@@ -1152,6 +1175,7 @@ mod tests {
         let with_flag = build_execution_plan(&PlannerInputs {
             current_route: Route::CODEX_SUBSCRIPTION,
             current_model: None,
+            has_existing_session: false,
             draft_hint: "confidential local audit",
             local_host_id: "host-a",
             local_host_name: "workstation",
@@ -1186,6 +1210,8 @@ mod tests {
             online: true,
             has_project: true,
             may_launch: true,
+            supports_move: true,
+            routes_known: true,
             by_name_only: false,
             allow_local_only: false,
             routes: vec![Route::CODEX_SUBSCRIPTION],
@@ -1199,6 +1225,8 @@ mod tests {
             online: true,
             has_project: true,
             may_launch: true,
+            supports_move: true,
+            routes_known: true,
             by_name_only: false,
             allow_local_only: false,
             routes: vec![Route::CODEX_SUBSCRIPTION],
@@ -1212,6 +1240,8 @@ mod tests {
             online: true,
             has_project: true,
             may_launch: true,
+            supports_move: true,
+            routes_known: true,
             by_name_only: true,
             allow_local_only: false,
             routes: vec![Route::CODEX_SUBSCRIPTION],
@@ -1221,6 +1251,7 @@ mod tests {
         let plan = build_execution_plan(&PlannerInputs {
             current_route: Route::CODEX_SUBSCRIPTION,
             current_model: None,
+            has_existing_session: true,
             draft_hint: "",
             local_host_id: "local",
             local_host_name: "laptop",
@@ -1276,6 +1307,7 @@ mod tests {
         let cloud_plan = build_execution_plan(&PlannerInputs {
             current_route: Route::CODEX_SUBSCRIPTION,
             current_model: None,
+            has_existing_session: false,
             draft_hint: "private audit",
             local_host_id: "host-a",
             local_host_name: "workstation",
@@ -1320,6 +1352,7 @@ mod tests {
         let loopback_plan = build_execution_plan(&PlannerInputs {
             current_route: Route::CODEX_SUBSCRIPTION,
             current_model: None,
+            has_existing_session: false,
             draft_hint: "private audit",
             local_host_id: "host-a",
             local_host_name: "workstation",
@@ -1356,6 +1389,7 @@ mod tests {
         let plan = build_execution_plan(&PlannerInputs {
             current_route: historical_codex.clone(),
             current_model: Some("gpt-5".into()),
+            has_existing_session: true,
             draft_hint: "",
             local_host_id: "host-a",
             local_host_name: "workstation",
@@ -1395,5 +1429,131 @@ mod tests {
         assert!(!is_local_inference_endpoint("https://ab日本語.c"));
         assert!(!is_local_inference_endpoint("https://a日本語.co:11434"));
         assert!(!is_local_inference_endpoint("https://.localhost"));
+    }
+
+    #[test]
+    fn parallel_fleet_restricts_remote_candidates_to_exact_session_route_for_existing_sessions_only()
+     {
+        let api_only_route = Route::codex_api("openai/gpt-5-mini".into());
+        let api_only_peer = PlannerHostCandidate {
+            id: "peer-api-only".into(),
+            name: "api-worker".into(),
+            is_local: false,
+            online: true,
+            has_project: true,
+            may_launch: true,
+            supports_move: true,
+            routes_known: true,
+            by_name_only: false,
+            allow_local_only: false,
+            routes: vec![api_only_route.clone()],
+            resources: Some(sample_resources(0.5, 60, vec!["RTX 4090".into()])),
+            labels: vec![],
+        };
+        let sub_capable_peer = PlannerHostCandidate {
+            id: "peer-sub".into(),
+            name: "studio-sub".into(),
+            is_local: false,
+            online: true,
+            has_project: true,
+            may_launch: true,
+            supports_move: true,
+            routes_known: true,
+            by_name_only: false,
+            allow_local_only: false,
+            routes: vec![api_only_route.clone(), Route::CODEX_SUBSCRIPTION],
+            resources: Some(sample_resources(2.0, 48, vec![])),
+            labels: vec![],
+        };
+
+        // 1. Existing Codex subscription session with ONLY an API-only peer:
+        //    must NOT recommend `peer-api-only` as a remote move destination.
+        let existing_with_api_only = build_execution_plan(&PlannerInputs {
+            current_route: Route::CODEX_SUBSCRIPTION,
+            current_model: None,
+            has_existing_session: true,
+            draft_hint: "",
+            local_host_id: "local",
+            local_host_name: "laptop",
+            local_routes: &[Route::CODEX_SUBSCRIPTION],
+            local_resources: Some(&sample_resources(8.0, 16, vec![])),
+            subscription_usage: None,
+            peer_hosts: std::slice::from_ref(&api_only_peer),
+            routing_policies: &[],
+            allow_local_only: false,
+            sensitivity_cap: None,
+            local_api_aliases: &BTreeSet::new(),
+            now_secs: 1_800_000_000,
+        });
+        let local_fallback = existing_with_api_only
+            .options
+            .iter()
+            .find(|o| o.preset == PlanPreset::ParallelFleet)
+            .unwrap();
+        assert!(
+            !local_fallback.remote_host,
+            "API-only peer must not be recommended as a ParallelFleet move target for a Codex subscription session"
+        );
+        assert_eq!(local_fallback.host_id.as_deref(), Some("local"));
+        assert_eq!(local_fallback.route, Route::CODEX_SUBSCRIPTION);
+
+        // 2. Existing Codex subscription session when a subscription-capable peer is also paired:
+        //    `peer-sub` IS recommended (even though `peer-api-only` has lighter load) with exact route!
+        let peers = [api_only_peer.clone(), sub_capable_peer];
+        let existing_with_both = build_execution_plan(&PlannerInputs {
+            current_route: Route::CODEX_SUBSCRIPTION,
+            current_model: None,
+            has_existing_session: true,
+            draft_hint: "",
+            local_host_id: "local",
+            local_host_name: "laptop",
+            local_routes: &[Route::CODEX_SUBSCRIPTION],
+            local_resources: Some(&sample_resources(8.0, 16, vec![])),
+            subscription_usage: None,
+            peer_hosts: &peers,
+            routing_policies: &[],
+            allow_local_only: false,
+            sensitivity_cap: None,
+            local_api_aliases: &BTreeSet::new(),
+            now_secs: 1_800_000_000,
+        });
+        let matched_remote = existing_with_both
+            .options
+            .iter()
+            .find(|o| o.preset == PlanPreset::ParallelFleet)
+            .unwrap();
+        assert!(matched_remote.remote_host);
+        assert_eq!(matched_remote.host_id.as_deref(), Some("peer-sub"));
+        assert_eq!(matched_remote.route, Route::CODEX_SUBSCRIPTION);
+        assert!(!matched_remote.billing_changes_from_current);
+
+        // 3. Brand-new / unstarted draft (`has_existing_session == false`):
+        //    `peer-api-only` REMAINS eligible so the user can start a fresh session on it!
+        let new_draft_plan = build_execution_plan(&PlannerInputs {
+            current_route: Route::CODEX_SUBSCRIPTION,
+            current_model: None,
+            has_existing_session: false,
+            draft_hint: "",
+            local_host_id: "local",
+            local_host_name: "laptop",
+            local_routes: &[Route::CODEX_SUBSCRIPTION],
+            local_resources: Some(&sample_resources(8.0, 16, vec![])),
+            subscription_usage: None,
+            peer_hosts: std::slice::from_ref(&api_only_peer),
+            routing_policies: &[],
+            allow_local_only: false,
+            sensitivity_cap: None,
+            local_api_aliases: &BTreeSet::new(),
+            now_secs: 1_800_000_000,
+        });
+        let draft_remote = new_draft_plan
+            .options
+            .iter()
+            .find(|o| o.preset == PlanPreset::ParallelFleet)
+            .unwrap();
+        assert!(draft_remote.remote_host);
+        assert_eq!(draft_remote.host_id.as_deref(), Some("peer-api-only"));
+        assert_eq!(draft_remote.route, api_only_route);
+        assert!(draft_remote.billing_changes_from_current);
     }
 }

@@ -662,6 +662,7 @@ impl Engine {
                         self.source_moves.ledger.source_archive(&plan)?.is_some();
                     let extras = MoveSidecarExtras {
                         host_dir: self.host_dir.clone(),
+                        codex_home: self.config.codex_home.clone(),
                         context_chips,
                         workers,
                         pr_watch_summary,

@@ -359,24 +359,61 @@ pub(crate) fn is_protected_ox_secret(
     state_dir: &Path,
     codex_home: Option<&Path>,
 ) -> bool {
-    if let Ok(canon_state) = fs::canonicalize(state_dir)
-        && canonical_target.starts_with(&canon_state)
+    if !state_dir.as_os_str().is_empty() {
+        if canonical_target.starts_with(state_dir) {
+            return true;
+        }
+        if let Ok(canon_state) = fs::canonicalize(state_dir) {
+            if canonical_target.starts_with(&canon_state) {
+                return true;
+            }
+            if canon_state.ends_with(crate::rolling::absorb::SECONDARY)
+                && let Some(host_root) = canon_state.ancestors().nth(2)
+                && !host_root.as_os_str().is_empty()
+                && canonical_target.starts_with(host_root)
+            {
+                return true;
+            }
+        }
+        if state_dir.ends_with(crate::rolling::absorb::SECONDARY)
+            && let Some(host_root) = state_dir.ancestors().nth(2)
+            && !host_root.as_os_str().is_empty()
+            && canonical_target.starts_with(host_root)
+        {
+            return true;
+        }
+    }
+    if canonical_target
+        .components()
+        .any(|c| c.as_os_str() == "secrets-tmp")
     {
         return true;
     }
     if let Some(codex_home) = codex_home
-        && let Ok(canon_codex) = fs::canonicalize(codex_home)
-        && canonical_target.starts_with(&canon_codex)
-        && matches!(
-            canonical_target.file_name().and_then(|n| n.to_str()),
-            Some("ox-api-keys.json" | "auth.json")
-        )
+        && !codex_home.as_os_str().is_empty()
     {
-        return true;
+        let in_codex = canonical_target.starts_with(codex_home)
+            || fs::canonicalize(codex_home)
+                .is_ok_and(|canon_codex| canonical_target.starts_with(&canon_codex));
+        if in_codex
+            && matches!(
+                canonical_target.file_name().and_then(|n| n.to_str()),
+                Some("ox-api-keys.json" | "auth.json" | ".credentials.json")
+            )
+        {
+            return true;
+        }
     }
     matches!(
         canonical_target.file_name().and_then(|n| n.to_str()),
-        Some("ox-api-keys.json" | "iroh-key.json" | "relay.json")
+        Some(
+            "ox-api-keys.json"
+                | "auth.json"
+                | ".credentials.json"
+                | "iroh-key.json"
+                | "relay.json"
+                | "mobile-push-relay.json"
+        )
     )
 }
 
@@ -664,7 +701,15 @@ fn walk_workspace_files(
             if !is_file {
                 continue;
             }
-            if matches!(name, "ox-api-keys.json" | "iroh-key.json" | "relay.json") {
+            if matches!(
+                name,
+                "ox-api-keys.json"
+                    | "auth.json"
+                    | ".credentials.json"
+                    | "iroh-key.json"
+                    | "relay.json"
+                    | "mobile-push-relay.json"
+            ) {
                 continue;
             }
 

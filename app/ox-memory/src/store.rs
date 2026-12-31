@@ -496,26 +496,33 @@ impl MemoryStore {
                 && file.entries[idx].source_run.as_deref() != Some(run.as_str())
             {
                 file.entries[idx].source_run = Some(run);
+                file.entries[idx].cleared_provenance.remove("source_run");
                 changed = true;
             }
-            if let Some(at) = provenance.verified_at
-                && file.entries[idx].verified_at != Some(at)
-            {
-                file.entries[idx].verified_at = Some(at);
-                file.entries[idx].stale_reason = None;
-                file.entries[idx].stale_since = None;
-                changed = true;
+            if let Some(at) = provenance.verified_at {
+                let had_stale = file.entries[idx].stale_reason.is_some()
+                    || file.entries[idx].stale_since.is_some();
+                if file.entries[idx].verified_at != Some(at) || had_stale {
+                    file.entries[idx].verified_at = Some(at);
+                    file.entries[idx].cleared_provenance.remove("verified");
+                    file.entries[idx].clear_provenance_fields(&["stale"]);
+                    changed = true;
+                }
             }
             if let Some(host) = provenance.verified_host
                 && file.entries[idx].verified_host.as_deref() != Some(host.as_str())
             {
                 file.entries[idx].verified_host = Some(host);
+                file.entries[idx].cleared_provenance.remove("verified");
                 changed = true;
             }
             if let Some(cap) = provenance.applies_to_capability
                 && file.entries[idx].applies_to_capability.as_deref() != Some(cap.as_str())
             {
                 file.entries[idx].applies_to_capability = Some(cap);
+                file.entries[idx]
+                    .cleared_provenance
+                    .remove("applies_to_capability");
                 changed = true;
             }
             if changed {
@@ -2128,5 +2135,123 @@ mod tests {
         let absorbed_ba = read_entry(dir_gen2.join("peer-b.json"));
         assert_eq!(absorbed_ab, absorbed_ba);
         assert_eq!(absorbed_ab, final_a1);
+    }
+
+    #[test]
+    fn deduplication_refresh_records_stale_tombstone_and_keeps_stale_cleared_across_peer_merges() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_a = MemoryStore::open(tmp.path().join("peer-a.json"));
+        let store_b = MemoryStore::open(tmp.path().join("peer-b.json"));
+
+        // 1. Peer A creates a verified fact and marks it stale, then syncs to Peer B so
+        //    BOTH peers hold the stale fact.
+        let initial = store_a
+            .upsert_with_provenance(
+                NewMemory {
+                    id: None,
+                    scope: Scope::Project("github.com/oxstack/ox".into()),
+                    kind: Kind::Fact,
+                    sensitivity: Sensitivity::Private,
+                    text: "Run ./scripts/verify-db.sh before migrations.".into(),
+                    tags: vec!["db".into()],
+                    pin: true,
+                    source_host: "host-a".into(),
+                },
+                MemoryProvenance {
+                    source_run: Some("turn-1".into()),
+                    verified_at: Some(1_700_000_000),
+                    verified_host: Some("host-a".into()),
+                    applies_to_capability: None,
+                },
+            )
+            .unwrap()
+            .entry()
+            .clone();
+        let stale_on_a = store_a
+            .mark_stale(
+                &initial.id,
+                "Script exited 1 while Postgres container was stopped.",
+                1_700_000_500,
+                "host-a",
+            )
+            .unwrap();
+        assert!(stale_on_a.stale_reason.is_some());
+
+        let (initial_export, _) = store_a.export_peer_since(0).unwrap();
+        store_b.merge_remote(&initial_export).unwrap();
+        let b_before = store_b
+            .list(None, None, Sensitivity::LocalOnly)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(b_before.id, initial.id);
+        assert_eq!(
+            b_before.stale_reason.as_deref(),
+            Some("Script exited 1 while Postgres container was stopped.")
+        );
+
+        // 2. Agent on Peer A saves the SAME text (`id: None`) with a newer `verified_at`,
+        //    exercising the deduplication refresh branch.
+        let refreshed = match store_a
+            .upsert_with_provenance(
+                NewMemory {
+                    id: None,
+                    scope: Scope::Project("github.com/oxstack/ox".into()),
+                    kind: Kind::Fact,
+                    sensitivity: Sensitivity::Private,
+                    text: "Run ./scripts/verify-db.sh before migrations.".into(),
+                    tags: vec!["db".into()],
+                    pin: true,
+                    source_host: "host-a".into(),
+                },
+                MemoryProvenance {
+                    source_run: Some("turn-2".into()),
+                    verified_at: Some(1_700_001_000),
+                    verified_host: Some("host-a".into()),
+                    applies_to_capability: None,
+                },
+            )
+            .unwrap()
+        {
+            UpsertOutcome::Updated(entry) => entry,
+            other => panic!("expected deduplication refresh Updated, got {other:?}"),
+        };
+        assert_eq!(refreshed.id, initial.id);
+        assert_eq!(refreshed.stale_reason, None);
+        assert_eq!(refreshed.stale_since, None);
+        assert!(
+            refreshed.cleared_provenance.contains("stale"),
+            "deduplication refresh must record 'stale' in cleared_provenance"
+        );
+
+        // 3. Merge A -> B, then B -> A (and A -> B again at equal revision):
+        //    stale metadata must stay cleared on BOTH peers without resurrection!
+        let (a_to_b, _) = store_a.export_peer_since(0).unwrap();
+        store_b.merge_remote(&a_to_b).unwrap();
+        let (b_to_a, _) = store_b.export_peer_since(0).unwrap();
+        store_a.merge_remote(&b_to_a).unwrap();
+        let (a_again, _) = store_a.export_peer_since(0).unwrap();
+        store_b.merge_remote(&a_again).unwrap();
+
+        for (label, store) in [("peer-a", &store_a), ("peer-b", &store_b)] {
+            let items = store.list(None, None, Sensitivity::LocalOnly).unwrap();
+            assert_eq!(items.len(), 1);
+            let item = &items[0];
+            assert_eq!(item.id, initial.id);
+            assert_eq!(
+                item.stale_reason, None,
+                "{label} resurrected stale_reason after peer sync: {item:?}"
+            );
+            assert_eq!(
+                item.stale_since, None,
+                "{label} resurrected stale_since after peer sync: {item:?}"
+            );
+            assert!(
+                item.cleared_provenance.contains("stale"),
+                "{label} lost 'stale' cleared_provenance marker"
+            );
+            assert_eq!(item.verified_at, Some(1_700_001_000));
+            assert!(!item.is_stale(None));
+        }
     }
 }

@@ -857,9 +857,36 @@ pub(crate) fn plan_mobile_execution_application(
     let has_started_thread = owner.is_some() && !creating;
     if option.remote_host {
         if has_started_thread {
-            return MobilePlanApplication::OpenPortableTask {
-                host_id: option.host_id.clone(),
+            if current_route.is_some_and(|route| route == &option.route) {
+                return MobilePlanApplication::OpenPortableTask {
+                    host_id: option.host_id.clone(),
+                };
+            }
+            let active_label = current_route
+                .map(Route::label)
+                .unwrap_or_else(|| "its current route".into());
+            let button_label = if matched_pairing.is_some() {
+                format!("Switch to {}", option.host)
+            } else {
+                "Open Hosts".into()
             };
+            let notice = format!(
+                "{} on {} uses {}, while this session uses {} and cannot change routes mid-thread. Switch to {} to start a new session on {}, or use Continue elsewhere for a host supporting {}.",
+                option.preset.title(),
+                option.host,
+                option.route.label(),
+                active_label,
+                option.host,
+                option.route.label(),
+                active_label,
+            );
+            return MobilePlanApplication::RemoteDraft(MobileRemoteDraftAction {
+                target_pairing: matched_pairing,
+                host_name: option.host.clone(),
+                route: option.route.clone(),
+                button_label,
+                notice,
+            });
         }
         let button_label = if matched_pairing.is_some() {
             format!("Switch to {}", option.host)
@@ -1723,7 +1750,7 @@ mod tests {
             warnings: vec![],
         };
 
-        // Active thread -> opens Portable Task preflight ("Continue elsewhere…").
+        // Active thread -> opens Portable Task preflight ("Continue elsewhere…") when route matches.
         assert_eq!(
             plan_mobile_execution_application(
                 &remote_opt,
@@ -1736,6 +1763,50 @@ mod tests {
                 host_id: Some("host-studio-uuid".into()),
             }
         );
+
+        // Active thread + route-incompatible remote option (e.g. from an older host or stale plan) ->
+        // must NEVER open Portable Task against a blocked destination; guides user to start a new session!
+        let mismatched_remote_opt = PlanOption {
+            route: Route::codex_api("openai/gpt-5-mini".into()),
+            billing_changes_from_current: true,
+            ..remote_opt.clone()
+        };
+        match plan_mobile_execution_application(
+            &mismatched_remote_opt,
+            Some("t-active"),
+            false,
+            Some(&Route::CODEX_SUBSCRIPTION),
+            Some("pair-studio".into()),
+        ) {
+            MobilePlanApplication::RemoteDraft(action) => {
+                assert_eq!(action.target_pairing.as_deref(), Some("pair-studio"));
+                assert_eq!(action.route, Route::codex_api("openai/gpt-5-mini".into()));
+                assert!(action.notice.contains("cannot change routes mid-thread"));
+            }
+            other => panic!(
+                "expected RemoteDraft guard for mismatched active session route, got {other:?}"
+            ),
+        }
+
+        // Active thread + unknown active route (`None`) ->
+        // must not preselect a remote destination without route confirmation.
+        match plan_mobile_execution_application(
+            &remote_opt,
+            Some("t-active"),
+            false,
+            None,
+            Some("pair-studio".into()),
+        ) {
+            MobilePlanApplication::RemoteDraft(action) => {
+                assert_eq!(action.target_pairing.as_deref(), Some("pair-studio"));
+                assert_eq!(action.route, Route::CODEX_SUBSCRIPTION);
+                assert!(action.notice.contains("cannot change routes mid-thread"));
+                assert!(action.notice.contains("its current route"));
+            }
+            other => panic!(
+                "expected RemoteDraft guard when active session route is unknown, got {other:?}"
+            ),
+        }
 
         // Unstarted draft (`owner == None` or `creating == true`) with paired host ->
         // preserves draft and returns actionable 1-tap `Switch to mac-studio` notice!

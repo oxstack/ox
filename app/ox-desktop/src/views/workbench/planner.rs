@@ -160,18 +160,33 @@ impl Workbench {
             .as_ref()
             .and_then(|s| s.selected())
             .map(str::to_owned);
+        let active_thread_route = owner
+            .as_deref()
+            .and_then(|thread| self.store.as_ref().map(|s| s.thread_route(Some(thread))));
 
-        // Remote fleet host target: open Continue Elsewhere preflight (for an active thread)
-        // or surface clear guidance without silently auto-sending.
+        // Remote fleet host target: open Continue Elsewhere preflight (for an active thread
+        // whose route matches `option.route`) or surface clear guidance without silently auto-sending.
         if option.remote_host {
             self.close_execution_planner(cx);
-            if owner.is_some() {
-                self.open_portable_task(option.host_id.clone(), cx);
-                self.launch_notice = Some(format!(
-                    "Selected {} on {}. Review destination preflight below to continue there.",
-                    option.preset.title(),
-                    option.host
-                ));
+            if let Some(ref thread_route) = active_thread_route {
+                if &option.route == thread_route {
+                    self.open_portable_task(option.host_id.clone(), cx);
+                    self.launch_notice = Some(format!(
+                        "Selected {} on {}. Review destination preflight below to continue there.",
+                        option.preset.title(),
+                        option.host
+                    ));
+                } else {
+                    self.launch_notice = Some(format!(
+                        "{} on {} uses {}, while this session uses {} and cannot change routes mid-thread. Open {} from the sidebar to start a new session on {}.",
+                        option.preset.title(),
+                        option.host,
+                        option.route.label(),
+                        thread_route.label(),
+                        option.host,
+                        option.route.label()
+                    ));
+                }
             } else {
                 self.launch_notice = Some(format!(
                     "Selected {} on {} ({}). Open that host from the sidebar or start a worker to run remotely.",

@@ -3532,7 +3532,7 @@ mod tests {
                 "    with open(tmp, 'w') as f:\n",
                 "        f.write(str(os.getpid()))\n",
                 "    os.replace(tmp, p)\n",
-                "    time.sleep(5)\n",
+                "    time.sleep(60)\n",
                 "    os._exit(0)\n",
                 "while not os.path.exists(p):\n",
                 "    time.sleep(0.005)\n",
@@ -3547,18 +3547,19 @@ mod tests {
         );
 
         let started = Instant::now();
-        // 500ms gives python3 + fork() + setsid() headroom on macos-26-intel (raced 200ms in CI run 52915505554).
+        // 2s gives python3 + fork() + setsid() ample headroom on macos-26-intel under parallel
+        // test load while remaining 30x shorter than the detached descendant's 60s pipe-holding sleep.
         let outcome = execute_routine_preflight(
             cwd,
             false,
             "routine-setsid-pipe-holder",
             Some(&cmd),
-            Duration::from_millis(500),
+            Duration::from_secs(2),
         );
         let elapsed = started.elapsed();
         assert!(
-            elapsed < Duration::from_millis(1500),
-            "setsid descendant holding stdout/stderr open blocked past 500ms deadline: {elapsed:?}"
+            elapsed < Duration::from_secs(10),
+            "setsid descendant holding stdout/stderr open blocked past 2s deadline: {elapsed:?}"
         );
         assert!(
             pid_file.exists(),

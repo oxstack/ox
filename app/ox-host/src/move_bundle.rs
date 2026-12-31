@@ -66,6 +66,7 @@ impl From<&SessionView> for Presentation {
 #[derive(Clone, Debug)]
 pub(crate) struct MoveSidecarExtras {
     pub(crate) host_dir: PathBuf,
+    pub(crate) codex_home: Option<PathBuf>,
     pub(crate) context_chips: Vec<String>,
     pub(crate) workers: Vec<PortableWorkerSummary>,
     pub(crate) pr_watch_summary: Option<String>,
@@ -77,6 +78,7 @@ impl Default for MoveSidecarExtras {
     fn default() -> Self {
         Self {
             host_dir: PathBuf::new(),
+            codex_home: None,
             context_chips: Vec::new(),
             workers: Vec::new(),
             pr_watch_summary: None,
@@ -457,8 +459,10 @@ pub(crate) fn capture_portable_workspace_snapshot(
     }
 
     // Non-Git / scratch workspace fallback: bounded `O_NOFOLLOW` scan inside `scope.project`
-    // that refuses symlinks, never follows parent `..`, and skips `.git` / hidden state.
-    let (dirty_files, excerpt, truncated) = scan_regular_workspace_nofollow(&scope.project);
+    // that refuses symlinks, never follows parent `..`, skips `.git` / hidden state, and
+    // filters protected OX/Codex/Claude secret files and directories before traversing or opening.
+    let (dirty_files, excerpt, truncated) =
+        scan_regular_workspace_nofollow(&scope.project, state_dir, codex_home);
     PortableWorkspaceSnapshot {
         repository,
         head_commit: fallback_commit,
@@ -473,8 +477,13 @@ pub(crate) fn capture_portable_workspace_snapshot(
 }
 
 /// Walk at most 2 levels of regular files under `root`, refusing symlinks at every
-/// directory and file step (`symlink_metadata` + `O_NOFOLLOW`) and never escaping `root`.
-fn scan_regular_workspace_nofollow(root: &Path) -> (usize, Option<String>, bool) {
+/// directory and file step (`symlink_metadata` + `O_NOFOLLOW`), excluding protected
+/// OX/Codex/Claude secrets before directory traversal or file open, and never escaping `root`.
+fn scan_regular_workspace_nofollow(
+    root: &Path,
+    state_dir: &Path,
+    codex_home: Option<&Path>,
+) -> (usize, Option<String>, bool) {
     let Ok(root_meta) = fs::symlink_metadata(root) else {
         return (0, None, false);
     };
@@ -484,6 +493,9 @@ fn scan_regular_workspace_nofollow(root: &Path) -> (usize, Option<String>, bool)
     let Ok(canon_root) = root.canonicalize() else {
         return (0, None, false);
     };
+    if crate::workspace_files::is_protected_ox_secret(&canon_root, state_dir, codex_home) {
+        return (0, None, false);
+    }
     let mut files_count = 0usize;
     let mut excerpt = String::new();
     let mut truncated = false;
@@ -517,6 +529,9 @@ fn scan_regular_workspace_nofollow(root: &Path) -> (usize, Option<String>, bool)
                 continue;
             };
             if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+                continue;
+            }
+            if crate::workspace_files::is_protected_ox_secret(&path, state_dir, codex_home) {
                 continue;
             }
             if meta.is_dir() {
@@ -586,9 +601,14 @@ fn build_move_portable_bundle(
     let native_thread = plan.source.native.as_str();
     let (objective, handoff_excerpt, total_items, omitted_items) =
         portable_objective_and_excerpt(timeline, &presentation.title);
+    let effective_state = if state_dir.as_os_str().is_empty() {
+        extras.host_dir.as_path()
+    } else {
+        state_dir
+    };
     let workspace = capture_portable_workspace_snapshot(
-        state_dir,
-        None,
+        effective_state,
+        extras.codex_home.as_deref(),
         &plan.source.scope,
         Some(native_thread),
         commit,
@@ -1018,11 +1038,118 @@ mod tests {
         fs::write(&outside, "DO_NOT_FOLLOW_SYMLINK").unwrap();
         std::os::unix::fs::symlink(&outside, scratch.join("link.txt")).unwrap();
 
-        let (count, excerpt, _) = scan_regular_workspace_nofollow(&scratch);
+        let (count, excerpt, _) =
+            scan_regular_workspace_nofollow(&scratch, &root.join("state"), None);
         assert_eq!(count, 1);
         let text = excerpt.unwrap();
         assert!(text.contains("safe note"));
         assert!(!text.contains("DO_NOT_FOLLOW_SYMLINK"));
+    }
+
+    #[test]
+    fn scratch_workspace_snapshot_excludes_protected_secret_files_and_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let scratch = root.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+
+        // Direct credential files inside a non-Git scratch directory.
+        fs::write(
+            scratch.join("ox-api-keys.json"),
+            "{\"openai\":\"sk-live-secret\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            scratch.join("auth.json"),
+            "{\"access_token\":\"jwt-live-secret\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            scratch.join("iroh-key.json"),
+            "{\"secret_key\":\"iroh-private-secret\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            scratch.join("relay.json"),
+            "{\"token\":\"relay-operator-secret\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            scratch.join("mobile-push-relay.json"),
+            "{\"token\":\"push-relay-secret\"}\n",
+        )
+        .unwrap();
+
+        // Nested Codex/Claude/OX secret directories and host state directory inside the scratch folder.
+        let nested_codex = scratch.join(".codex");
+        fs::create_dir_all(&nested_codex).unwrap();
+        fs::write(
+            nested_codex.join("auth.json"),
+            "{\"refresh_token\":\"nested-codex-secret\"}\n",
+        )
+        .unwrap();
+        let nested_claude = scratch.join(".claude");
+        fs::create_dir_all(&nested_claude).unwrap();
+        fs::write(
+            nested_claude.join(".credentials.json"),
+            "{\"claudeAiOauth\":\"nested-claude-secret\"}\n",
+        )
+        .unwrap();
+        let state_dir = scratch.join("host-state");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(
+            state_dir.join("remote.json"),
+            "{\"pairing\":\"host-state-secret\"}\n",
+        )
+        .unwrap();
+        let vault_dir = scratch.join("secrets-tmp");
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::write(vault_dir.join("lease.txt"), "vault-lease-secret\n").unwrap();
+
+        // One legitimate source file.
+        fs::write(scratch.join("notes.txt"), "hello portable scratch\n").unwrap();
+
+        let scope = Scope {
+            project: scratch.clone(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        for codex_opt in [None, Some(scratch.as_path()), Some(nested_codex.as_path())] {
+            let snap =
+                capture_portable_workspace_snapshot(&state_dir, codex_opt, &scope, None, None);
+            assert_eq!(
+                snap.dirty_files, 1,
+                "only notes.txt must be counted in dirty_files (codex_home={codex_opt:?})"
+            );
+            let excerpt = snap
+                .patch_excerpt
+                .as_deref()
+                .expect("notes.txt excerpt must be present");
+            assert_eq!(excerpt, "--- notes.txt\nhello portable scratch\n");
+            for forbidden in [
+                "ox-api-keys.json",
+                "auth.json",
+                "iroh-key.json",
+                "relay.json",
+                "mobile-push-relay.json",
+                ".credentials.json",
+                "remote.json",
+                "secrets-tmp",
+                "sk-live-secret",
+                "jwt-live-secret",
+                "iroh-private-secret",
+                "relay-operator-secret",
+                "push-relay-secret",
+                "nested-codex-secret",
+                "nested-claude-secret",
+                "host-state-secret",
+                "vault-lease-secret",
+            ] {
+                assert!(
+                    !excerpt.contains(forbidden),
+                    "leaked protected secret {forbidden} into scratch patch_excerpt: {excerpt}"
+                );
+            }
+        }
     }
 
     #[test]
