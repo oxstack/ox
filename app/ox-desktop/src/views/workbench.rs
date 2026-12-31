@@ -475,6 +475,8 @@ pub struct Workbench {
     pub(super) focused_ask: Option<ox_desk_core::runtime::RequestId>,
     pub(super) answer_fields:
         HashMap<ox_desk_core::runtime::RequestId, Vec<super::ask_sheet::AnswerField>>,
+    pub(super) secret_fields:
+        HashMap<ox_desk_core::runtime::RequestId, super::ask_sheet::SecretField>,
     pub(super) fire: Option<Entity<activity::Runner>>,
     pub(super) runner: Option<Entity<activity::Runner>>,
     output_rate_expiry: Option<Task<()>>,
@@ -785,6 +787,7 @@ impl Workbench {
             editor_order: VecDeque::new(),
             file_size_cache: HashMap::new(),
             answer_fields: HashMap::new(),
+            secret_fields: HashMap::new(),
             transcript_views: HashMap::new(),
             transcript_view_order: VecDeque::new(),
             repo_actions: Vec::new(),
@@ -928,6 +931,7 @@ impl Workbench {
                                 }
                                 let resumed = store.recover_from(previous);
                                 s.answer_fields.clear();
+                                s.clear_all_secret_fields(window, cx);
                                 s.focused_ask = None;
                                 if !resumed {
                                     s.transcript_views.clear();
@@ -1963,6 +1967,7 @@ impl Workbench {
         self.file_size_cache.clear();
         self.file_preview = None;
         self.answer_fields.clear();
+        self.secret_fields.clear();
         self.runner = None;
         self.fire = None;
         self.finale = None;

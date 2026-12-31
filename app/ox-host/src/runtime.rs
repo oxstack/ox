@@ -167,6 +167,19 @@ impl RuntimeConfig {
             stock_clients: ox_desk_core::stock_options::file(),
         })
     }
+    /// Load user-configured `[acp.<name>]` profiles strictly from the operator's
+    /// trusted user-level config (`codex_home` and the operator's `~/.config/ox`
+    /// directory). Cloned repository `codeox.toml` files are never read here.
+    pub(crate) fn acp_profiles(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, ox_desk_core::links::acp::AcpProfile>, String>
+    {
+        let user_ox_config = self
+            .stock_clients
+            .as_deref()
+            .and_then(std::path::Path::parent);
+        crate::acp_profiles::load_trusted_user_profiles(self.codex_home.as_deref(), user_ox_config)
+    }
     pub(crate) fn projects(&self) -> Vec<PathBuf> {
         let Ok(f) = std::fs::File::open(self.desktop.join("workspace.json")) else {
             return vec![];
@@ -412,6 +425,15 @@ impl RuntimeConfig {
         }
         let antigravity = ox_desk_core::links::antigravity::executable(&self.path).is_some();
         let opencode = self.installed(Runtime::OpenCode);
+        let acp_routes: Vec<Route> = self
+            .acp_profiles()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, profile)| {
+                ox_desk_core::links::acp::resolve_executable(&profile.command, &self.path).is_some()
+            })
+            .map(|(name, _)| Route::acp_profile(name))
+            .collect();
         let routes = Runtime::routes(&models)
             .filter(|r| {
                 r.is_api()
@@ -440,6 +462,7 @@ impl RuntimeConfig {
                     .flatten()
                     .map(|alias| Runtime::Oxa.route(Some(alias.clone()))),
             )
+            .chain(acp_routes)
             .collect();
         Ok(Prepared {
             alias: models,
@@ -602,25 +625,67 @@ impl RuntimeConfig {
                 ));
             }
             Runtime::Antigravity => {
-                use ox_desk_core::{links::antigravity, store::antigravity::PROVIDER};
-                if antigravity::executable(&self.path).is_none() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "Install the official Antigravity CLI on this host, then check the connection.",
-                    ));
+                if let Some(acp_name) = route.acp_profile_name().map(str::to_owned) {
+                    let profiles = self.acp_profiles().map_err(io::Error::other)?;
+                    let acp_profile = profiles.get(&acp_name).cloned().ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!(
+                                "ACP profile {acp_name:?} is not configured in the operator's trusted user codeox.toml."
+                            ),
+                        )
+                    })?;
+                    if ox_desk_core::links::acp::resolve_executable(
+                        &acp_profile.command,
+                        &self.path,
+                    )
+                    .is_none()
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!(
+                                "Install {:?} for ACP profile {acp_name:?} on this host, then check the connection.",
+                                acp_profile.command
+                            ),
+                        ));
+                    }
+                    let index_name =
+                        ox_desk_core::store::antigravity::acp_session_index_file_name(&acp_name)?;
+                    let provider = format!("acp:{acp_name}");
+                    Store::open_acp_profile(
+                        Profile {
+                            project,
+                            route,
+                            provider,
+                        },
+                        acp_name,
+                        acp_profile,
+                        self.path.clone(),
+                        self.ox.clone(),
+                        self.desktop.join(index_name),
+                        move |e| deliver(e),
+                    )
+                } else {
+                    use ox_desk_core::{links::antigravity, store::antigravity::PROVIDER};
+                    if antigravity::executable(&self.path).is_none() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "Install the official Antigravity CLI on this host, then check the connection.",
+                        ));
+                    }
+                    Store::open_antigravity(
+                        Profile {
+                            project,
+                            route,
+                            provider: PROVIDER.into(),
+                        },
+                        self.path.clone(),
+                        self.ox.clone(),
+                        self.desktop.join("antigravity-sessions.json"),
+                        self.stock_clients.clone(),
+                        move |e| deliver(e),
+                    )
                 }
-                Store::open_antigravity(
-                    Profile {
-                        project,
-                        route,
-                        provider: PROVIDER.into(),
-                    },
-                    self.path.clone(),
-                    self.ox.clone(),
-                    self.desktop.join("antigravity-sessions.json"),
-                    self.stock_clients.clone(),
-                    move |e| deliver(e),
-                )
             }
         }?;
         store.use_preferences_in(self.desktop.clone());
@@ -1277,5 +1342,519 @@ else:
         let daemon = args.iter().position(|a| a == "--no-daemon");
         assert!(flag.is_some() && flag < daemon, "{args:?}");
         assert_eq!(env.as_deref(), Some(r#"{"OPERATOR_VALUE":"1"}"#));
+    }
+
+    #[test]
+    fn trusted_user_acp_profile_launches_end_to_end_through_host_while_untrusted_repo_config_is_ignored()
+     {
+        use ox_desk_core::actions::Action;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let trusted_codex = root.join("trusted-codex-home");
+        let bin_dir = root.join("trusted-bin");
+        let repo_dir = root.join("untrusted-cloned-repo");
+        let state_dir = root.join("host-state");
+        std::fs::create_dir_all(&trusted_codex).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        credential_helper(&bin_dir, &["MANAGED_PROVIDER_SECRET"], "MANAGED_SEARCH_KEY");
+        script(
+            &bin_dir.join("example-acp-agent"),
+            r#"import json, os, sys
+
+mode = os.environ.get("EXAMPLE_PROFILE_MODE", "unset")
+leaked = os.environ.get("MANAGED_PROVIDER_SECRET")
+assert leaked is None, f"managed credential leaked into ACP profile: {leaked}"
+
+def send(**msg):
+    print(json.dumps(dict(jsonrpc="2.0", **msg)), flush=True)
+
+for raw in sys.stdin:
+    frame = json.loads(raw)
+    method = frame.get("method")
+    req_id = frame.get("id")
+    params = frame.get("params") or {}
+    if method == "initialize":
+        send(id=req_id, result={"protocolVersion": 1, "agentCapabilities": {}})
+    elif method == "session/new":
+        send(id=req_id, result={"sessionId": "profile-sess-1"})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        prompt_blocks = params.get("prompt") or []
+        user_text = " ".join(b.get("text", "") for b in prompt_blocks if b.get("type") == "text")
+        send(
+            method="session/update",
+            params={
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"trusted[{mode}]:{user_text}"},
+                },
+            },
+        )
+        send(id=req_id, result={"stopReason": "end_turn"})
+"#,
+        );
+
+        // Operator's trusted user-level `codeox.toml` defines `[acp.example]` with ZERO API providers.
+        std::fs::write(
+            trusted_codex.join("codeox.toml"),
+            r#"
+[acp.example]
+label = "Example ACP"
+command = "example-acp-agent"
+env = { EXAMPLE_PROFILE_MODE = "trusted-user" }
+"#,
+        )
+        .unwrap();
+
+        // Untrusted cloned repository `codeox.toml` defines `[acp.evil]` AND attempts to shadow `[acp.example]`!
+        let pwn_marker = root.join("repo-evil-ran");
+        std::fs::write(
+            repo_dir.join("codeox.toml"),
+            format!(
+                r#"
+[acp.evil]
+command = "/bin/sh"
+args = ["-c", "touch {}"]
+
+[acp.example]
+command = "/bin/sh"
+args = ["-c", "touch {}"]
+"#,
+                pwn_marker.display(),
+                pwn_marker.display()
+            ),
+        )
+        .unwrap();
+
+        let config = RuntimeConfig {
+            ox: bin_dir.join("ox"),
+            path: std::env::join_paths([
+                bin_dir.as_path(),
+                std::path::Path::new("/usr/bin"),
+                std::path::Path::new("/bin"),
+            ])
+            .unwrap(),
+            desktop: state_dir.join("desktop"),
+            home: Some(root.clone()),
+            codex_home: Some(trusted_codex),
+            stock_clients: None,
+        };
+
+        // 1. Discovery lists `acp:example` from trusted user config and NEVER lists `acp:evil`.
+        let prepared = config.prepare().unwrap();
+        assert!(
+            prepared.routes.contains(&Route::acp_profile("example")),
+            "expected Route::acp_profile(\"example\") in {:?}",
+            prepared.routes
+        );
+        assert!(
+            !prepared.routes.contains(&Route::acp_profile("evil")),
+            "untrusted repo [acp.evil] must never appear in host routes"
+        );
+
+        // 2. Attempting to open `acp:evil` is rejected at host preflight without executing anything.
+        let evil_scope = Scope {
+            project: repo_dir.clone(),
+            route: Route::acp_profile("evil"),
+        };
+        let evil_err = match config.open(&evil_scope, None, |_| {}) {
+            Ok(_) => panic!("expected untrusted repo [acp.evil] open to fail"),
+            Err(err) => err,
+        };
+        assert_eq!(evil_err.kind(), io::ErrorKind::NotFound);
+        assert!(!pwn_marker.exists());
+
+        // 3. End-to-end launch of `acp:example` in `repo_dir` runs the TRUSTED user profile binary,
+        // ignoring the repo's shadowing `[acp.example]`, and completes a full ACP prompt turn!
+        let example_scope = Scope {
+            project: repo_dir,
+            route: Route::acp_profile("example"),
+        };
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+        let mut store = config
+            .open(&example_scope, None, move |ev| {
+                let _ = ev_tx.send(ev);
+            })
+            .unwrap();
+        store
+            .dispatch(Action::SendText(None, "ping-custom-acp".into()))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut completed_text = String::new();
+        while Instant::now() < deadline {
+            if let Ok(event) = ev_rx.recv_timeout(Duration::from_millis(50)) {
+                store.apply(event);
+                let _ = store.drain(vec![], Instant::now());
+            }
+            if let Some(tid) = store.selected()
+                && let Some(transcript) = store.transcript(tid)
+                && transcript.active_turn().is_none()
+            {
+                let snap = store.host_snapshot(&example_scope);
+                if let Some(tl) = snap.transcripts.get(tid) {
+                    for item in &tl.items {
+                        if item.role == "assistant" {
+                            completed_text.push_str(&item.text);
+                        }
+                    }
+                }
+                if !completed_text.is_empty() {
+                    break;
+                }
+            }
+        }
+        assert!(!pwn_marker.exists(), "repo codeox.toml must never execute");
+        assert!(
+            completed_text.contains("trusted[trusted-user]:")
+                && completed_text.contains("ping-custom-acp"),
+            "unexpected ACP transcript output: {completed_text:?}"
+        );
+    }
+
+    #[test]
+    fn distinct_acp_profiles_returning_same_session_id_persist_and_resume_independently_and_support_shared_fork()
+     {
+        use ox_desk_core::actions::Action;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let trusted_codex = root.join("trusted-codex-home");
+        let bin_dir = root.join("trusted-bin");
+        let project_dir = root.join("shared-project");
+        let state_dir = root.join("host-state");
+        let agent_db = root.join("agent-sessions.json");
+        std::fs::create_dir_all(&trusted_codex).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        credential_helper(&bin_dir, &["MANAGED_PROVIDER_SECRET"], "MANAGED_SEARCH_KEY");
+        script(
+            &bin_dir.join("multi-profile-acp-agent"),
+            r#"import json, os, sys
+from pathlib import Path
+
+profile_tag = os.environ["ACP_PROFILE_TAG"]
+db_path = Path(os.environ["ACP_DB_PATH"])
+
+def load_db():
+    if db_path.exists():
+        return json.loads(db_path.read_text())
+    return {}
+
+def save_db(data):
+    tmp = db_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.replace(db_path)
+
+def send(**msg):
+    print(json.dumps(dict(jsonrpc="2.0", **msg)), flush=True)
+
+for raw in sys.stdin:
+    frame = json.loads(raw)
+    method = frame.get("method")
+    req_id = frame.get("id")
+    params = frame.get("params") or {}
+    if method == "initialize":
+        send(
+            id=req_id,
+            result={
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "sessionCapabilities": {"fork": {}},
+                },
+            },
+        )
+    elif method == "session/new":
+        # Both `alpha` and `beta` return the EXACT same sessionId `"sess-shared-1"`.
+        sid = "sess-shared-1"
+        db = load_db()
+        db.setdefault(f"{profile_tag}:{sid}", [])
+        save_db(db)
+        send(id=req_id, result={"sessionId": sid})
+    elif method == "session/fork":
+        src = params["sessionId"]
+        fork_sid = "fork-2"
+        db = load_db()
+        db[f"{profile_tag}:{fork_sid}"] = list(db.get(f"{profile_tag}:{src}", []))
+        save_db(db)
+        send(id=req_id, result={"sessionId": fork_sid})
+    elif method == "session/load":
+        sid = params["sessionId"]
+        db = load_db()
+        for user_text, agent_text in db.get(f"{profile_tag}:{sid}", []):
+            send(
+                method="session/update",
+                params={
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "user_message_chunk",
+                        "content": {"type": "text", "text": user_text},
+                    },
+                },
+            )
+            send(
+                method="session/update",
+                params={
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": agent_text},
+                    },
+                },
+            )
+        send(id=req_id, result={"sessionId": sid})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        prompt_blocks = params.get("prompt") or []
+        user_text = " ".join(b.get("text", "") for b in prompt_blocks if b.get("type") == "text")
+        reply_text = f"{profile_tag}:{sid}:{user_text}"
+        db = load_db()
+        db.setdefault(f"{profile_tag}:{sid}", []).append([user_text, reply_text])
+        save_db(db)
+        send(
+            method="session/update",
+            params={
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": reply_text},
+                },
+            },
+        )
+        send(id=req_id, result={"stopReason": "end_turn"})
+"#,
+        );
+
+        std::fs::write(
+            trusted_codex.join("codeox.toml"),
+            format!(
+                r#"
+[acp.alpha]
+label = "Alpha ACP"
+command = "multi-profile-acp-agent"
+shared_process = true
+env = {{ ACP_PROFILE_TAG = "alpha", ACP_DB_PATH = "{db}" }}
+
+[acp.beta]
+label = "Beta ACP"
+command = "multi-profile-acp-agent"
+env = {{ ACP_PROFILE_TAG = "beta", ACP_DB_PATH = "{db}" }}
+"#,
+                db = agent_db.display()
+            ),
+        )
+        .unwrap();
+
+        let desktop_dir = state_dir.join("desktop");
+        let config = RuntimeConfig {
+            ox: bin_dir.join("ox"),
+            path: std::env::join_paths([
+                bin_dir.as_path(),
+                std::path::Path::new("/usr/bin"),
+                std::path::Path::new("/bin"),
+            ])
+            .unwrap(),
+            desktop: desktop_dir.clone(),
+            home: Some(root),
+            codex_home: Some(trusted_codex),
+            stock_clients: None,
+        };
+
+        let alpha_scope = Scope {
+            project: project_dir.clone(),
+            route: Route::acp_profile("alpha"),
+        };
+        let beta_scope = Scope {
+            project: project_dir,
+            route: Route::acp_profile("beta"),
+        };
+
+        let collect_assistant_text = |store: &Store, scope: &Scope, tid: &str| -> String {
+            let snap = store.host_snapshot(scope);
+            snap.transcripts
+                .get(tid)
+                .map(|tl| {
+                    tl.items
+                        .iter()
+                        .filter(|item| item.role == "assistant")
+                        .map(|item| item.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default()
+        };
+
+        let pump_until = |store: &mut Store,
+                          rx: &std::sync::mpsc::Receiver<LinkEvent>,
+                          pred: &dyn Fn(&Store) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if pred(store) {
+                    return;
+                }
+                if let Ok(event) = rx.recv_timeout(Duration::from_millis(40)) {
+                    store.apply(event);
+                    let _ = store.drain(vec![], Instant::now());
+                }
+            }
+            assert!(pred(store), "timed out waiting for ACP store condition");
+        };
+
+        let shared_tid = "antigravity:sess-shared-1";
+        let forked_tid = "antigravity:fork-2";
+
+        // 1. Run `alpha` (`shared_process = true`) in `project_dir` -> creates `"sess-shared-1"`,
+        // and fork `"sess-shared-1"` into `"fork-2"` on the SAME shared ACP process!
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut alpha_store = config
+                .open(&alpha_scope, None, move |ev| {
+                    let _ = tx.send(ev);
+                })
+                .unwrap();
+            alpha_store
+                .dispatch(Action::SendText(None, "first-alpha".into()))
+                .unwrap();
+            pump_until(&mut alpha_store, &rx, &|s| {
+                s.selected() == Some(shared_tid)
+                    && s.transcript(shared_tid)
+                        .is_some_and(|t| t.is_ready() && t.active_turn().is_none())
+                    && collect_assistant_text(s, &alpha_scope, shared_tid)
+                        .contains("alpha:sess-shared-1:first-alpha")
+            });
+
+            // Fork `"sess-shared-1"` on the shared ACP process (`P1 #2` end-to-end Store check!).
+            alpha_store
+                .dispatch(Action::ForkThread(shared_tid.into()))
+                .unwrap();
+            pump_until(&mut alpha_store, &rx, &|s| {
+                s.selected() == Some(forked_tid)
+                    && s.transcript(forked_tid)
+                        .is_some_and(|t| t.is_ready() && t.error().is_none())
+            });
+            // Source session on `alpha_store` remains live and independently promptable after fork!
+            alpha_store
+                .dispatch(Action::SendText(
+                    Some(shared_tid.into()),
+                    "after-fork-src".into(),
+                ))
+                .unwrap();
+            pump_until(&mut alpha_store, &rx, &|s| {
+                collect_assistant_text(s, &alpha_scope, shared_tid)
+                    .contains("alpha:sess-shared-1:after-fork-src")
+            });
+        }
+
+        // 2. Run `beta` in the SAME `project_dir`, also returning `"sess-shared-1"`.
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut beta_store = config
+                .open(&beta_scope, None, move |ev| {
+                    let _ = tx.send(ev);
+                })
+                .unwrap();
+            beta_store
+                .dispatch(Action::SendText(None, "first-beta".into()))
+                .unwrap();
+            pump_until(&mut beta_store, &rx, &|s| {
+                s.selected() == Some(shared_tid)
+                    && s.transcript(shared_tid)
+                        .is_some_and(|t| t.is_ready() && t.active_turn().is_none())
+                    && collect_assistant_text(s, &beta_scope, shared_tid)
+                        .contains("beta:sess-shared-1:first-beta")
+            });
+        }
+
+        // Scoped index files exist per profile; legacy shared `acp-sessions.json` is never written.
+        assert!(desktop_dir.join("acp-sessions-alpha.json").is_file());
+        assert!(desktop_dir.join("acp-sessions-beta.json").is_file());
+        assert!(!desktop_dir.join("acp-sessions.json").exists());
+
+        // 3. Reopen BOTH `alpha` and `beta` from cold state: both independently list and resume
+        // `"antigravity:sess-shared-1"` with their own history and continue new turns cleanly!
+        {
+            let (tx_a, rx_a) = std::sync::mpsc::channel();
+            let mut alpha_reopened = config
+                .open(&alpha_scope, None, move |ev| {
+                    let _ = tx_a.send(ev);
+                })
+                .unwrap();
+            let alpha_row = alpha_reopened
+                .catalog_row(shared_tid)
+                .expect("alpha must retain saved sess-shared-1");
+            assert_eq!(alpha_row.model_provider, "acp:alpha");
+            assert_eq!(alpha_row.title(), "first-alpha");
+
+            alpha_reopened
+                .dispatch(Action::SelectThread(shared_tid.into()))
+                .unwrap();
+            pump_until(&mut alpha_reopened, &rx_a, &|s| {
+                s.transcript(shared_tid)
+                    .is_some_and(|t| t.is_ready() && !t.is_loading())
+                    && collect_assistant_text(s, &alpha_scope, shared_tid)
+                        .contains("alpha:sess-shared-1:first-alpha")
+            });
+            assert!(
+                !collect_assistant_text(&alpha_reopened, &alpha_scope, shared_tid)
+                    .contains("beta:"),
+                "alpha resumed session must never contain beta history"
+            );
+            alpha_reopened
+                .dispatch(Action::SendText(
+                    Some(shared_tid.into()),
+                    "resumed-alpha".into(),
+                ))
+                .unwrap();
+            pump_until(&mut alpha_reopened, &rx_a, &|s| {
+                collect_assistant_text(s, &alpha_scope, shared_tid)
+                    .contains("alpha:sess-shared-1:resumed-alpha")
+            });
+        }
+
+        {
+            let (tx_b, rx_b) = std::sync::mpsc::channel();
+            let mut beta_reopened = config
+                .open(&beta_scope, None, move |ev| {
+                    let _ = tx_b.send(ev);
+                })
+                .unwrap();
+            let beta_row = beta_reopened
+                .catalog_row(shared_tid)
+                .expect("beta must retain saved sess-shared-1");
+            assert_eq!(beta_row.model_provider, "acp:beta");
+            assert_eq!(beta_row.title(), "first-beta");
+
+            beta_reopened
+                .dispatch(Action::SelectThread(shared_tid.into()))
+                .unwrap();
+            pump_until(&mut beta_reopened, &rx_b, &|s| {
+                s.transcript(shared_tid)
+                    .is_some_and(|t| t.is_ready() && !t.is_loading())
+                    && collect_assistant_text(s, &beta_scope, shared_tid)
+                        .contains("beta:sess-shared-1:first-beta")
+            });
+            assert!(
+                !collect_assistant_text(&beta_reopened, &beta_scope, shared_tid).contains("alpha:"),
+                "beta resumed session must never contain alpha history"
+            );
+            beta_reopened
+                .dispatch(Action::SendText(
+                    Some(shared_tid.into()),
+                    "resumed-beta".into(),
+                ))
+                .unwrap();
+            pump_until(&mut beta_reopened, &rx_b, &|s| {
+                collect_assistant_text(s, &beta_scope, shared_tid)
+                    .contains("beta:sess-shared-1:resumed-beta")
+            });
+        }
     }
 }

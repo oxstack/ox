@@ -1219,6 +1219,7 @@ fn as_ask(view: &AskView) -> Ask {
         questions: view.questions.clone(),
         decisions,
         lock_screen,
+        secret: view.secret.clone().map(Box::new),
     }
 }
 
@@ -1997,6 +1998,7 @@ mod tests {
                 lock_screen: None,
                 questions: vec![],
                 held_for_parent: false,
+                secret: None,
             },
             AskView {
                 changes: Vec::new(),
@@ -2011,6 +2013,7 @@ mod tests {
                 choice_details: vec![],
                 command: None,
                 lock_screen: None,
+                secret: None,
                 questions: vec![
                     crate::asks::Question {
                         id: "q1".into(),

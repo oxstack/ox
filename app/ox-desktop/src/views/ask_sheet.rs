@@ -22,6 +22,38 @@ pub(super) struct AnswerField {
     selected: Vec<String>,
 }
 
+pub(super) struct SecretField {
+    pub(super) input: Entity<InputState>,
+    pub(super) revealed: bool,
+    _subscription: Subscription,
+}
+
+impl SecretField {
+    pub(super) fn clear(&mut self, window: &mut Window, cx: &mut App) {
+        self.revealed = false;
+        self.input.update(cx, |f, cx| {
+            f.set_value("", window, cx);
+            // Replace the entire `InputState` so no retained undo/redo edit history
+            // or rope chunk holds the typed secret after submit, decline, or close.
+            *f = InputState::new(window, cx)
+                .default_value(String::new())
+                .masked(true)
+                .placeholder("Enter secret value…");
+        });
+    }
+}
+
+pub(super) const SECRET_PRIVACY_CAPTION: &str =
+    "Stored in 0600 temp file · never enters model context";
+
+fn secret_kicker(index: usize, count: usize) -> String {
+    if count <= 1 {
+        "SECRET REQUEST".into()
+    } else {
+        format!("SECRET REQUEST · {} OF {count}", index + 1)
+    }
+}
+
 fn open_code_answers(selected: &[String], custom: &str, multiple: bool) -> Vec<String> {
     if custom.trim().is_empty() {
         return selected.to_vec();
@@ -123,6 +155,73 @@ impl Workbench {
         self.action(cx, action);
     }
 
+    pub(super) fn clear_all_secret_fields(&mut self, window: &mut Window, cx: &mut App) {
+        for (_, mut field) in self.secret_fields.drain() {
+            field.clear(window, cx);
+        }
+    }
+
+    pub(super) fn submit_secret_request(
+        &mut self,
+        id: RequestId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .store
+            .as_ref()
+            .is_none_or(|store| store.answering_ask(&id))
+        {
+            return;
+        }
+        let Some(mut field) = self.secret_fields.remove(&id) else {
+            return;
+        };
+        let mut secret =
+            ox_desk_core::asks::SecretString::new(field.input.read(cx).value().as_ref());
+        field.clear(window, cx);
+        if secret.is_empty() {
+            secret.zeroize();
+            return;
+        }
+        if let Some(store) = self.store.as_mut() {
+            self.launch_error = None;
+            if let Err(error) = store.submit_secret(id, secret) {
+                self.launch_error = Some(error.to_string());
+            }
+            let _ = self.wake.try_send(());
+            cx.notify();
+        } else {
+            secret.zeroize();
+        }
+    }
+
+    pub(super) fn decline_secret_request(
+        &mut self,
+        id: RequestId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .store
+            .as_ref()
+            .is_none_or(|store| store.answering_ask(&id))
+        {
+            return;
+        }
+        if let Some(mut field) = self.secret_fields.remove(&id) {
+            field.clear(window, cx);
+        }
+        if let Some(store) = self.store.as_mut() {
+            self.launch_error = None;
+            if let Err(error) = store.decline_secret(id) {
+                self.launch_error = Some(error.to_string());
+            }
+            let _ = self.wake.try_send(());
+            cx.notify();
+        }
+    }
+
     pub(super) fn visible_ask_index(&self, store: &ox_desk_core::store::Store) -> usize {
         let asks = store.asks();
         self.focused_ask
@@ -144,8 +243,27 @@ impl Workbench {
         let asks = store.asks();
         self.answer_fields
             .retain(|id, _| asks.iter().any(|ask| ask.id == *id));
+        let stale_secrets: Vec<RequestId> = self
+            .secret_fields
+            .keys()
+            .filter(|id| !asks.iter().any(|ask| &ask.id == *id))
+            .cloned()
+            .collect();
+        for stale in stale_secrets {
+            if let Some(mut field) = self.secret_fields.remove(&stale) {
+                field.clear(window, cx);
+            }
+        }
         let index = self.visible_ask_index(store);
         let ask = asks.get(index)?;
+        if let Some(secret) = ask.secret_prompt().cloned() {
+            let ask_id = ask.id.clone();
+            let ask_thread = ask.thread.clone();
+            let total = asks.len();
+            return Some(
+                self.secret_ask_sheet(ask_id, ask_thread, &secret, index, total, width, window, cx),
+            );
+        }
         let p = Palette::get(cx);
         let id = ask.id.clone();
         let answering = store.answering_ask(&id);
@@ -541,6 +659,248 @@ impl Workbench {
             });
         Some(sheet.into_any_element())
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn secret_ask_sheet(
+        &mut self,
+        id: RequestId,
+        ask_thread: Option<String>,
+        secret: &ox_desk_core::asks::SecretPrompt,
+        index: usize,
+        total: usize,
+        width: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = Palette::get(cx);
+        let store = self
+            .store
+            .as_ref()
+            .expect("store verified before secret_ask_sheet");
+        let asks = store.asks();
+        let answering = store.answering_ask(&id);
+        let route = store.thread_route(ask_thread.as_deref());
+        let owner = ask_thread.as_deref().unwrap_or("Project");
+        let title = store
+            .threads()
+            .iter()
+            .find(|t| t.id == owner)
+            .map(|t| t.title().to_owned())
+            .unwrap_or_else(|| owner.to_owned());
+        let selected_match = ask_thread.as_deref() == store.selected();
+        let route_label = route.label().to_owned();
+        let directory = store.profile().project.clone();
+        let project = directory
+            .file_name()
+            .unwrap_or(directory.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let host = self
+            .host_caption
+            .as_deref()
+            .unwrap_or_else(|| {
+                self.link
+                    .remote()
+                    .map_or("This computer", |host| host.name.as_str())
+            })
+            .to_owned();
+        let next_id = (total > 1).then(|| asks[(index + 1) % total].id.clone());
+
+        let field = self.secret_fields.entry(id.clone()).or_insert_with(|| {
+            let input = crate::kit::field("", "Enter secret value…", true, window, cx);
+            let sub_id = id.clone();
+            let subscription = cx.subscribe_in(
+                &input,
+                window,
+                move |s, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter {
+                        secondary: false, ..
+                    } => {
+                        s.submit_secret_request(sub_id.clone(), window, cx);
+                    }
+                    _ => {}
+                },
+            );
+            SecretField {
+                input,
+                revealed: false,
+                _subscription: subscription,
+            }
+        });
+        let value_empty = field.input.read(cx).value().is_empty();
+        let revealed = field.revealed;
+        let input_entity = field.input.clone();
+
+        let mut heading = row()
+            .gap_2()
+            .items_center()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(p.text(Step::Label))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(p.warning))
+                    .flex_shrink_0()
+                    .child(secret_kicker(index, total)),
+            )
+            .child(small(p, format!("{host} / {project}")).min_w_0().truncate());
+        if let Some(next) = next_id {
+            heading = heading.child(crate::kit::toolbar_button(
+                p,
+                "next-request",
+                "Next request",
+                true,
+                cx.listener(move |s, _, _, cx| {
+                    s.focused_ask = Some(next.clone());
+                    cx.notify();
+                }),
+            ));
+        }
+
+        let mut label_row = row().flex_wrap().items_center().gap_2().min_w_0().child(
+            div()
+                .min_w_0()
+                .text_size(p.text(Step::Ui))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(p.fg))
+                .child(secret.label.clone()),
+        );
+        if let Some(ref env_var) = secret.env_var {
+            label_row = label_row.child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(p.text(Step::Label))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(crate::kit::CONTROL_RADIUS))
+                    .border_1()
+                    .border_color(rgb(p.line_strong))
+                    .bg(rgb(p.nav))
+                    .text_color(rgb(p.accent))
+                    .child(env_var.clone()),
+            );
+        }
+
+        let toggle_id = id.clone();
+        let input_row = row()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .child(div().flex_1().min_w_0().child(Input::new(&input_entity)))
+            .child(button(
+                p,
+                "toggle-secret-visibility",
+                if revealed { "Hide" } else { "Show" },
+                false,
+                !answering,
+                cx.listener(move |s, _, window, cx| {
+                    if let Some(field) = s.secret_fields.get_mut(&toggle_id) {
+                        field.revealed = !field.revealed;
+                        let masked = !field.revealed;
+                        field
+                            .input
+                            .update(cx, |f, cx| f.set_masked(masked, window, cx));
+                        cx.notify();
+                    }
+                }),
+            ));
+
+        let requester = if selected_match {
+            format!("Requested by {route_label}")
+        } else {
+            format!("{title} · {route_label}")
+        };
+        let body = col()
+            .gap_2()
+            .flex_1()
+            .min_w_0()
+            .child(label_row)
+            .child(
+                div()
+                    .text_size(p.text(Step::Ui))
+                    .text_color(rgb(p.muted))
+                    .child(secret.purpose.clone()),
+            )
+            .child(input_row)
+            .child(
+                row()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap_2()
+                    .child(small(p, SECRET_PRIVACY_CAPTION))
+                    .child(small(p, requester)),
+            );
+
+        let decline_id = id.clone();
+        let provide_id = id.clone();
+        let footer = row()
+            .flex_wrap()
+            .justify_end()
+            .gap_2()
+            .child(button(
+                p,
+                "decline-secret",
+                "Decline",
+                false,
+                !answering,
+                cx.listener(move |s, _, window, cx| {
+                    s.decline_secret_request(decline_id.clone(), window, cx);
+                }),
+            ))
+            .child(button(
+                p,
+                "provide-secret",
+                "Provide securely",
+                true,
+                !answering && !value_empty,
+                cx.listener(move |s, _, window, cx| {
+                    s.submit_secret_request(provide_id.clone(), window, cx);
+                }),
+            ));
+
+        let height = window.viewport_size().height;
+        let detail_limit = detail_limit(height, width, true);
+        let request = SharedString::from(format!("secret-request-details-{id:?}"));
+        crate::kit::inline_sheet(p, "ask-sheet")
+            .track_focus(&self.approval_focus)
+            .relative()
+            .gap(px(crate::kit::SPACE_S))
+            .px(px(crate::kit::SPACE_M))
+            .py(px(crate::kit::SPACE_S))
+            .pl(px(crate::kit::SPACE_L))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_2()
+                    .bottom_2()
+                    .w(px(2.))
+                    .bg(rgb(p.warning)),
+            )
+            .child(heading)
+            .child(
+                div()
+                    .h_auto()
+                    .min_w_0()
+                    .max_h(detail_limit)
+                    .child(body)
+                    .overflow_y_scrollbar()
+                    .id(request),
+            )
+            .child(
+                div()
+                    .id("request-decisions")
+                    .flex_shrink_0()
+                    .max_h((height * 0.23).max(px(38.)))
+                    .overflow_y_scroll()
+                    .child(footer),
+            )
+            .into_any_element()
+    }
 }
 
 /// The most height the request details take before they scroll. Questionnaires get more
@@ -620,6 +980,16 @@ mod tests {
     fn yolo_wait_gets_its_own_kicker() {
         assert_eq!(card_kicker(true, 1, 3), "Worker waits for YOLO");
         assert_eq!(card_kicker(false, 1, 3), "Needs you · 2 of 3");
+    }
+
+    #[test]
+    fn secret_kicker_names_secret_request_and_counts_queue() {
+        assert_eq!(super::secret_kicker(0, 1), "SECRET REQUEST");
+        assert_eq!(super::secret_kicker(1, 3), "SECRET REQUEST · 2 OF 3");
+        assert_eq!(
+            super::SECRET_PRIVACY_CAPTION,
+            "Stored in 0600 temp file · never enters model context"
+        );
     }
 
     #[test]

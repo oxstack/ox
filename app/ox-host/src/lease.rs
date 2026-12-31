@@ -177,6 +177,7 @@ fn reply(socket: &mut UnixStream, result: Result<serde_json::Value, String>) -> 
 /// peer discovery, and a linked shell call, which may first wait for the
 /// operator and then for output on the other host.
 pub(crate) const HOST_SHELL_ANSWER_SECS: u64 = 45;
+pub(crate) const SECRET_REQUEST_ANSWER_SECS: u64 = 110;
 
 fn answer(
     socket: &mut UnixStream,
@@ -331,6 +332,13 @@ fn serve(
                         | ox_desk_core::origin::ParentCall::PrWatch { .. },
                     ),
                 ) => answer(&mut socket, &tx, caller, request, HOST_SHELL_ANSWER_SECS)?,
+                Ok(request @ Gateway::Call(ParentCall::RequestSecret { .. })) => answer(
+                    &mut socket,
+                    &tx,
+                    caller,
+                    request,
+                    SECRET_REQUEST_ANSWER_SECS,
+                )?,
                 Ok(request) => answer(&mut socket, &tx, caller, request, 10)?,
                 Err(error) => reply(&mut socket, Err(error))?,
             }

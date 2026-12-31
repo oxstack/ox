@@ -21,8 +21,8 @@ pub(crate) fn write_frame(
     stream: &mut UnixStream,
     frame: &impl serde::Serialize,
 ) -> io::Result<()> {
-    let mut packet = serde_json::to_vec(frame)?;
-    packet.push(b'\n');
+    let mut packet = ox_desk_core::asks::ZeroizingBytes(serde_json::to_vec(frame)?);
+    packet.0.push(b'\n');
     stream.write_all(&packet)
 }
 const MAX_FRAME: usize = 64 * 1024 * 1024;

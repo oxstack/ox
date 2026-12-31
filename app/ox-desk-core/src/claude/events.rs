@@ -400,6 +400,7 @@ impl Permission {
             questions: self.questions.clone(),
             decisions,
             lock_screen,
+            secret: None,
         }
     }
 }

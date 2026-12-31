@@ -132,6 +132,53 @@ pub(crate) fn preview_port(project: &Path, label: &str) -> Result<PreviewPort, S
     }
 }
 
+/// Capture a crisp PNG screenshot from `ox browser --session <label> screenshot`
+/// into an isolated private directory and read it back with `O_NOFOLLOW`,
+/// regular-file, PNG-header, and size validation.
+pub(crate) fn capture_screenshot(project: &Path, label: &str) -> Result<Vec<u8>, String> {
+    let temp = tempfile::Builder::new()
+        .prefix("ox-browser-shot-")
+        .tempdir()
+        .map_err(|error| format!("Could not prepare temporary screenshot folder: {error}"))?;
+    let shot_path = temp.path().join("browser-preview.png");
+    let output = command(project, label)
+        .arg("screenshot")
+        .arg(&shot_path)
+        .output()
+        .map_err(|error| format!("Could not capture browser screenshot: {error}"))?;
+    if !output.status.success() {
+        return Err(command_error(
+            &output.stderr,
+            "Could not capture a screenshot from the local browser.",
+        ));
+    }
+    super::attachments::read_validated_png_file(&shot_path)
+}
+
+/// Convert a live viewport JPEG frame into validated PNG bytes when the stream
+/// already holds an active frame and the companion binary cannot re-snapshot.
+pub(crate) fn jpeg_frame_to_png(jpeg: &[u8]) -> Result<Vec<u8>, String> {
+    let mut decoder =
+        image::ImageReader::with_format(std::io::Cursor::new(jpeg), image::ImageFormat::Jpeg);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(80 * 1024 * 1024);
+    decoder.limits(limits);
+    let decoded = decoder
+        .decode()
+        .map_err(|_| "Browser viewport frame could not be converted to PNG.".to_owned())?;
+    let mut png = Vec::new();
+    decoded
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|_| "Could not encode browser preview PNG.".to_owned())?;
+    ox_desk_core::host_protocol::WorkspacePng::validate_attachment(
+        &png,
+        ox_desk_core::mentions::MAX_UPLOAD_BYTES,
+    )?;
+    Ok(png)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{command_error, parse_port};

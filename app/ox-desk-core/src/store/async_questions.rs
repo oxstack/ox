@@ -63,6 +63,7 @@ impl Store {
             questions: std::mem::take(&mut row.questions),
             decisions: vec![Decision::new("Dismiss", serde_json::Value::Null)],
             lock_screen: None,
+            secret: None,
         });
         self.changed.mark(Changed::ASK);
     }
