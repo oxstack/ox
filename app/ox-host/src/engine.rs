@@ -20264,4 +20264,303 @@ for line in sys.stdin:
             failed.run.error
         );
     }
+
+    #[test]
+    fn cancelling_ready_occurrence_with_crash_between_file_writes_never_reexecutes_gate() {
+        use crate::routines::PreflightPhase;
+        use ox_desk_core::{
+            routines::{RoutineCheckout, RoutineDefinition, RoutineRequest, RoutineStatus},
+            runtime::{Access, Route},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state");
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.email", "ox@example.com"][..],
+            &["config", "user.name", "OX"][..],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        std::fs::write(repo.join("README.md"), "# Crash Ordering Repo\n").unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["add", "README.md"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["commit", "-m", "init"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let canon_repo = repo.canonicalize().unwrap();
+
+        let fake_codex = root.path().join("codex");
+        std::fs::write(&fake_codex, "#!/bin/sh\nexit 0\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let make_cfg = || RuntimeConfig {
+            ox: "/usr/bin/true".into(),
+            path: root.path().as_os_str().to_os_string(),
+            desktop: root.path().into(),
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+
+        let counter_file = root.path().join("cancel-crash-gate.count");
+        let gate_cmd = format!(
+            "n=$(cat '{}' 2>/dev/null || echo 0); n=$((n + 1)); printf '%s\\n' \"$n\" > '{}'; echo \"gate-run-$n\"",
+            counter_file.display(),
+            counter_file.display()
+        );
+
+        // Helper to claim a run and advance it to `Starting` + `PreflightPhase::Ready` (`sent == false`).
+        let prepare_ready_run = |routine_id: &str| -> (Engine, String, PathBuf) {
+            let (tx, rx) = std::sync::mpsc::sync_channel(16);
+            let mut engine = Engine::open(make_cfg(), &state_dir, tx).unwrap();
+            let run_id = engine
+                .routine_request(
+                    RoutineRequest::Run {
+                        routine: routine_id.to_owned(),
+                    },
+                    "local-operator",
+                )
+                .runs[0]
+                .id
+                .clone();
+            engine.routine_clock.next = Instant::now();
+            engine.poll_routines(Instant::now()).unwrap();
+            let (wt_run_id, wt_attempt_id, wt_res) =
+                match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                    Message::RoutineWorktreeReady(id, att, res) => (id, att, res),
+                    _ => panic!("expected RoutineWorktreeReady"),
+                };
+            let wt_path = wt_res.as_ref().unwrap().clone();
+            let scope = Scope {
+                project: wt_path.clone(),
+                route: Route::CODEX_SUBSCRIPTION,
+            };
+            let (mut unready_live, _log) = live_with(&scope, vec![], vec![], vec![]);
+            unready_live.opening = Some((1, "opening".into()));
+            engine.running.insert(scope, unready_live);
+
+            engine
+                .routine_worktree_ready(&wt_run_id, wt_attempt_id, wt_res)
+                .unwrap();
+            match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Message::RoutinePreflight(id, attempt_id, outcome) => {
+                    assert_eq!(id, run_id);
+                    engine
+                        .finish_routine_preflight(&id, attempt_id, *outcome)
+                        .unwrap();
+                }
+                _ => panic!("expected RoutinePreflight"),
+            }
+            let entry = engine.ledger.data.routines.get(&run_id).unwrap();
+            assert!(!entry.sent);
+            assert_eq!(entry.run.status, RoutineStatus::Starting);
+            assert_eq!(
+                entry.preflight_phase,
+                Some(PreflightPhase::Ready {
+                    folder: wt_path.clone()
+                })
+            );
+            (engine, run_id, wt_path)
+        };
+
+        let routine_id = {
+            let (tx, _rx) = std::sync::mpsc::sync_channel(16);
+            let mut engine = Engine::open(make_cfg(), &state_dir, tx).unwrap();
+            let def: RoutineDefinition = serde_json::from_value(json!({
+                "title": "Crash-safe cancel routine",
+                "instructions": "Audit deployment.",
+                "folder": canon_repo,
+                "checkout": "worktree",
+                "gate_command": gate_cmd,
+                "primary": {"route": Route::CODEX_SUBSCRIPTION, "access": Access::Workspace},
+            }))
+            .unwrap();
+            engine
+                .routine_request(
+                    RoutineRequest::Save {
+                        definition: Box::new(def),
+                    },
+                    "local-operator",
+                )
+                .definitions[0]
+                .id
+                .clone()
+        };
+
+        // 1. Direct `RoutineRequest::Cancel` on a `Ready` occurrence crashing right after the
+        // first file write (`ownership-v1.json` committed, `routine-gates-v1.json` not yet pruned).
+        let (mut engine1, run1_id, wt1_path) = prepare_ready_run(&routine_id);
+        assert_eq!(
+            std::fs::read_to_string(&counter_file).unwrap().trim(),
+            "1",
+            "gate must execute once for run 1"
+        );
+        engine1.ledger.simulated_crash_after_writes = Some(1);
+        let cancel_resp = engine1.routine_request(
+            RoutineRequest::Cancel {
+                run: run1_id.clone(),
+            },
+            "local-operator",
+        );
+        assert!(
+            cancel_resp
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("simulated crash")),
+            "expected simulated crash after first file write: {cancel_resp:?}"
+        );
+        drop(engine1);
+
+        let sidecar_raw =
+            std::fs::read_to_string(state_dir.join(crate::durable::ROUTINE_GATES_SIDECAR)).unwrap();
+        assert!(
+            sidecar_raw.contains("\"ready\""),
+            "unpruned sidecar still has Ready marker after crash between writes: {sidecar_raw}"
+        );
+
+        let (tx_r1, rx_r1) = std::sync::mpsc::sync_channel(16);
+        let mut restarted1 = Engine::open(make_cfg(), &state_dir, tx_r1).unwrap();
+        restarted1.recover_routines().unwrap();
+        let scope1 = Scope {
+            project: wt1_path,
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let (ready_live1, _log1) = live_with(&scope1, vec![], vec![], vec![]);
+        restarted1.running.insert(scope1, ready_live1);
+        restarted1.routine_clock.next = Instant::now();
+        restarted1.poll_routines(Instant::now()).unwrap();
+
+        let entry1 = restarted1.ledger.data.routines.get(&run1_id).unwrap();
+        assert_eq!(entry1.run.status, RoutineStatus::Cancelled);
+        assert_eq!(entry1.preflight_phase, None);
+        assert!(
+            rx_r1.try_recv().is_err(),
+            "cancelled Ready run must never spawn preflight after crash"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&counter_file).unwrap().trim(),
+            "1",
+            "completed gate must NEVER re-execute on restart after mid-cancel crash"
+        );
+        drop(restarted1);
+
+        // 2. Simultaneous sidecar write-ahead + cancel clearing `Ready`, crashing AFTER
+        // `routine-gates-v1.json` write-ahead and BEFORE `ownership-v1.json` commits!
+        // Here the old unsent `Starting` ledger remains on disk, and `write_ahead_union`
+        // must have preserved `Ready` in `routine-gates-v1.json` so recovery never re-runs the gate.
+        let (mut engine2, run2_id, wt2_path) = prepare_ready_run(&routine_id);
+        assert_eq!(
+            std::fs::read_to_string(&counter_file).unwrap().trim(),
+            "2",
+            "gate must execute once for run 2"
+        );
+        engine2.ledger.simulated_crash_after_writes = Some(1);
+        let crash_err = engine2
+            .ledger
+            .change(|data| {
+                // Cancel run 2 (clearing Ready in memory)...
+                let entry = data.routines.get_mut(&run2_id).unwrap();
+                entry.run.status = RoutineStatus::Cancelled;
+                entry.preflight_phase = None;
+                entry.preflight_attempt = None;
+                entry.preflight_completed_folder = None;
+
+                // ...while also adding a new gated definition so Phase 1 writes `routine-gates-v1.json`
+                // BEFORE Phase 2 writes `ownership-v1.json`.
+                let extra = RoutineDefinition {
+                    id: String::new(),
+                    revision: 0,
+                    title: "Extra gated routine".into(),
+                    instructions: "Check logs.".into(),
+                    enabled: true,
+                    archived: false,
+                    owner: String::new(),
+                    project: None,
+                    folder: Some(canon_repo.clone()),
+                    checkout: RoutineCheckout::Worktree,
+                    gate_command: Some("true".into()),
+                    gate_authorized_by: Some("local-operator".into()),
+                    schedule: None,
+                    event: None,
+                    primary: ox_desk_core::routines::RoutineRoute {
+                        route: Route::CODEX_SUBSCRIPTION,
+                        access: Access::ReadOnly,
+                        model: None,
+                    },
+                    backup: None,
+                    continuing: false,
+                    updated_at: 0,
+                    updated_by: String::new(),
+                };
+                data.routines
+                    .save(extra, "host-1", "local-operator", 999)
+                    .unwrap();
+            })
+            .expect_err("must simulate crash after Phase 1 sidecar write-ahead");
+        assert!(
+            crash_err
+                .to_string()
+                .contains("simulated crash after sidecar write-ahead"),
+            "unexpected error: {crash_err}"
+        );
+        drop(engine2);
+
+        let (tx_r2, rx_r2) = std::sync::mpsc::sync_channel(16);
+        let mut restarted2 = Engine::open(make_cfg(), &state_dir, tx_r2).unwrap();
+        restarted2.recover_routines().unwrap();
+        let entry2 = restarted2.ledger.data.routines.get(&run2_id).unwrap();
+        assert_eq!(entry2.run.status, RoutineStatus::Queued);
+        assert_eq!(
+            entry2.preflight_phase,
+            Some(PreflightPhase::Ready {
+                folder: wt2_path.clone()
+            }),
+            "write-ahead union must preserve Ready marker when crash occurs before ownership-v1.json commits"
+        );
+
+        let scope2 = Scope {
+            project: wt2_path,
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let (ready_live2, _log2) = live_with(&scope2, vec![], vec![], vec![]);
+        restarted2.running.insert(scope2, ready_live2);
+        restarted2.routine_clock.next = Instant::now();
+        restarted2.poll_routines(Instant::now()).unwrap();
+        assert!(
+            rx_r2.try_recv().is_err(),
+            "requeued run with preserved Ready marker must NOT spawn a second gate preflight"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&counter_file).unwrap().trim(),
+            "2",
+            "completed gate for run 2 must NEVER be re-executed after crash before ownership ledger write"
+        );
+    }
 }

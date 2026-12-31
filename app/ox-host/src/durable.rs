@@ -402,8 +402,29 @@ struct RevisionGateRecord {
     gate_authorized_by: Option<String>,
 }
 
+impl RevisionGateRecord {
+    fn from_definition(def: &ox_desk_core::routines::RoutineDefinition) -> Option<Self> {
+        (!def.checkout.is_folder()
+            || def.gate_command.is_some()
+            || def.gate_authorized_by.is_some())
+        .then(|| Self {
+            checkout: def.checkout,
+            gate_command: def.gate_command.clone(),
+            gate_authorized_by: def.gate_authorized_by.clone(),
+        })
+    }
+
+    fn apply_to(&self, def: &mut ox_desk_core::routines::RoutineDefinition) {
+        def.checkout = self.checkout;
+        def.gate_command.clone_from(&self.gate_command);
+        def.gate_authorized_by.clone_from(&self.gate_authorized_by);
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct RunGateRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    definition: Option<RevisionGateRecord>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     skipped_by_gate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -420,6 +441,47 @@ struct RunGateRecord {
     gate_output: Option<String>,
 }
 
+fn preflight_phase_rank(phase: &Option<crate::routines::PreflightPhase>) -> u8 {
+    use crate::routines::PreflightPhase;
+    match phase {
+        None => 0,
+        Some(PreflightPhase::WorktreeProvisioning) => 1,
+        Some(PreflightPhase::GateStarted) => 2,
+        Some(PreflightPhase::Ready { .. }) => 3,
+    }
+}
+
+impl RunGateRecord {
+    fn write_ahead_merge(old: &Self, new: &Self) -> Self {
+        let skipped_by_gate = new.skipped_by_gate || old.skipped_by_gate;
+        let preflight_phase = if skipped_by_gate {
+            None
+        } else if preflight_phase_rank(&new.preflight_phase)
+            >= preflight_phase_rank(&old.preflight_phase)
+        {
+            new.preflight_phase.clone()
+        } else {
+            old.preflight_phase.clone()
+        };
+        Self {
+            definition: new.definition.clone().or_else(|| old.definition.clone()),
+            skipped_by_gate,
+            gate_exit_code: new.gate_exit_code.or(old.gate_exit_code),
+            preflight_phase,
+            preflight_attempt: new
+                .preflight_attempt
+                .clone()
+                .or_else(|| old.preflight_attempt.clone()),
+            completed_folder: new
+                .completed_folder
+                .clone()
+                .or_else(|| old.completed_folder.clone()),
+            saved_error: new.saved_error.clone().or_else(|| old.saved_error.clone()),
+            gate_output: new.gate_output.clone().or_else(|| old.gate_output.clone()),
+        }
+    }
+}
+
 impl RoutineGatesSidecar {
     fn is_empty(&self) -> bool {
         self.definitions.is_empty() && self.runs.is_empty()
@@ -427,18 +489,12 @@ impl RoutineGatesSidecar {
 
     fn record_definition(&mut self, def: &ox_desk_core::routines::RoutineDefinition) {
         if !def.id.is_empty()
-            && (!def.checkout.is_folder()
-                || def.gate_command.is_some()
-                || def.gate_authorized_by.is_some())
+            && let Some(rec) = RevisionGateRecord::from_definition(def)
         {
-            self.definitions.entry(def.id.clone()).or_default().insert(
-                def.revision,
-                RevisionGateRecord {
-                    checkout: def.checkout,
-                    gate_command: def.gate_command.clone(),
-                    gate_authorized_by: def.gate_authorized_by.clone(),
-                },
-            );
+            self.definitions
+                .entry(def.id.clone())
+                .or_default()
+                .insert(def.revision, rec);
         }
     }
 
@@ -454,14 +510,17 @@ impl RoutineGatesSidecar {
             }
         }
         for entry in &data.routines.runs {
+            sidecar.record_definition(&entry.definition);
+            let definition = RevisionGateRecord::from_definition(&entry.definition);
             let skipped_by_gate = entry.run.status == RoutineStatus::SkippedByGate;
             let has_preflight = entry.preflight_phase.is_some()
                 || entry.preflight_attempt.is_some()
                 || entry.preflight_completed_folder.is_some();
-            if skipped_by_gate || has_preflight {
+            if definition.is_some() || skipped_by_gate || has_preflight {
                 sidecar.runs.insert(
                     entry.run.id.clone(),
                     RunGateRecord {
+                        definition,
                         skipped_by_gate,
                         gate_exit_code: skipped_by_gate
                             .then_some(entry.run.gate_exit_code)
@@ -489,6 +548,28 @@ impl RoutineGatesSidecar {
         sidecar
     }
 
+    /// Monotone union preserving existing sidecar markers until `ownership-v1.json` commits,
+    /// while recording any newly added or upgraded markers ahead of the ledger write.
+    fn write_ahead_union(old: &Self, new: &Self) -> Self {
+        let mut definitions = old.definitions.clone();
+        for (routine_id, by_rev) in &new.definitions {
+            definitions
+                .entry(routine_id.clone())
+                .or_default()
+                .extend(by_rev.iter().map(|(rev, rec)| (*rev, rec.clone())));
+        }
+        let mut runs = old.runs.clone();
+        for (run_id, new_rec) in &new.runs {
+            match runs.get_mut(run_id) {
+                Some(existing) => *existing = RunGateRecord::write_ahead_merge(existing, new_rec),
+                None => {
+                    runs.insert(run_id.clone(), new_rec.clone());
+                }
+            }
+        }
+        Self { definitions, runs }
+    }
+
     fn restore(self, data: &mut Owned) {
         use crate::routines::PreflightPhase;
         use ox_desk_core::routines::RoutineStatus;
@@ -497,17 +578,30 @@ impl RoutineGatesSidecar {
             if let Some(def) = data.routines.definitions.get_mut(&routine_id)
                 && let Some(rec) = by_rev.get(&def.revision)
             {
-                def.checkout = rec.checkout;
-                def.gate_command.clone_from(&rec.gate_command);
-                def.gate_authorized_by.clone_from(&rec.gate_authorized_by);
+                rec.apply_to(def);
             }
             if let Some(revs) = data.routines.revisions.get_mut(&routine_id) {
                 for rev in revs {
                     if let Some(rec) = by_rev.get(&rev.revision) {
-                        rev.checkout = rec.checkout;
-                        rev.gate_command.clone_from(&rec.gate_command);
-                        rev.gate_authorized_by.clone_from(&rec.gate_authorized_by);
+                        rec.apply_to(rev);
                     }
+                }
+            }
+            for entry in &mut data.routines.runs {
+                let entry_routine_id = if entry.definition.id.is_empty() {
+                    &entry.run.routine
+                } else {
+                    &entry.definition.id
+                };
+                let entry_rev = if entry.definition.revision == 0 && entry.run.revision != 0 {
+                    entry.run.revision
+                } else {
+                    entry.definition.revision
+                };
+                if entry_routine_id == &routine_id
+                    && let Some(rec) = by_rev.get(&entry_rev)
+                {
+                    rec.apply_to(&mut entry.definition);
                 }
             }
         }
@@ -516,6 +610,9 @@ impl RoutineGatesSidecar {
             let Some(entry) = data.routines.get_mut(&run_id) else {
                 continue;
             };
+            if let Some(def_rec) = &rec.definition {
+                def_rec.apply_to(&mut entry.definition);
+            }
             if rec.skipped_by_gate {
                 if !entry.sent
                     && matches!(
@@ -527,7 +624,9 @@ impl RoutineGatesSidecar {
                 {
                     entry.run.status = RoutineStatus::SkippedByGate;
                     entry.run.gate_exit_code = rec.gate_exit_code;
-                    if entry.run.error.is_none() {
+                    if entry.run.error.is_none()
+                        || entry.run.error.as_deref() == Some(crate::routines::GATE_RESTART_ERROR)
+                    {
                         entry.run.error = rec.saved_error;
                     }
                     if entry.run.output.is_none() {
@@ -554,6 +653,9 @@ impl RoutineGatesSidecar {
                     }
                 }
                 Some(PreflightPhase::WorktreeProvisioning) => {
+                    if entry.run.status == RoutineStatus::Queued {
+                        continue;
+                    }
                     if !entry.sent && !entry.run.status.terminal() {
                         entry.preflight_phase = Some(PreflightPhase::WorktreeProvisioning);
                         entry.preflight_attempt = rec.preflight_attempt;
@@ -757,7 +859,10 @@ fn decode_owned(reader: impl io::Read) -> io::Result<Owned> {
 pub(crate) struct Ledger {
     failed: bool,
     path: PathBuf,
+    sidecar: RoutineGatesSidecar,
     pub(crate) data: Owned,
+    #[cfg(test)]
+    pub(crate) simulated_crash_after_writes: Option<usize>,
 }
 impl Ledger {
     pub(crate) fn open(dir: &Path) -> io::Result<Self> {
@@ -767,18 +872,22 @@ impl Ledger {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Owned::default(),
             Err(e) => return Err(e),
         };
-        match File::open(dir.join(ROUTINE_GATES_SIDECAR)) {
+        let sidecar = match File::open(dir.join(ROUTINE_GATES_SIDECAR)) {
             Ok(f) => {
                 let sidecar: RoutineGatesSidecar = serde_json::from_reader(BufReader::new(f))?;
-                sidecar.restore(&mut data);
+                sidecar.clone().restore(&mut data);
+                sidecar
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => RoutineGatesSidecar::default(),
             Err(e) => return Err(e),
-        }
+        };
         Ok(Self {
             path,
+            sidecar,
             data,
             failed: false,
+            #[cfg(test)]
+            simulated_crash_after_writes: None,
         })
     }
     pub(crate) fn failed(&self) -> bool {
@@ -886,31 +995,84 @@ impl Ledger {
         }
         Ok(())
     }
-    fn save(&self) -> io::Result<()> {
+    fn save(&mut self) -> io::Result<()> {
         let state_dir = self.path.parent().expect("state directory");
         let sidecar_path = state_dir.join(ROUTINE_GATES_SIDECAR);
-        let sidecar = RoutineGatesSidecar::from_owned(&self.data);
-        if !sidecar.is_empty() {
-            let sidecar_bytes = serde_json::to_vec(&sidecar)?;
-            write_atomic(&sidecar_path, &sidecar_bytes)?;
-        }
-        let bytes = encode_owned(&self.data)?;
-        write_atomic(&self.path, &bytes)?;
-        if sidecar.is_empty() {
-            match fs::remove_file(&sidecar_path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+        let target_sidecar = RoutineGatesSidecar::from_owned(&self.data);
+        let union_sidecar = RoutineGatesSidecar::write_ahead_union(&self.sidecar, &target_sidecar);
+        let write_ahead_bytes = if union_sidecar != self.sidecar {
+            Some(serde_json::to_vec(&union_sidecar)?)
+        } else {
+            None
+        };
+        let ledger_bytes = encode_owned(&self.data)?;
+        let compact_bytes = if target_sidecar != union_sidecar && !target_sidecar.is_empty() {
+            Some(serde_json::to_vec(&target_sidecar)?)
+        } else {
+            None
+        };
+
+        #[cfg(test)]
+        let mut writes_completed = 0usize;
+        #[cfg(test)]
+        let crash_limit = self.simulated_crash_after_writes;
+
+        // 1. Write-ahead union: persist any added/upgraded sidecar markers BEFORE
+        // `ownership-v1.json`, while preserving markers being cleared until the ledger commits.
+        if let Some(bytes) = write_ahead_bytes {
+            write_atomic(&sidecar_path, &bytes)?;
+            sync_dir(state_dir)?;
+            self.sidecar = union_sidecar.clone();
+            #[cfg(test)]
+            {
+                writes_completed += 1;
+                if crash_limit == Some(writes_completed) {
+                    return Err(io::Error::other(
+                        "simulated crash after sidecar write-ahead",
+                    ));
+                }
             }
         }
-        // fsync is defined for directory descriptors on supported local filesystems.
-        // Rust may use Darwin F_FULLFSYNC for File::sync_all, intended for regular files.
-        let dir = File::open(state_dir)?;
-        if unsafe { libc::fsync(std::os::fd::AsRawFd::as_raw_fd(&dir)) } < 0 {
-            return Err(io::Error::last_os_error());
+
+        // 2. Commit `ownership-v1.json`.
+        write_atomic(&self.path, &ledger_bytes)?;
+        sync_dir(state_dir)?;
+        #[cfg(test)]
+        {
+            writes_completed += 1;
+            if crash_limit == Some(writes_completed) {
+                return Err(io::Error::other(
+                    "simulated crash after ownership ledger commit",
+                ));
+            }
+        }
+
+        // 3. Compact sidecar: prune cleared/removed markers ONLY after `ownership-v1.json` commits.
+        if target_sidecar != self.sidecar {
+            if target_sidecar.is_empty() {
+                match fs::remove_file(&sidecar_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            } else if let Some(bytes) = compact_bytes {
+                write_atomic(&sidecar_path, &bytes)?;
+            }
+            sync_dir(state_dir)?;
+            self.sidecar = target_sidecar;
         }
         Ok(())
     }
+}
+
+fn sync_dir(state_dir: &Path) -> io::Result<()> {
+    // fsync is defined for directory descriptors on supported local filesystems.
+    // Rust may use Darwin F_FULLFSYNC for File::sync_all, intended for regular files.
+    let dir = File::open(state_dir)?;
+    if unsafe { libc::fsync(std::os::fd::AsRawFd::as_raw_fd(&dir)) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -1573,5 +1735,146 @@ mod tests {
             restored_ready.preflight_attempt.as_deref(),
             Some("routine:ready-attempt-3")
         );
+        assert_eq!(
+            restored_ready.definition.checkout,
+            RoutineCheckout::Worktree
+        );
+        assert_eq!(
+            restored_ready.definition.gate_command.as_deref(),
+            Some("test -s inbox.log")
+        );
+        assert_eq!(
+            restored_ready.definition.gate_authorized_by.as_deref(),
+            Some("local-operator")
+        );
+    }
+
+    #[test]
+    fn queued_execution_retains_gate_and_worktree_settings_after_legacy_rewrite() {
+        use ox_desk_core::routines::{
+            RoutineCheckout, RoutineDefinition, RoutineRoute, RoutineStatus,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut db = Ledger::open(tmp.path()).unwrap();
+        let mut routine_id = String::new();
+        let mut queued_rev1_id = String::new();
+        let mut queued_rev2_id = String::new();
+
+        db.change(|data| {
+            let def = RoutineDefinition {
+                id: String::new(),
+                revision: 0,
+                title: "Queued gated routine".into(),
+                instructions: "Run gated check.".into(),
+                enabled: true,
+                archived: false,
+                owner: String::new(),
+                project: None,
+                folder: Some(tmp.path().to_path_buf()),
+                checkout: RoutineCheckout::Worktree,
+                gate_command: Some("test -s queued.flag".into()),
+                gate_authorized_by: Some("local-operator".into()),
+                schedule: None,
+                event: None,
+                primary: RoutineRoute {
+                    route: Route::CODEX_SUBSCRIPTION,
+                    access: ox_desk_core::runtime::Access::ReadOnly,
+                    model: None,
+                },
+                backup: None,
+                continuing: false,
+                updated_at: 0,
+                updated_by: String::new(),
+            };
+            routine_id = data
+                .routines
+                .save(def, "host-1", "local-operator", 200)
+                .unwrap();
+            let rev1 = data.routines.definitions[&routine_id].clone();
+            queued_rev1_id = data
+                .routines
+                .claim(rev1.clone(), "manual:queued-rev1".into(), 201, None)
+                .unwrap();
+
+            // Advance the live routine to revision 2 without a gate/worktree and queue a second run,
+            // ensuring the rev 1 queued execution still keeps its own snapshot across legacy rewrite.
+            let mut rev2_edit = rev1;
+            rev2_edit.checkout = RoutineCheckout::Folder;
+            rev2_edit.gate_command = None;
+            rev2_edit.gate_authorized_by = None;
+            data.routines
+                .save(rev2_edit, "host-1", "local-operator", 202)
+                .unwrap();
+            let rev2 = data.routines.definitions[&routine_id].clone();
+            queued_rev2_id = data
+                .routines
+                .claim(rev2, "manual:queued-rev2".into(), 203, None)
+                .unwrap();
+        })
+        .unwrap();
+        drop(db);
+
+        // Simulate an older host rewriting `ownership-v1.json` without `checkout`,
+        // `gate_command`, or `gate_authorized_by` on definitions, revisions, or executions.
+        let ledger_path = tmp.path().join(LEDGER);
+        let mut raw_json: Value = serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
+        let strip_gate_fields = |obj: &mut Map<String, Value>| {
+            obj.remove("checkout");
+            obj.remove("gate_command");
+            obj.remove("gate_authorized_by");
+        };
+        if let Some(defs) = raw_json
+            .pointer_mut("/routines/definitions")
+            .and_then(Value::as_object_mut)
+        {
+            for val in defs.values_mut() {
+                if let Some(obj) = val.as_object_mut() {
+                    strip_gate_fields(obj);
+                }
+            }
+        }
+        if let Some(revs) = raw_json
+            .pointer_mut("/routines/revisions")
+            .and_then(Value::as_object_mut)
+        {
+            for arr in revs.values_mut().filter_map(Value::as_array_mut) {
+                for val in arr {
+                    if let Some(obj) = val.as_object_mut() {
+                        strip_gate_fields(obj);
+                    }
+                }
+            }
+        }
+        if let Some(runs) = raw_json
+            .pointer_mut("/routines/runs")
+            .and_then(Value::as_array_mut)
+        {
+            for entry in runs {
+                if let Some(def_obj) = entry.get_mut("definition").and_then(Value::as_object_mut) {
+                    strip_gate_fields(def_obj);
+                }
+            }
+        }
+        fs::write(&ledger_path, serde_json::to_vec(&raw_json).unwrap()).unwrap();
+
+        let reopened = Ledger::open(tmp.path()).unwrap();
+        let queued_rev1 = reopened.data.routines.get(&queued_rev1_id).unwrap();
+        assert_eq!(queued_rev1.run.status, RoutineStatus::Queued);
+        assert_eq!(queued_rev1.definition.checkout, RoutineCheckout::Worktree);
+        assert_eq!(
+            queued_rev1.definition.gate_command.as_deref(),
+            Some("test -s queued.flag")
+        );
+        assert_eq!(
+            queued_rev1.definition.gate_authorized_by.as_deref(),
+            Some("local-operator")
+        );
+
+        let queued_rev2 = reopened.data.routines.get(&queued_rev2_id).unwrap();
+        assert_eq!(queued_rev2.run.status, RoutineStatus::Queued);
+        assert_eq!(queued_rev2.definition.checkout, RoutineCheckout::Folder);
+        assert_eq!(queued_rev2.definition.gate_command, None);
+        assert_eq!(queued_rev2.definition.gate_authorized_by, None);
     }
 }

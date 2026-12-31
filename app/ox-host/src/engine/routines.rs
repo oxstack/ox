@@ -893,11 +893,6 @@ impl Engine {
                 });
             if let Err(error) = spawn {
                 self.routine_clock.preflights.remove(&err_run_id);
-                self.ledger.change(|data| {
-                    if let Some(e) = data.routines.get_mut(&err_run_id) {
-                        e.preflight_phase = None;
-                    }
-                })?;
                 return self.fail_routine(
                     entry,
                     format!("Could not start routine worktree provisioning: {error}"),
@@ -940,11 +935,6 @@ impl Engine {
             });
         if let Err(error) = spawn {
             self.routine_clock.preflights.remove(&err_run_id);
-            self.ledger.change(|data| {
-                if let Some(e) = data.routines.get_mut(&err_run_id) {
-                    e.preflight_phase = None;
-                }
-            })?;
             return self.fail_routine(
                 entry,
                 format!("Could not start routine gate preflight: {error}"),
@@ -988,13 +978,6 @@ impl Engine {
                         })?;
                         return Ok(());
                     }
-                    self.ledger.change(|data| {
-                        if let Some(e) = data.routines.get_mut(run_id) {
-                            e.preflight_phase = None;
-                            e.preflight_attempt = None;
-                            e.preflight_completed_folder = None;
-                        }
-                    })?;
                     return self.fail_routine(
                         &entry,
                         format!("Could not persist routine worktree registration: {error}"),
@@ -1022,13 +1005,6 @@ impl Engine {
                     })?;
                     return Ok(());
                 }
-                self.ledger.change(|data| {
-                    if let Some(e) = data.routines.get_mut(run_id) {
-                        e.preflight_phase = None;
-                        e.preflight_attempt = None;
-                        e.preflight_completed_folder = None;
-                    }
-                })?;
                 return self.fail_routine(&entry, error, false);
             }
         };
@@ -1073,11 +1049,6 @@ impl Engine {
         if let Err(error) = self.revalidate_gate_authority(&entry.definition, &wt_path) {
             self.routine_clock.preflights.remove(run_id);
             self.cleanup_untouched_routine_worktree(&entry, &wt_path);
-            self.ledger.change(|data| {
-                if let Some(e) = data.routines.get_mut(run_id) {
-                    e.preflight_phase = None;
-                }
-            })?;
             return self.fail_routine(&entry, error, false);
         }
 
@@ -1118,11 +1089,6 @@ impl Engine {
             });
         if let Err(error) = spawn {
             self.routine_clock.preflights.remove(&err_run_id);
-            self.ledger.change(|data| {
-                if let Some(e) = data.routines.get_mut(&err_run_id) {
-                    e.preflight_phase = None;
-                }
-            })?;
             return self.fail_routine(
                 &entry,
                 format!("Could not start routine gate preflight: {error}"),
@@ -1173,13 +1139,6 @@ impl Engine {
                 return Ok(());
             };
             self.cleanup_untouched_routine_worktree(&entry, &wt);
-            self.ledger.change(|data| {
-                if let Some(e) = data.routines.get_mut(run_id) {
-                    e.preflight_phase = None;
-                    e.preflight_attempt = None;
-                    e.preflight_completed_folder = None;
-                }
-            })?;
             return self.fail_routine(
                 &entry,
                 format!("Could not persist routine worktree registration: {error}"),
@@ -1237,16 +1196,7 @@ impl Engine {
                 self.routine_clock.next = Instant::now();
                 Ok(())
             }
-            PreflightOutcome::Failed { error, .. } => {
-                self.ledger.change(|data| {
-                    if let Some(e) = data.routines.get_mut(run_id) {
-                        e.preflight_phase = None;
-                        e.preflight_attempt = None;
-                        e.preflight_completed_folder = None;
-                    }
-                })?;
-                self.fail_routine(&entry, error, false)
-            }
+            PreflightOutcome::Failed { error, .. } => self.fail_routine(&entry, error, false),
             PreflightOutcome::Proceed {
                 folder,
                 gate_output,
@@ -2206,23 +2156,69 @@ fn set_fd_nonblocking(fd: std::os::fd::RawFd) -> io::Result<()> {
     Ok(())
 }
 
-fn drain_nonblocking_pipe(stream: &mut Option<impl std::io::Read>, cap: usize, dest: &mut Vec<u8>) {
+const GATE_STREAM_CAP: usize = 16 * 1024;
+const GATE_DRAIN_TICK_BUDGET: usize = 64 * 1024;
+
+fn drain_nonblocking_pipe(
+    stream: &mut Option<impl std::io::Read>,
+    cap: usize,
+    dest: &mut Vec<u8>,
+    max_drain_bytes: usize,
+    deadline: Instant,
+    control: &GateControl,
+) {
     let Some(reader) = stream.as_mut() else {
         return;
     };
+    let mut drained = 0usize;
     let mut scratch = [0u8; 4096];
-    loop {
-        match reader.read(&mut scratch) {
+    while drained < max_drain_bytes {
+        if control.is_cancelled() || Instant::now() >= deadline {
+            break;
+        }
+        let to_read = scratch.len().min(max_drain_bytes - drained);
+        match reader.read(&mut scratch[..to_read]) {
             Ok(0) => {
                 *stream = None;
                 break;
             }
             Ok(n) => {
+                drained += n;
                 if dest.len() < cap {
                     let take = n.min(cap - dest.len());
                     dest.extend_from_slice(&scratch[..take]);
                 }
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(_) => {
+                *stream = None;
+                break;
+            }
+        }
+    }
+}
+
+/// Post-exit non-blocking read strictly bounded by the remaining snippet capacity
+/// (`<= cap` bytes total), so a detached survivor continuously writing to stdout/stderr
+/// can never stall post-exit cleanup.
+fn drain_remaining_gate_snippet(
+    stream: &mut Option<impl std::io::Read>,
+    cap: usize,
+    dest: &mut Vec<u8>,
+) {
+    let Some(reader) = stream.as_mut() else {
+        return;
+    };
+    let mut scratch = [0u8; 4096];
+    while dest.len() < cap {
+        let want = scratch.len().min(cap - dest.len());
+        match reader.read(&mut scratch[..want]) {
+            Ok(0) => {
+                *stream = None;
+                break;
+            }
+            Ok(n) => dest.extend_from_slice(&scratch[..n]),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
             Err(_) => {
@@ -2321,12 +2317,46 @@ fn run_gate_command(
         if control.is_cancelled() {
             break Outcome::Cancelled;
         }
-        drain_nonblocking_pipe(&mut stdout, 16 * 1024, &mut out_bytes);
-        drain_nonblocking_pipe(&mut stderr, 16 * 1024, &mut err_bytes);
+        drain_nonblocking_pipe(
+            &mut stdout,
+            GATE_STREAM_CAP,
+            &mut out_bytes,
+            GATE_DRAIN_TICK_BUDGET,
+            deadline,
+            control,
+        );
+        drain_nonblocking_pipe(
+            &mut stderr,
+            GATE_STREAM_CAP,
+            &mut err_bytes,
+            GATE_DRAIN_TICK_BUDGET,
+            deadline,
+            control,
+        );
+        if control.is_cancelled() {
+            break Outcome::Cancelled;
+        }
+        if Instant::now() >= deadline {
+            break Outcome::TimedOut;
+        }
         if !leader_exited && child_exited_unreaped(raw_pid) {
             leader_exited = true;
-            drain_nonblocking_pipe(&mut stdout, 16 * 1024, &mut out_bytes);
-            drain_nonblocking_pipe(&mut stderr, 16 * 1024, &mut err_bytes);
+            drain_nonblocking_pipe(
+                &mut stdout,
+                GATE_STREAM_CAP,
+                &mut out_bytes,
+                GATE_DRAIN_TICK_BUDGET,
+                deadline,
+                control,
+            );
+            drain_nonblocking_pipe(
+                &mut stderr,
+                GATE_STREAM_CAP,
+                &mut err_bytes,
+                GATE_DRAIN_TICK_BUDGET,
+                deadline,
+                control,
+            );
         }
         if control.is_cancelled() {
             break Outcome::Cancelled;
@@ -2397,10 +2427,13 @@ fn run_gate_command(
     }
     let exit_status = child.wait();
 
-    // Perform one final non-blocking drain and drop both pipe read FDs immediately
-    // so even a detached `setsid` descendant holding stdout/stderr open cannot block.
-    drain_nonblocking_pipe(&mut stdout, 16 * 1024, &mut out_bytes);
-    drain_nonblocking_pipe(&mut stderr, 16 * 1024, &mut err_bytes);
+    // Capture at most any remaining buffered snippet bytes (<= 16 KiB) when not cancelled,
+    // and drop both pipe read FDs immediately so even a detached `setsid` descendant
+    // continuously flooding stdout/stderr cannot delay return.
+    if !matches!(outcome, Outcome::Cancelled) {
+        drain_remaining_gate_snippet(&mut stdout, GATE_STREAM_CAP, &mut out_bytes);
+        drain_remaining_gate_snippet(&mut stderr, GATE_STREAM_CAP, &mut err_bytes);
+    }
     drop(stdout);
     drop(stderr);
     let snippet = format_gate_snippet(&out_bytes, &err_bytes);
@@ -3061,5 +3094,115 @@ mod tests {
             }
             _ => panic!("expected SkippedByGate on setsid pipe-holder timeout"),
         }
+    }
+
+    #[test]
+    fn gate_deadline_terminates_promptly_under_continuous_stdout_and_stderr_flood() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+
+        // 1. Direct gate subprocess continuously flooding both stdout and stderr.
+        let started = Instant::now();
+        let outcome = execute_routine_preflight(
+            cwd.clone(),
+            false,
+            "routine-continuous-flood",
+            Some(
+                "while :; do \
+                    printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n'; \
+                    printf 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\\n' >&2; \
+                 done",
+            ),
+            Duration::from_millis(200),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "continuous gate stdout/stderr flood delayed 200ms deadline: {elapsed:?}"
+        );
+        match outcome {
+            PreflightOutcome::SkippedByGate {
+                exit_code,
+                reason,
+                snippet,
+                ..
+            } => {
+                assert_eq!(exit_code, None);
+                assert!(reason.contains("timed out"), "unexpected reason: {reason}");
+                assert!(snippet.is_some());
+            }
+            _ => panic!("expected SkippedByGate on continuous output flood timeout"),
+        }
+
+        // 2. Detached `setsid` descendant continuously flooding stdout and stderr after leader exits 0.
+        let _ = Command::new("python3")
+            .args(["-c", "import os, time"])
+            .status();
+        let pid_file = cwd.join("detached-flood.pid");
+        struct DetachedPidGuard(PathBuf);
+        impl Drop for DetachedPidGuard {
+            fn drop(&mut self) {
+                if let Ok(raw) = std::fs::read_to_string(&self.0)
+                    && let Ok(pid) = raw.trim().parse::<libc::pid_t>()
+                    && pid > 0
+                {
+                    unsafe {
+                        let _ = libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+        let _cleanup = DetachedPidGuard(pid_file.clone());
+        let script_file = cwd.join("setsid_flooder.py");
+        std::fs::write(
+            &script_file,
+            concat!(
+                "import os, sys, time\n",
+                "p = sys.argv[1]\n",
+                "pid = os.fork()\n",
+                "if pid == 0:\n",
+                "    os.setsid()\n",
+                "    tmp = p + '.tmp'\n",
+                "    with open(tmp, 'w') as f:\n",
+                "        f.write(str(os.getpid()))\n",
+                "    os.replace(tmp, p)\n",
+                "    chunk = b'x' * 4096\n",
+                "    try:\n",
+                "        while True:\n",
+                "            os.write(1, chunk)\n",
+                "            os.write(2, chunk)\n",
+                "    except OSError:\n",
+                "        os._exit(0)\n",
+                "while not os.path.exists(p):\n",
+                "    time.sleep(0.005)\n",
+                "os._exit(0)\n",
+            ),
+        )
+        .unwrap();
+        let cmd = format!(
+            "python3 '{}' '{}'",
+            script_file.display(),
+            pid_file.display()
+        );
+        let started_detached = Instant::now();
+        let detached_outcome = execute_routine_preflight(
+            cwd,
+            false,
+            "routine-setsid-flood",
+            Some(&cmd),
+            Duration::from_millis(200),
+        );
+        let detached_elapsed = started_detached.elapsed();
+        assert!(
+            detached_elapsed < Duration::from_millis(1500),
+            "detached setsid flooder delayed 200ms gate deadline: {detached_elapsed:?}"
+        );
+        assert!(matches!(
+            detached_outcome,
+            PreflightOutcome::SkippedByGate {
+                exit_code: None,
+                ..
+            }
+        ));
     }
 }

@@ -891,6 +891,8 @@ fn read_bounded_git_bytes(
     let mut buf = Vec::new();
     let mut err_bytes = Vec::new();
     let mut scratch = [0u8; 8192];
+    let deadline = Instant::now() + timeout;
+    const DRAIN_TICK_BUDGET: usize = 64 * 1024;
 
     let drain_stdout = |pipe: &mut Option<std::process::ChildStdout>,
                         dest: &mut Vec<u8>,
@@ -899,13 +901,19 @@ fn read_bounded_git_bytes(
         let Some(reader) = pipe.as_mut() else {
             return Ok(false);
         };
-        loop {
-            match reader.read(chunk) {
+        let mut drained = 0usize;
+        while drained < DRAIN_TICK_BUDGET {
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            let to_read = chunk.len().min(DRAIN_TICK_BUDGET - drained);
+            match reader.read(&mut chunk[..to_read]) {
                 Ok(0) => {
                     *pipe = None;
                     return Ok(false);
                 }
                 Ok(n) => {
+                    drained += n;
                     let remaining = (max_bytes + 1).saturating_sub(dest.len());
                     let take = n.min(remaining);
                     dest.extend_from_slice(&chunk[..take]);
@@ -922,6 +930,7 @@ fn read_bounded_git_bytes(
                 }
             }
         }
+        Ok(false)
     };
 
     let drain_stderr = |pipe: &mut Option<std::process::ChildStderr>,
@@ -930,13 +939,19 @@ fn read_bounded_git_bytes(
         let Some(reader) = pipe.as_mut() else {
             return;
         };
-        loop {
-            match reader.read(chunk) {
+        let mut drained = 0usize;
+        while drained < DRAIN_TICK_BUDGET {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let to_read = chunk.len().min(DRAIN_TICK_BUDGET - drained);
+            match reader.read(&mut chunk[..to_read]) {
                 Ok(0) => {
                     *pipe = None;
                     break;
                 }
                 Ok(n) => {
+                    drained += n;
                     if kept.len() < 4096 {
                         let take = n.min(4096 - kept.len());
                         kept.extend_from_slice(&chunk[..take]);
@@ -952,7 +967,6 @@ fn read_bounded_git_bytes(
         }
     };
 
-    let deadline = Instant::now() + timeout;
     let mut leader_exited = false;
     let mut hit_cap = false;
     let mut timed_out = false;
@@ -964,6 +978,12 @@ fn read_bounded_git_bytes(
             break;
         }
         drain_stderr(&mut stderr_opt, &mut err_bytes, &mut scratch);
+
+        if Instant::now() >= deadline {
+            timed_out = true;
+            let _ = reaper.kill_group_and_wait();
+            break;
+        }
 
         if !leader_exited && child_exited_unreaped(raw_pid) {
             leader_exited = true;
@@ -1494,6 +1514,28 @@ mod git_diff_tests {
         assert_eq!(
             files,
             vec![PathBuf::from("kept/one.rs"), PathBuf::from("kept/two.rs")]
+        );
+    }
+
+    #[test]
+    fn continuous_stderr_flood_times_out_promptly_and_kills_process_group() {
+        let mut flood = Command::new("sh");
+        flood.args([
+            "-c",
+            "while :; do \
+                printf 'warning: continuous stderr flood xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' >&2; \
+             done",
+        ]);
+        let started = std::time::Instant::now();
+        let err =
+            read_bounded_git_bytes(&mut flood, 64 * 1024, std::time::Duration::from_millis(200))
+                .err()
+                .expect("continuous stderr flood must time out");
+        let elapsed = started.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "continuous stderr flood delayed 200ms timeout: {elapsed:?}"
         );
     }
 }
